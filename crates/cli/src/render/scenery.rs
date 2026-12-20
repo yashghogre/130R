@@ -1,9 +1,10 @@
-//! Procedural Monza scenery generated from the track pack.
+//! Procedural circuit scenery generated from any track pack.
 //!
 //! Everything here is static geometry built once per session from the track
-//! pack data: road ribbon with elevation, edge lines, kerbs, run-off, barriers,
-//! pit lane and boxes, start gantry with five lamps, grandstands, pit building,
-//! trees, marshal posts, big screens, trackside boards and the terrain skirt.
+//! pack data: road ribbon with elevation and banking, edge lines, kerbs,
+//! run-off, barriers, pit lane and boxes, start gantry with five lamps,
+//! grandstands, pit building, trees, marshal posts, big screens, trackside
+//! boards and the terrain skirt. Nothing is specific to one circuit.
 
 use engine::track::{BarrierKind, RunOffSurface, SceneryKind, Side, TrackGeometry, TrackPack};
 
@@ -66,13 +67,26 @@ pub fn elevation_at(track: &TrackGeometry, s_m: f64) -> f32 {
     (a.y_m + (b.y_m - a.y_m) * t) as f32
 }
 
+/// Height added (or removed) on a banked corner at lateral offset `d_m`,
+/// metres. The bank slope is clamped to the road width so run-off, kerbs and
+/// barriers just outside the edge meet the raised road edge.
+pub fn bank_rise(track: &TrackGeometry, s_m: f64, d_m: f64) -> f32 {
+    let bank_deg = track.bank_deg_at(s_m);
+    if bank_deg == 0.0 {
+        return 0.0;
+    }
+    let (left_width, right_width) = track.width_at(s_m);
+    let clamped = d_m.clamp(-right_width, left_width);
+    (clamped * bank_deg.to_radians().tan()) as f32
+}
+
 /// World point at station `s`, signed lateral offset `d` (positive left) and
-/// height `lift` above the track surface.
+/// height `lift` above the track surface, including any corner banking.
 pub fn surface_point(track: &TrackGeometry, s_m: f64, d_m: f64, lift: f32) -> Vec3 {
     let frame = track.frame(s_m);
     Vec3::new(
         (frame.x + frame.left_x * d_m) as f32,
-        elevation_at(track, s_m) + lift,
+        elevation_at(track, s_m) + lift + bank_rise(track, s_m, d_m),
         (frame.z + frame.left_z * d_m) as f32,
     )
 }
@@ -121,8 +135,8 @@ fn edge_widths(track: &TrackGeometry, s_m: f64) -> (f64, f64) {
     track.width_at(s_m)
 }
 
-/// Builds the complete static Monza scenery mesh.
-pub fn build_monza(track: &TrackGeometry) -> Mesh {
+/// Builds the complete static scenery mesh for `track`.
+pub fn build_scenery(track: &TrackGeometry) -> Mesh {
     let mut mesh = Mesh::new();
     let pack = track.pack();
     let length = track.length_m();
@@ -157,12 +171,8 @@ fn push_road(mesh: &mut Mesh, track: &TrackGeometry) {
         };
         let (lw0, rw0) = track.width_at(s0);
         let (lw1, rw1) = track.width_at(s1);
-        let point = |frame: &engine::track::Frame, s: f64, d: f64, lift: f32| -> Vec3 {
-            Vec3::new(
-                (frame.x + frame.left_x * d) as f32,
-                elevation_at(track, s) + lift,
-                (frame.z + frame.left_z * d) as f32,
-            )
+        let point = |_frame: &engine::track::Frame, s: f64, d: f64, lift: f32| -> Vec3 {
+            surface_point(track, s, d, lift)
         };
         let colour = if (i / 6) % 2 == 0 { road_a } else { road_b };
         let lift = 0.02;
@@ -604,7 +614,12 @@ fn anchor_frame(track: &TrackGeometry, s_m: f64, lateral_m: f64) -> Mat4 {
     let sign = if lateral_m >= 0.0 { 1.0 } else { -1.0 };
     let along = tangent * sign;
     let away = left * sign;
-    let origin = surface_point(track, s_m, lateral_m, 0.0);
+    // Buildings sit on the unbanked ground, not on the raised road plane.
+    let origin = Vec3::new(
+        (frame.x + frame.left_x * lateral_m) as f32,
+        elevation_at(track, s_m),
+        (frame.z + frame.left_z * lateral_m) as f32,
+    );
     Mat4::from_basis(along, Vec3::UP, away, origin)
 }
 
@@ -1057,7 +1072,7 @@ fn push_trees(mesh: &mut Mesh, track: &TrackGeometry) {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_monza, elevation_at, hash01, station_list};
+    use super::{bank_rise, build_scenery, elevation_at, hash01, station_list};
     use engine::track::{TrackGeometry, TrackPack};
 
     fn monza() -> TrackGeometry {
@@ -1066,10 +1081,16 @@ mod tests {
         TrackGeometry::new(pack)
     }
 
+    fn buddh() -> TrackGeometry {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/tracks/buddh.json");
+        let pack = TrackPack::load(std::path::Path::new(path)).expect("Buddh pack loads");
+        TrackGeometry::new(pack)
+    }
+
     #[test]
     fn monza_scenery_builds_within_the_triangle_budget() {
         let track = monza();
-        let mesh = build_monza(&track);
+        let mesh = build_scenery(&track);
         let triangles = mesh.triangle_count();
         assert!(
             triangles > 20_000 && triangles < 140_000,
@@ -1085,6 +1106,28 @@ mod tests {
                 .iter()
                 .all(|v| v.normal.iter().all(|c| c.is_finite()))
         );
+    }
+
+    #[test]
+    fn buddh_scenery_builds_generically_and_banks_turns_10_to_12() {
+        let track = buddh();
+        let mesh = build_scenery(&track);
+        let triangles = mesh.triangle_count();
+        assert!(
+            triangles > 20_000 && triangles < 160_000,
+            "unexpected Buddh scenery triangle count {triangles}"
+        );
+        assert!(
+            mesh.vertices
+                .iter()
+                .all(|v| v.pos.iter().all(|c| c.is_finite()))
+        );
+        // Flat on the main straight, banked through the Turn 10-12 complex.
+        assert!(bank_rise(&track, 100.0, 7.0).abs() < 1e-6);
+        let outside = bank_rise(&track, 3400.0, 8.0);
+        let inside = bank_rise(&track, 3400.0, -8.0);
+        assert!(outside > 0.7, "outside edge rise {outside}");
+        assert!(inside < -0.7, "inside edge drop {inside}");
     }
 
     #[test]

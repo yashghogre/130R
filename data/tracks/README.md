@@ -32,23 +32,24 @@ cargo run -p track-import
 
 ## Production packs
 
-`*.json` directly in this folder (currently `monza.json`) are shipped track
-packs (`130r.track-pack/1`). They are loaded and validated through the public
-library API (`engine::track::TrackPack::load`), and the CI test
-`every_shipped_track_pack_passes_validation` in
+`*.json` directly in this folder (currently `monza.json` and `buddh.json`)
+are shipped track packs (`130r.track-pack/1`). They are loaded and validated
+through the public library API (`engine::track::TrackPack::load`), and the CI
+test `every_shipped_track_pack_passes_validation` in
 `crates/engine/tests/track.rs` validates every shipped pack.
 
-`monza.json` is generated from the reviewed draft plus curated Monza metadata
-by the developer-only authoring tool. The tool validates the pack with the
-public validator before writing it:
+`monza.json` and `buddh.json` are generated from the reviewed drafts plus
+curated metadata by the developer-only authoring tool. The tool validates the
+pack with the public validator before writing it:
 
 ```sh
-cargo run -p track-author
+cargo run -p track-author                       # Monza (default)
+cargo run -p track-author -- --circuit buddh    # Buddh
 ```
 
-The command reads `data/tracks/drafts/monza.json` and overwrites
-`data/tracks/monza.json`; pass `--draft <path>` / `--out <path>` to use other
-paths. The committed file is the reviewed output and is tracked data.
+The command reads `data/tracks/drafts/<circuit>.json` and overwrites
+`data/tracks/<circuit>.json`; pass `--draft <path>` / `--out <path>` to use
+other paths. The committed files are the reviewed output and are tracked data.
 
 ### Schema (`130r.track-pack/1`)
 
@@ -75,13 +76,17 @@ seconds. Top-level fields:
 - `sectors`: exactly three contiguous sectors numbered 1, 2, 3 tiling
   `[0, length_m]`; sectors 2 and 3 begin at the sector boundaries.
 - `corners`: named corner complexes with `turns` label (`T1-2`, `T3`, …),
-  public corner name, and entry/apex/exit stations.
+  corner name, entry/apex/exit stations, and optional `bank_deg` (degrees;
+  positive raises the left edge of the road, absent means flat). Buddh's
+  Turn 10–12 complex carries `bank_deg` so the 3D view builds a banked road
+  surface there.
 - `width_profile`: `source` and `anchors` (`s_m`, `left_m`, `right_m`),
   interpolated linearly and wrapping from the last anchor back to the first.
   The track-limit boundary is the centreline offset by this profile.
 - `elevation_profile`: `source`, `published_range_m`, and `anchors`
   (`s_m`, `y_m`) starting at 0 and closing at the lap length with the same
   height; the anchor range must match `published_range_m` within 0.5 m.
+  Corner `bank_deg` values must lie between −30 and 30 degrees.
 - `grid_slots`: 20 slots (`slot` 1–20, `s_m`, `lateral_m`, `x`, `z`), slot 1
   closest to the start/finish line, stations decreasing with slot number.
 - `pit_lane`: `entry_s_m`, `exit_s_m`, `speed_limit_kmh`, `side`,
@@ -92,9 +97,12 @@ seconds. Top-level fields:
 - `straight_mode_zones`: named station intervals (`name`, `start_s_m`,
   `end_s_m`), listed in ascending start order and non-overlapping. An
   interval with `end_s_m < start_s_m` wraps across the start/finish line
-  (used by Monza's `start_finish` zone).
-- `overtake`: `detection_s_m`/`detection_x`/`detection_z` and
-  `activation_s_m`/`activation_x`/`activation_z` for Overtake Mode.
+  (used by Monza's and Buddh's `start_finish` zones).
+- `overtake`: list of Overtake Mode point pairs, in ascending detection
+  station order; each has `detection_s_m`/`detection_x`/`detection_z` and
+  `activation_s_m`/`activation_x`/`activation_z`. Monza has one pair; Buddh
+  has two, one on each former DRS straight. Activation may wrap past the
+  start/finish line relative to detection.
 - `kerbs`: kerb strips (`corner`, `start_s_m`, `end_s_m`, `side`, `width_m`);
   ordered and non-overlapping per side.
 - `run_off`: run-off areas (`corner`, `start_s_m`, `end_s_m`, `side`,
@@ -146,8 +154,8 @@ them joined together. It rejects:
   slots, pit boxes, sectors), empty or short arrays, missing attribution or
   field sources;
 - unordered or overlapping zones: Straight Mode zones (including across the
-  start/finish wrap), sectors, corners, kerbs, run-off, barriers and bridge
-  or tunnel spans;
+  start/finish wrap), sectors, corners, kerbs, run-off, barriers, Overtake
+  point pairs and bridge or tunnel spans;
 - inconsistent geometry: direction and axes, start/finish position and
   heading, width profile, elevation range, grid/Pit/Overtake/scenery
   coordinates against the centreline, track-limit boundary, racing-line
@@ -179,3 +187,27 @@ Sourced values are marked `sourced` or `OpenStreetMap` in
   the line curvature with assumed 35 m/s² lateral, 30 m/s² braking and
   11 m/s² acceleration limits, 340 km/h top speed). The model is a baseline
   for the AI, not measured telemetry.
+
+### Buddh pack: sourced versus estimated
+
+- **Sourced**: centreline geometry and OSM provenance (OpenStreetMap relation
+  2532569 via Overpass, snapshot `2026-12-20T09:19:36Z`, ODbL 1.0, ©
+  OpenStreetMap contributors; six member track ways stitched automatically by
+  `track-import` with no authored geometry); the start/finish line at OSM
+  relation node 1986414860 (member role `start`), untagged and provisional in
+  OSM, confirmed for 130R because the 20 grid slots, pit lane, pit boxes and
+  pit building fit on the main straight around it; the former DRS straight
+  placement of the two Straight Mode zones and Overtake pairs (T3–T4 back
+  straight with detection before T3 and activation after T3; T16–T1
+  start/finish straight with detection after T15 and activation after T16;
+  Buddh has no 2026 zones); public descriptions of the banked T10–T12
+  complex; the 80 km/h pit-lane limit from the 2026 pit-lane rule.
+- **Estimated (hand-authored in `crates/track-author/src/buddh.rs`)**: track
+  widths (no official width figure was available), the 7.0° T10–12 banking
+  angle, elevation anchors (spanning the published ~14 m range, not surveyed),
+  sector boundaries, corner stations, 20 grid slots, pit entry (4760 m), exit
+  (190 m), lane path and 20 boxes, kerb and run-off placement and widths,
+  barrier offsets and kinds, scenery anchors, and the exact stations of the
+  zones and Overtake points.
+- **Estimated (computed)**: track-limit boundary, racing line and speed
+  profile by the same `track-author` model as Monza.

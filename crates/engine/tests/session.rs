@@ -693,3 +693,29 @@ fn advanced_session_shifts_eight_gears_and_reverses_with_throttle() {
     session.tick(up);
     assert_eq!(session.snapshot().gear, 1, "second upshift selects first");
 }
+
+#[test]
+fn input_logs_record_buddh_and_reject_unknown_track_ids() {
+    let log = InputLog {
+        preset: Preset::Advanced,
+        calibration: SteeringCalibration::X,
+        substeps: 4,
+        seed: SEED,
+        track: TrackId::Buddh,
+        actions: vec![ActionState::default().with(ActionState::THROTTLE, true)],
+    };
+    assert_eq!(TrackId::Buddh.as_u8(), 2);
+    assert_eq!(TrackId::Buddh.label(), "buddh");
+    assert_eq!(TrackId::from_u8(2), Some(TrackId::Buddh));
+    assert_eq!(TrackId::from_u8(3), None);
+    assert!(TrackId::SHIPPED.contains(&TrackId::Buddh));
+
+    let bytes = log.to_bytes();
+    let decoded = InputLog::from_bytes(&bytes).expect("Buddh log decodes");
+    assert_eq!(decoded, log);
+    assert_eq!(decoded.track, TrackId::Buddh);
+
+    let mut bad = bytes.clone();
+    bad[22] = 3;
+    assert!(InputLog::from_bytes(&bad).is_err());
+}

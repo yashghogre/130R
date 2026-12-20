@@ -91,10 +91,12 @@ fn every_shipped_track_pack_passes_validation() {
                 .into_owned()
         })
         .collect();
-    assert!(
-        names.iter().any(|name| name == "monza.json"),
-        "shipped track packs: {names:?}"
-    );
+    for expected in ["monza.json", "buddh.json"] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "missing shipped track pack {expected}: {names:?}"
+        );
+    }
 
     for path in &paths {
         let pack = TrackPack::load(path)
@@ -380,7 +382,8 @@ fn monza_has_four_straight_mode_zones_and_overtake_around_turn_11() {
 
     // Overtake detection before Turn 11, activation on the exit of Turn 11.
     let turn_11 = corner("T11");
-    let overtake = &pack.overtake;
+    assert_eq!(pack.overtake.len(), 1);
+    let overtake = &pack.overtake[0];
     assert!(
         overtake.detection_s_m < turn_11.entry_s_m,
         "detection {} m should come before Turn 11 entry {} m",
@@ -662,6 +665,10 @@ fn validator_rejects_missing_metadata() {
     assert!(joint(&pack.validate().unwrap_err()).contains("straight_mode_zones is empty"));
 
     let mut pack = load_monza();
+    pack.overtake.clear();
+    assert!(joint(&pack.validate().unwrap_err()).contains("overtake is empty"));
+
+    let mut pack = load_monza();
     pack.kerbs.clear();
     assert!(joint(&pack.validate().unwrap_err()).contains("kerbs is empty"));
 
@@ -730,6 +737,15 @@ fn validator_rejects_unordered_zones() {
     pack.sectors.swap(0, 1);
     let problems = joint(&pack.validate().unwrap_err());
     assert!(problems.contains("sectors are not ordered"), "{problems}");
+
+    // Overtake detection pairs must be listed in ascending station order.
+    let mut pack = load_buddh();
+    pack.overtake.swap(0, 1);
+    let problems = joint(&pack.validate().unwrap_err());
+    assert!(
+        problems.contains("overtake points are not ordered"),
+        "{problems}"
+    );
 
     // Kerbs on the same side must be ordered by station.
     let mut pack = load_monza();
@@ -933,7 +949,7 @@ fn validator_rejects_inconsistent_geometry_and_metadata_values() {
 
     // Overtake point no longer on the centreline.
     let mut pack = load_monza();
-    pack.overtake.detection_x += 5.0;
+    pack.overtake[0].detection_x += 5.0;
     let problems = joint(&pack.validate().unwrap_err());
     assert!(problems.contains("overtake detection"), "{problems}");
 
@@ -967,6 +983,11 @@ fn validator_rejects_inconsistent_geometry_and_metadata_values() {
         clearance_m: 0.0,
     });
     assert!(joint(&pack.validate().unwrap_err()).contains("features.tunnels"));
+
+    // Corner banking outside the supported range is rejected.
+    let mut pack = load_monza();
+    pack.corners[0].bank_deg = Some(45.0);
+    assert!(joint(&pack.validate().unwrap_err()).contains("bank_deg"));
 
     // Duplicate/unknown zone names are not needed, but a Zone with a bad
     // station is: the validator reports the zone name.
@@ -1018,4 +1039,312 @@ fn loader_reports_io_and_parse_errors_and_round_trips_a_pack_file() {
             .contains("straight_mode_zones are not ordered"),
         "{err}"
     );
+}
+
+fn buddh_path() -> PathBuf {
+    shipped_tracks_dir().join("buddh.json")
+}
+
+fn load_buddh() -> TrackPack {
+    TrackPack::load(&buddh_path()).expect("the shipped Buddh pack loads and validates")
+}
+
+#[test]
+fn buddh_lap_length_sits_within_the_tighter_half_percent_target_on_a_closed_centerline() {
+    let pack = load_buddh();
+
+    assert_eq!(pack.circuit, "buddh");
+    assert_eq!(pack.name, "Buddh International Circuit");
+    assert_eq!(pack.format, "130r.track-pack/1");
+    assert_eq!(pack.official_length_m, 5125.0);
+
+    let delta_pct =
+        (pack.centerline.length_m - pack.official_length_m).abs() / pack.official_length_m * 100.0;
+    assert!(
+        delta_pct <= LENGTH_TARGET_PCT,
+        "Buddh is {delta_pct:.3} % from the official 5.125 km; target is within {LENGTH_TARGET_PCT} %"
+    );
+    assert!(pack.centerline.closed);
+    assert!(pack.centerline.points.len() > 1000);
+    let samples = CenterlineSamples::new(&pack.centerline);
+    for frame in samples.frames() {
+        let next = samples.at_s(frame.s_m + 4.0);
+        let gap = (next.x - frame.x).hypot(next.z - frame.z);
+        assert!(
+            (3.0..=4.5).contains(&gap),
+            "Buddh centreline spacing near s = {} m is {gap:.2} m",
+            frame.s_m
+        );
+    }
+
+    let geometry = &pack.geometry;
+    assert_eq!(geometry.units, "metres");
+    assert_eq!(geometry.x_axis, "east");
+    assert_eq!(geometry.z_axis, "north");
+    assert_eq!(geometry.direction_of_travel, Direction::Clockwise);
+    assert!(geometry.signed_area_m2 < 0.0);
+    assert!((geometry.origin_lat_deg - 28.3514274).abs() < 1e-6);
+    assert!((geometry.origin_lon_deg - 77.5345722).abs() < 1e-6);
+    assert_eq!(pack.centerline.points[0], [0.0, 0.0]);
+    assert_eq!(pack.start_finish.s_m, 0.0);
+    assert_eq!(pack.start_finish.x, 0.0);
+    assert_eq!(pack.start_finish.z, 0.0);
+    assert!((pack.start_finish.heading_deg - 109.91).abs() < 0.1);
+}
+
+#[test]
+fn buddh_metadata_covers_every_feature_the_game_needs() {
+    let pack = load_buddh();
+    let length_m = pack.centerline.length_m;
+
+    // Elevation spans the published ~14 m range and closes at the lap length.
+    let elevation = &pack.elevation_profile;
+    assert!((elevation.published_range_m - 14.0).abs() < 0.05);
+    assert!((elevation.range_m() - 14.0).abs() < 0.05);
+    assert_eq!(elevation.anchors[0].s_m, 0.0);
+    let last = &elevation.anchors[elevation.anchors.len() - 1];
+    assert!((last.s_m - length_m).abs() < 0.01);
+    assert!((last.y_m - elevation.anchors[0].y_m).abs() < 0.01);
+
+    // Three contiguous sectors tiling the lap.
+    assert_eq!(pack.sectors.len(), SECTOR_COUNT);
+    assert_eq!(pack.sectors[0].start_s_m, 0.0);
+    for pair in pack.sectors.windows(2) {
+        assert_eq!(pair[0].end_s_m, pair[1].start_s_m);
+    }
+    assert!((pack.sectors[2].end_s_m - length_m).abs() < 0.01);
+    for sector in &pack.sectors {
+        assert!(sector.end_s_m - sector.start_s_m > 500.0);
+    }
+
+    // Sixteen numbered corners; Turns 10-12 are the banked complex.
+    assert_eq!(pack.corners.len(), 16);
+    for (index, corner) in pack.corners.iter().enumerate() {
+        let expected = format!("T{}", index + 1);
+        assert_eq!(corner.turns, expected, "corner order");
+        assert!(corner.entry_s_m < corner.apex_s_m && corner.apex_s_m < corner.exit_s_m);
+    }
+    for corner in &pack.corners {
+        if matches!(corner.turns.as_str(), "T10" | "T11" | "T12") {
+            assert!(
+                corner.bank_deg.is_some_and(|bank| bank > 0.0),
+                "{} should be banked",
+                corner.turns
+            );
+        } else {
+            assert_eq!(corner.bank_deg, None, "{} should be flat", corner.turns);
+        }
+    }
+    let geometry = engine::track::TrackGeometry::new(pack.clone());
+    assert!(geometry.bank_deg_at(100.0).abs() < 1e-6);
+    assert!(geometry.bank_deg_at(3400.0) > 6.0);
+    assert!(geometry.bank_deg_at(3800.0).abs() < 1e-6);
+
+    // 20 staggered grid slots on the main straight before the line.
+    assert_eq!(pack.grid_slots.len(), GRID_SLOT_COUNT);
+    for (index, slot) in pack.grid_slots.iter().enumerate() {
+        assert_eq!(slot.slot as usize, index + 1);
+        assert!(slot.s_m > 4900.0 && slot.s_m < length_m);
+        if index > 0 {
+            assert!(slot.s_m < pack.grid_slots[index - 1].s_m);
+            assert!(slot.lateral_m * pack.grid_slots[index - 1].lateral_m < 0.0);
+        }
+    }
+
+    // Pit lane: left side of the main straight, 80 km/h, wrapping past the line.
+    let pit = &pack.pit_lane;
+    assert_eq!(pit.speed_limit_kmh, 80.0);
+    assert_eq!(pit.side, Side::Left);
+    assert!(pit.exit_s_m < pit.entry_s_m);
+    assert!(pit.entry_s_m > 4744.0 && pit.entry_s_m < length_m);
+    assert!(pit.exit_s_m > 0.0 && pit.exit_s_m < 260.0);
+    assert_eq!(pit.boxes.len(), PIT_BOX_COUNT);
+    assert!(pit.path.len() >= 20);
+    for (index, pit_box) in pit.boxes.iter().enumerate() {
+        assert_eq!(pit_box.slot as usize, index + 1);
+        assert!(pit_box.s_m > pit.entry_s_m && pit_box.s_m < length_m);
+        if index > 0 {
+            assert!(pit_box.s_m > pit.boxes[index - 1].s_m);
+        }
+    }
+
+    // Kerbs, run-off, barriers and scenery anchors.
+    assert!(pack.kerbs.len() >= 16);
+    assert!(pack.kerbs.iter().any(|kerb| kerb.side == Side::Left));
+    assert!(pack.kerbs.iter().any(|kerb| kerb.side == Side::Right));
+    assert!(pack.run_off.len() >= 8);
+    assert!(
+        pack.run_off
+            .iter()
+            .any(|area| area.surface == engine::track::RunOffSurface::Gravel)
+    );
+    assert!(
+        pack.run_off
+            .iter()
+            .any(|area| area.surface == engine::track::RunOffSurface::Asphalt)
+    );
+    for side in [Side::Left, Side::Right] {
+        let mut covered_to = 0.0;
+        let mut count = 0;
+        for barrier in pack.barriers.iter().filter(|barrier| barrier.side == side) {
+            assert!((barrier.start_s_m - covered_to).abs() < 0.01);
+            assert!(barrier.end_s_m > barrier.start_s_m);
+            covered_to = barrier.end_s_m;
+            count += 1;
+        }
+        assert!(count >= 10, "{side:?} should have a full set of barriers");
+        assert!((covered_to - length_m).abs() < 0.01);
+    }
+    assert!(pack.scenery_anchors.len() >= 20);
+    for kind in [
+        SceneryKind::Grandstand,
+        SceneryKind::PitBuilding,
+        SceneryKind::StartGantry,
+        SceneryKind::TreeCluster,
+        SceneryKind::MarshalPost,
+        SceneryKind::BigScreen,
+    ] {
+        assert!(
+            pack.scenery_anchors
+                .iter()
+                .any(|anchor| anchor.kind == kind),
+            "missing scenery kind {kind:?}"
+        );
+    }
+    assert!(pack.features.bridges.is_empty());
+    assert!(pack.features.tunnels.is_empty());
+}
+
+#[test]
+fn buddh_has_two_straight_mode_zones_and_overtake_on_both_long_straights() {
+    let pack = load_buddh();
+    let length_m = pack.centerline.length_m;
+    let corner = |turns: &str| {
+        pack.corners
+            .iter()
+            .find(|corner| corner.turns == turns)
+            .unwrap_or_else(|| panic!("missing corner {turns}"))
+    };
+
+    let zones = &pack.straight_mode_zones;
+    assert_eq!(zones.len(), 2);
+    let names: Vec<&str> = zones.iter().map(|zone| zone.name.as_str()).collect();
+    assert_eq!(names, ["t3_t4", "start_finish"]);
+    let t3_t4 = &zones[0];
+    assert_eq!(t3_t4.start_s_m, corner("T3").exit_s_m);
+    assert_eq!(t3_t4.end_s_m, corner("T4").entry_s_m);
+    assert!(t3_t4.end_s_m - t3_t4.start_s_m > 1000.0);
+    let start_finish = &zones[1];
+    assert!(
+        start_finish.end_s_m < start_finish.start_s_m,
+        "wraps the line"
+    );
+    assert_eq!(start_finish.start_s_m, corner("T16").exit_s_m);
+    assert_eq!(start_finish.end_s_m, corner("T1").entry_s_m);
+    assert!(start_finish.start_s_m < length_m);
+
+    // Two Overtake pairs: detection before Turn 3 / activation after Turn 3,
+    // and detection after Turn 15 / activation after Turn 16.
+    assert_eq!(pack.overtake.len(), 2);
+    let back_straight = &pack.overtake[0];
+    assert!(back_straight.detection_s_m < corner("T3").entry_s_m);
+    assert!(corner("T3").entry_s_m - back_straight.detection_s_m < 120.0);
+    assert_eq!(back_straight.activation_s_m, corner("T3").exit_s_m);
+    let start_finish_straight = &pack.overtake[1];
+    assert!(start_finish_straight.detection_s_m > corner("T15").exit_s_m);
+    assert!(start_finish_straight.activation_s_m > corner("T16").exit_s_m);
+    assert!(start_finish_straight.activation_s_m > start_finish_straight.detection_s_m);
+    assert!(start_finish_straight.activation_s_m < length_m);
+}
+
+#[test]
+fn buddh_racing_line_and_provenance_are_labelled() {
+    let pack = load_buddh();
+    let line = &pack.racing_line;
+    let count = pack.centerline.points.len();
+    assert_eq!(line.offset_m.len(), count);
+    assert_eq!(line.speed_kmh.len(), count);
+    assert!(line.source.starts_with("estimated"));
+    let slowest = line.speed_kmh.iter().copied().fold(f64::INFINITY, f64::min);
+    let fastest = line
+        .speed_kmh
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        (50.0..=120.0).contains(&slowest),
+        "slowest {slowest:.1} km/h"
+    );
+    assert!(
+        (300.0..=350.0).contains(&fastest),
+        "fastest {fastest:.1} km/h"
+    );
+    assert!(
+        (60.0..=110.0).contains(&line.speed_model.estimated_lap_time_s),
+        "estimated lap {:.2} s",
+        line.speed_model.estimated_lap_time_s
+    );
+
+    let provenance = &pack.provenance;
+    assert_eq!(provenance.source, "OpenStreetMap");
+    assert!(
+        provenance
+            .source_url
+            .contains("openstreetmap.org/relation/2532569")
+    );
+    assert_eq!(provenance.osm_base_timestamp, "2026-12-20T09:19:36Z");
+    assert_eq!(provenance.license, "ODbL 1.0");
+    assert_eq!(provenance.attribution, "© OpenStreetMap contributors");
+    assert!(!provenance.official_f1_fia_maps_or_satellite_imagery_used);
+    assert!(!provenance.tum_racetrack_database_used);
+    assert_eq!(provenance.draft, "data/tracks/drafts/buddh.json");
+    let sources = &provenance.field_sources;
+    for key in [
+        "centerline",
+        "start_finish",
+        "sectors",
+        "corners",
+        "banking",
+        "width_profile",
+        "elevation_profile",
+        "grid_slots",
+        "pit_lane",
+        "straight_mode_zones",
+        "overtake",
+        "kerbs",
+        "run_off",
+        "barriers",
+        "track_limit_boundary",
+        "racing_line",
+        "racing_line_speed_profile",
+        "scenery_anchors",
+        "features",
+    ] {
+        assert!(sources.contains_key(key), "missing field source for {key}");
+    }
+    assert!(sources["centerline"].contains("OpenStreetMap"));
+    assert!(sources["start_finish"].contains("OpenStreetMap"));
+    assert!(sources["straight_mode_zones"].contains("sourced"));
+    assert!(sources["overtake"].contains("sourced"));
+    for estimated in [
+        "sectors",
+        "corners",
+        "banking",
+        "width_profile",
+        "elevation_profile",
+        "grid_slots",
+        "pit_lane",
+        "kerbs",
+        "run_off",
+        "barriers",
+        "racing_line",
+        "racing_line_speed_profile",
+        "scenery_anchors",
+    ] {
+        assert!(
+            sources[estimated].contains("estimated"),
+            "{estimated} must be labelled estimated: {}",
+            sources[estimated]
+        );
+    }
 }
