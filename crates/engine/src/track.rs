@@ -331,6 +331,11 @@ pub struct Overtake {
     pub activation_z: f64,
 }
 
+/// Lateral band over which kerb contact fades in before the kerb edge and out
+/// past its outer edge, m (about one tyre width; tuned so kerb rumble starts
+/// when a wheel clips the kerb).
+const KERB_EDGE_OVERLAP_M: f64 = 0.25;
+
 /// Kerb strip beside the track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Kerb {
@@ -729,6 +734,44 @@ impl TrackGeometry {
     pub fn is_on_track(&self, s_m: f64, d_m: f64) -> bool {
         let (left, right) = self.width_at(s_m);
         d_m <= left && d_m >= -right
+    }
+
+    /// How far a car at station `s_m` and signed lateral offset `d_m` is on a
+    /// kerb: 0.0 away from kerbs, 1.0 across the kerb strip. Fades in over the
+    /// last `KERB_EDGE_OVERLAP_M` of tarmac before the kerb edge and out past
+    /// the kerb's outer edge. Positive `d_m` is the left side.
+    pub fn kerb_contact(&self, s_m: f64, d_m: f64) -> f64 {
+        let length = self.samples.length_m();
+        if length <= 0.0 {
+            return 0.0;
+        }
+        let s = s_m.rem_euclid(length);
+        let (left, right) = self.width_at(s);
+        let (side, edge) = if d_m >= 0.0 {
+            (Side::Left, left)
+        } else {
+            (Side::Right, right)
+        };
+        let offset = d_m.abs() - edge;
+        let mut contact: f64 = 0.0;
+        for kerb in &self.pack.kerbs {
+            if kerb.side != side {
+                continue;
+            }
+            let in_span = if kerb.start_s_m <= kerb.end_s_m {
+                s >= kerb.start_s_m && s <= kerb.end_s_m
+            } else {
+                s >= kerb.start_s_m || s <= kerb.end_s_m
+            };
+            if !in_span {
+                continue;
+            }
+            let enter = ((offset + KERB_EDGE_OVERLAP_M) / KERB_EDGE_OVERLAP_M).clamp(0.0, 1.0);
+            let leave = ((kerb.width_m + KERB_EDGE_OVERLAP_M - offset) / KERB_EDGE_OVERLAP_M)
+                .clamp(0.0, 1.0);
+            contact = contact.max(enter.min(leave));
+        }
+        contact
     }
 
     /// True when `s_m` sits inside a Straight Mode zone. An empty zone list

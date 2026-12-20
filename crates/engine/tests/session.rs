@@ -872,3 +872,24 @@ fn monaco_input_logs_round_trip_through_the_canonical_format() {
     assert_eq!(first, second);
     assert_eq!(first.ticks, log.actions.len() as u64);
 }
+
+#[test]
+fn snapshot_reports_the_shift_cut_while_a_gear_change_is_in_progress() {
+    let track = monza();
+    let idle = ActionState::default();
+    let up = idle.with(ActionState::SHIFT_UP, true);
+    let mut session = Session::new(track, config(4));
+    assert!(!session.snapshot().shift_cut, "no cut before shifting");
+    session.tick(up);
+    assert!(
+        session.snapshot().shift_cut,
+        "an upshift starts the engine shift cut"
+    );
+    for _ in 0..60 {
+        session.tick(idle);
+    }
+    assert!(
+        !session.snapshot().shift_cut,
+        "the 80 ms shift cut ends before 120 ms"
+    );
+}

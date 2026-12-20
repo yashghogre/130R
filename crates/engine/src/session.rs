@@ -67,6 +67,10 @@ pub struct SessionSnapshot {
     pub yaw: f64,
     pub s_m: f64,
     pub d_m: f64,
+    /// How far the car is across a kerb at its lateral offset, 0..=1.
+    pub kerb_contact: f64,
+    /// True while a gear shift torque cut is active.
+    pub shift_cut: bool,
     pub aero_mode: AeroMode,
     /// Weather preset fixed for the session (Dry, Light rain or Heavy rain).
     pub weather: WeatherPreset,
@@ -528,6 +532,8 @@ impl Session {
             yaw: base.yaw,
             s_m: base.s,
             d_m: base.d,
+            kerb_contact: self.sim.track.kerb_contact(base.s, base.d),
+            shift_cut: self.sim.car.state.shift_timer > 0.0,
             aero_mode: base.aero_mode,
             weather: base.weather,
             compound: base.compound,

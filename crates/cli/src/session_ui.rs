@@ -20,6 +20,7 @@ use engine::session::{Session, SessionConfig, SessionSnapshot, interpolate_pose}
 use engine::sim::{DEFAULT_SUBSTEPS, TickAccumulator};
 use engine::track::{TrackGeometry, TrackPack};
 
+use crate::audio_out::AudioSession;
 use crate::caps::{self, DisplayPath, EnvHints};
 use crate::keyboard::{HeldKeys, KeyboardEnhancement};
 use crate::textmode::{
@@ -204,6 +205,7 @@ pub fn run(
                         Session::new(track.clone(), config),
                         config,
                         bindings,
+                        settings,
                     )
                 }
             }
@@ -216,6 +218,7 @@ pub fn run(
                 Session::new(track.clone(), config),
                 config,
                 bindings,
+                settings,
             )
         }
     };
@@ -237,6 +240,7 @@ fn run_loop(
     mut session: Session,
     config: SessionConfig,
     bindings: &Bindings,
+    settings: &Settings,
 ) -> LoopExit {
     let (cols, rows) = terminal::size().unwrap_or((120, 30));
     let mut view = View::new(
@@ -258,6 +262,8 @@ fn run_loop(
     let mut last_frame = Instant::now();
     let mut prev = session.snapshot();
     let mut current = prev;
+    let audio = AudioSession::start(settings);
+    audio.publish(current);
 
     let outcome = loop {
         let frame_start = Instant::now();
@@ -295,6 +301,7 @@ fn run_loop(
         }
 
         if state == PauseState::Running {
+            session.set_paused(false);
             let now = Instant::now();
             let elapsed_ns = now
                 .saturating_duration_since(last_frame)
@@ -312,8 +319,11 @@ fn run_loop(
                 prev = current;
                 current = session.snapshot();
             }
+            audio.publish(current);
         } else {
             last_frame = Instant::now();
+            session.set_paused(true);
+            audio.publish(session.snapshot());
         }
 
         let alpha = if state == PauseState::Running {
@@ -329,6 +339,8 @@ fn run_loop(
             thread::sleep(frame_budget - spent);
         }
     };
+    // Quitting stops the audio stream and joins the audio thread cleanly.
+    drop(audio);
 
     let log = InputLog {
         preset: config.preset,

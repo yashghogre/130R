@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use engine::input::{Action, BindingConflict, Bindings, Key, Layout};
 use engine::profile::{
-    Camera, DisplayOverride, PROFILE_FILE_NAME, PROFILE_SCHEMA_VERSION, Profile, ProfileError,
-    ResolutionTier, Settings, profile_path, validate_name,
+    Camera, DEFAULT_VOLUME, DisplayOverride, PROFILE_FILE_NAME, PROFILE_SCHEMA_VERSION, Profile,
+    ProfileError, ResolutionTier, Settings, profile_path, validate_name,
 };
 
 struct TempDir(PathBuf);
@@ -423,6 +423,61 @@ fn saving_replaces_the_profile_without_leaving_a_temporary_file() {
         .collect();
     entries.sort();
     assert_eq!(entries, vec![PROFILE_FILE_NAME.to_string()]);
+}
+
+#[test]
+fn sound_settings_default_to_on_at_moderate_volume_and_persist() {
+    let temp = TempDir::new("sound-settings");
+    let dir = temp.path();
+    let mut profile = Profile::new("Yash").unwrap();
+    assert!(profile.settings.sound_on, "Sound is on by default");
+    assert_eq!(profile.settings.volume, DEFAULT_VOLUME);
+    assert_eq!(DEFAULT_VOLUME, 50, "default Volume is moderate");
+
+    profile.settings.sound_on = false;
+    profile.settings.volume = 30;
+    profile.save_to_dir(dir).unwrap();
+    let loaded = Profile::load_from_dir(dir).unwrap().expect("profile loads");
+    assert!(!loaded.settings.sound_on);
+    assert_eq!(loaded.settings.volume, 30);
+    let raw = fs::read_to_string(profile_path(dir)).unwrap();
+    assert!(raw.contains("\"sound_on\": false"), "profile file: {raw}");
+    assert!(raw.contains("\"volume\": 30"), "profile file: {raw}");
+}
+
+#[test]
+fn an_older_profile_without_sound_settings_loads_with_defaults() {
+    let temp = TempDir::new("older-sound-settings");
+    let dir = temp.path();
+    let legacy = "{\n  \"schema_version\": 1,\n  \"name\": \"Yash\",\n  \"settings\": {\"camera\": \"t_cam\"}\n}\n";
+    fs::write(profile_path(dir), legacy).unwrap();
+
+    let loaded = Profile::load_from_dir(dir)
+        .unwrap()
+        .expect("older profile loads");
+    assert_eq!(loaded.settings.camera, Camera::Tcam);
+    assert!(loaded.settings.sound_on);
+    assert_eq!(loaded.settings.volume, DEFAULT_VOLUME);
+}
+
+#[test]
+fn a_volume_above_one_hundred_is_refused_on_load_and_save() {
+    let temp = TempDir::new("volume-range");
+    let dir = temp.path();
+    let mut profile = Profile::new("Yash").unwrap();
+    profile.settings.volume = 101;
+    assert!(matches!(
+        profile.save_to_dir(dir),
+        Err(ProfileError::Invalid { .. })
+    ));
+    assert!(!profile_path(dir).exists());
+
+    let too_loud = "{\n  \"schema_version\": 1,\n  \"name\": \"Yash\",\n  \"settings\": {\"volume\": 150}\n}\n";
+    fs::write(profile_path(dir), too_loud).unwrap();
+    assert!(matches!(
+        Profile::load_from_dir(dir),
+        Err(ProfileError::Invalid { .. })
+    ));
 }
 
 #[test]

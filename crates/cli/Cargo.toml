@@ -11,10 +11,14 @@ path = "src/main.rs"
 
 [dependencies]
 # 130R dependencies (all MIT OR Apache-2.0 compatible; see docs/3d-view.md for why each is here):
+# - audio: procedural sound synthesis and mixing (pure, no device I/O).
+# - cpal: CoreAudio output stream for the sound, owned by the cli audio thread.
 # - wgpu: offscreen GPU renderer for the 3D view (Metal on macOS, Vulkan on Linux).
 # - base64 + flate2: Kitty graphics protocol payload framing and inline zlib fallback.
 # - crossterm + engine: existing terminal and simulation crates.
+audio = { path = "../audio" }
 base64 = "0.22"
+cpal = "0.18.2"
 crossterm = "0.29"
 engine = { path = "../engine" }
 flate2 = { version = "1", features = ["zlib-rs"] }
