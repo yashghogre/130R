@@ -87,6 +87,7 @@ const MAIN_ITEMS: &[&str] = &[
 
 const MENU_TIME_TRIAL: usize = 0;
 const MENU_QUICK_RACE: usize = 1;
+const MENU_GRAND_PRIX: usize = 2;
 const MENU_RECORDS: usize = 4;
 const MENU_SETTINGS: usize = 5;
 const MENU_QUIT: usize = 6;
@@ -162,6 +163,10 @@ impl Default for QuickRaceChoices {
         }
     }
 }
+
+/// Rows of the Grand Prix setup: the Quick Race rows without Grid slot
+/// (Qualifying sets the grid).
+const GRAND_PRIX_ROW_COUNT: usize = QuickRaceChoices::ROW_COUNT - 1;
 
 impl QuickRaceChoices {
     const ROW_COUNT: usize = 8;
@@ -282,6 +287,23 @@ impl QuickRaceChoices {
                 grid_slot_label(self.grid_slot)
             ),
             _ => String::new(),
+        }
+    }
+
+    /// Race configuration for the chosen options: Quick Race uses the chosen
+    /// Grid slot; Grand Prix ignores it because Qualifying sets the grid.
+    fn race_config(&self, seed: u64) -> RaceConfig {
+        RaceConfig {
+            preset: self.preset(),
+            calibration: SteeringCalibration::X,
+            substeps: DEFAULT_SUBSTEPS,
+            seed,
+            weather: self.weather(),
+            compound: self.compound(),
+            distance: self.distance(),
+            difficulty: self.difficulty(),
+            team: self.team_index as u8,
+            grid_slot: self.grid_slot,
         }
     }
 }
@@ -463,6 +485,10 @@ enum Screen {
         selected: usize,
         choices: QuickRaceChoices,
     },
+    GrandPrixSetup {
+        selected: usize,
+        choices: QuickRaceChoices,
+    },
     Settings {
         selected: usize,
         message: Option<String>,
@@ -556,6 +582,7 @@ impl App {
 
         let mut start_session: Option<(usize, Preset, WeatherPreset, Compound)> = None;
         let mut start_race: Option<QuickRaceChoices> = None;
+        let mut start_grand_prix: Option<QuickRaceChoices> = None;
         match &mut self.screen {
             Screen::FirstRun { input, error } => match key.code {
                 KeyCode::Enter => match Profile::new(input) {
@@ -590,6 +617,12 @@ impl App {
                     }
                     MENU_QUICK_RACE => {
                         self.screen = Screen::QuickRaceSetup {
+                            selected: 0,
+                            choices: QuickRaceChoices::default(),
+                        };
+                    }
+                    MENU_GRAND_PRIX => {
+                        self.screen = Screen::GrandPrixSetup {
                             selected: 0,
                             choices: QuickRaceChoices::default(),
                         };
@@ -729,6 +762,20 @@ impl App {
                     };
                 }
                 KeyCode::Enter => start_race = Some(*choices),
+                _ => {}
+            },
+            Screen::GrandPrixSetup { selected, choices } => match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => *selected = (*selected + 1).min(GRAND_PRIX_ROW_COUNT - 1),
+                KeyCode::Left => choices.adjust(*selected, -1),
+                KeyCode::Right => choices.adjust(*selected, 1),
+                KeyCode::Esc => {
+                    self.screen = Screen::MainMenu {
+                        selected: MENU_GRAND_PRIX,
+                        message: None,
+                    };
+                }
+                KeyCode::Enter => start_grand_prix = Some(*choices),
                 _ => {}
             },
             Screen::Records => match key.code {
@@ -948,6 +995,9 @@ impl App {
         if let Some(choices) = start_race {
             return self.start_race(choices);
         }
+        if let Some(choices) = start_grand_prix {
+            return self.start_grand_prix(choices);
+        }
         Ok(Flow::Continue)
     }
 
@@ -995,18 +1045,7 @@ impl App {
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(race_ui::DEFAULT_RACE_SEED);
-        let config = RaceConfig {
-            preset: choices.preset(),
-            calibration: SteeringCalibration::X,
-            substeps: DEFAULT_SUBSTEPS,
-            seed,
-            weather: choices.weather(),
-            compound: choices.compound(),
-            distance: choices.distance(),
-            difficulty: choices.difficulty(),
-            team: choices.team_index as u8,
-            grid_slot: choices.grid_slot,
-        };
+        let config = choices.race_config(seed);
         let settings = self.profile().settings.clone();
         let player_name = self.profile().name.clone();
         let outcome = race_ui::run(
@@ -1018,6 +1057,34 @@ impl App {
         )?;
         self.screen = Screen::MainMenu {
             selected: MENU_QUICK_RACE,
+            message: None,
+        };
+        Ok(match outcome {
+            session_ui::SessionOutcome::QuitToMenu => Flow::Continue,
+            session_ui::SessionOutcome::QuitApp => Flow::Quit,
+        })
+    }
+
+    /// Starts the chosen Grand Prix (Qualifying, then the race from the
+    /// Qualifying grid) and returns to the main menu when it ends (or quits
+    /// the app on Ctrl-C).
+    fn start_grand_prix(&mut self, choices: QuickRaceChoices) -> Result<Flow, String> {
+        let seed = std::env::var("130R_RACE_SEED")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(race_ui::DEFAULT_RACE_SEED);
+        let config = choices.race_config(seed);
+        let settings = self.profile().settings.clone();
+        let player_name = self.profile().name.clone();
+        let outcome = race_ui::run_grand_prix(
+            choices.track_id(),
+            config,
+            &settings.bindings,
+            &settings,
+            &player_name,
+        )?;
+        self.screen = Screen::MainMenu {
+            selected: MENU_GRAND_PRIX,
             message: None,
         };
         Ok(match outcome {
@@ -1050,6 +1117,9 @@ impl App {
             } => self.compound_picker_lines(*track_index, *preset, *selected),
             Screen::QuickRaceSetup { selected, choices } => {
                 self.quick_race_setup_lines(*selected, choices)
+            }
+            Screen::GrandPrixSetup { selected, choices } => {
+                self.grand_prix_setup_lines(*selected, choices)
             }
             Screen::Settings { selected, message } => {
                 self.settings_lines(*selected, message.as_deref())
@@ -1244,6 +1314,32 @@ impl App {
         }
         lines.push(String::new());
         lines.push("  Esc or Enter back to the main menu".to_string());
+        lines
+    }
+
+    fn grand_prix_setup_lines(&self, selected: usize, choices: &QuickRaceChoices) -> Vec<String> {
+        let mut lines = vec![
+            "  130R - Grand Prix - Setup".to_string(),
+            format!("  Player profile: {}", self.profile().name),
+            String::new(),
+        ];
+        for (index, label) in QUICK_RACE_ROW_LABELS[..GRAND_PRIX_ROW_COUNT]
+            .iter()
+            .enumerate()
+        {
+            let marker = if index == selected { ">" } else { " " };
+            lines.push(format!(
+                "  {marker} {label:<18} {}",
+                choices.value_text(index)
+            ));
+        }
+        lines.push(String::new());
+        lines.push(
+            "  Qualifying first: one out-lap and one timed flying lap set the grid.".to_string(),
+        );
+        lines.push(
+            "  Up/Down move   Left/Right change   Enter start Qualifying   Esc back".to_string(),
+        );
         lines
     }
 

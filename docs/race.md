@@ -61,8 +61,8 @@ teams, sponsors and colours are invented for 130R: no real team, driver,
 sponsor or F1/FIA mark appears. Every car is a Spec car; teams differ only in
 name, driver names and livery colours. The roster is a reusable engine API:
 `TEAMS`, `Team { name, drivers: [seat 0, seat 1], palette }`, `ai_field(team)`,
-`selected_team(team)` and `clamp_team(team)` are public, so the Grand Prix
-setup (ticket 18) can use the same team picker and field builder.
+`selected_team(team)` and `clamp_team(team)` are public, and the Grand Prix
+setup uses the same team picker and field builder ([grand-prix.md](grand-prix.md)).
 
 | Team | Livery (palette index) | Seat 0 (player's seat) | Seat 1 (AI teammate) |
 | --- | --- | --- | --- |
@@ -662,5 +662,7 @@ layout is compact (header 3 lines + 20 rows + 1 footer = 24 lines) so a whole
 - Real-terminal live 20-car 3D frame timing was not measured in kitty or
   Ghostty; only the headless fake-Kitty PTY frame-stat probe above and the
   Time Trial real-terminal baseline in [3d-view.md](3d-view.md) exist.
-- Team selection is in Quick Race only; Grand Prix (ticket 18) reuses the
-  engine roster API, and Time Trial still uses team 0's livery.
+- Team selection is in Time Trial, Quick Race and Grand Prix; the Time Trial
+  choice is saved in the Player profile and sets the player's livery
+  ([time-trial.md](time-trial.md)). Grand Prix Qualifying and the race from
+  the Qualifying grid are documented in [grand-prix.md](grand-prix.md).

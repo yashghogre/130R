@@ -1,6 +1,7 @@
-//! Quick Race: a deterministic multi-car race on a track pack with the player
-//! plus 19 AI cars on a 20-car grid, a five-red-light standing start, positions,
-//! timing, pit stops and race-end classification.
+//! Quick Race and the Grand Prix race: a deterministic multi-car race on a
+//! track pack with the player plus 19 AI cars on a 20-car grid (the Quick Race
+//! grid or the Grand Prix grid earned in Qualifying), a five-red-light standing
+//! start, positions, timing, pit stops and race-end classification.
 //!
 //! The player's car runs the production [`Session`] rules (tyres, weather,
 //! Active Aero, energy, MFD, Pit Assist and the manual pit stop). Each AI car
@@ -15,15 +16,17 @@ use std::cmp::Ordering;
 use crate::TICK_MS;
 pub use crate::ai::AiDifficulty;
 use crate::ai::{
-    AI_CAR_COUNT, AI_LOOKAHEAD_MAX_M, AI_LOOKAHEAD_MIN_M, AI_LOOKAHEAD_S, AiDriver, CarLoc,
-    RACE_CAR_COUNT, RaceRng, aero_mode_for, ai_fresh_compound, ai_front_lock, ai_pedals,
-    ai_requests_pit, ai_wheelspin, steer_to_point, with_gear_shift, wrap_delta,
+    AI_CAR_COUNT, AI_LOOKAHEAD_MAX_M, AI_LOOKAHEAD_MIN_M, AI_LOOKAHEAD_S, AI_PACE_OFFSET_RANGE,
+    AiDriver, CarLoc, RACE_CAR_COUNT, RaceRng, aero_mode_for, ai_driver_rng, ai_fresh_compound,
+    ai_front_lock, ai_pedals, ai_requests_pit, ai_wheelspin, steer_to_point, with_gear_shift,
+    wrap_delta,
 };
 use crate::car::{
     AERO_DAMAGE_HEAVY_IMPACT_MS, AERO_DAMAGE_MIN_IMPACT_MS, AeroDamage, AeroMode, Assists, Car,
     CarControls, CarParams, Compound, HIGH_WEAR_THRESHOLD, WeatherPreset,
 };
 use crate::input::{ActionState, Preset, SteeringCalibration};
+use crate::qualifying::QualifyingResult;
 use crate::roster::{self, FieldDriver};
 use crate::session::{
     LaunchOutcome, PIT_BOX_HALF_LENGTH_M, PIT_BOX_HALF_WIDTH_M, PIT_STOP_MAX_SPEED_KMH,
@@ -255,7 +258,22 @@ pub fn official_lap_count(circuit: &str) -> u32 {
     }
 }
 
-/// Configuration for a Quick Race.
+/// Starting Compound for the AI cars of a race or Qualifying: wet Weather
+/// presets force intermediates or wets; in Dry, Short uses Soft and Standard
+/// or Full uses Medium.
+pub fn ai_starting_compound(weather: WeatherPreset, distance: RaceDistance) -> Compound {
+    if weather.is_wet() {
+        weather.starting_compound(Compound::Medium)
+    } else {
+        match distance {
+            RaceDistance::Short => Compound::Soft,
+            RaceDistance::Standard | RaceDistance::Full => Compound::Medium,
+        }
+    }
+}
+
+/// Configuration for a Quick Race or a Grand Prix session (Qualifying and the
+/// race use the same options).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RaceConfig {
     pub preset: Preset,
@@ -271,7 +289,8 @@ pub struct RaceConfig {
     /// Player's team index (0..=9), which also picks the player's livery and
     /// teammate; defaults to team 0.
     pub team: u8,
-    /// Player's grid slot, 1 (pole) to 20 (last). Defaults to last.
+    /// Player's grid slot, 1 (pole) to 20 (last), for Quick Race. Defaults to
+    /// last. Grand Prix ignores it: Qualifying sets the grid.
     pub grid_slot: u8,
 }
 
@@ -570,6 +589,76 @@ impl RaceSession {
         config.substeps = config.substeps.max(1);
         config.compound = config.weather.starting_compound(config.compound);
         config.grid_slot = config.grid_slot.clamp(1, RACE_CAR_COUNT as u8);
+
+        // AI cars fill the remaining grid slots by pace score: the driver's
+        // seeded pace offset plus a seeded grid variation.
+        let mut grid_rng = RaceRng::new(config.seed ^ 0x4752_4944_0000_0002);
+        let mut order: [usize; AI_CAR_COUNT] = std::array::from_fn(|index| index);
+        let mut scores = [0.0_f64; AI_CAR_COUNT];
+        for (index, score) in scores.iter_mut().enumerate() {
+            let mut rng = ai_driver_rng(config.seed, index);
+            let pace_offset = rng.range(-AI_PACE_OFFSET_RANGE, AI_PACE_OFFSET_RANGE);
+            let grid_variation = grid_rng.range(-AI_GRID_VARIATION, AI_GRID_VARIATION);
+            *score = pace_offset + grid_variation;
+        }
+        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
+
+        let remaining_slots: Vec<u8> = (1..=RACE_CAR_COUNT as u8)
+            .filter(|slot| *slot != config.grid_slot)
+            .collect();
+        // slots[car index] = grid slot: index 0 is the player, 1..=19 the AI
+        // cars in roster order.
+        let mut slots = [config.grid_slot; RACE_CAR_COUNT];
+        for (rank, &driver_index) in order.iter().enumerate() {
+            slots[1 + driver_index] = remaining_slots[rank];
+        }
+        Self::build(track, config, slots)
+    }
+
+    /// Builds a Grand Prix race from a Qualifying classification: every car
+    /// lines up in its Qualifying grid slot (the player at the earned slot),
+    /// with the same Weather preset, starting Compounds, Race distance, AI
+    /// difficulty and team as `config`.
+    pub fn new_from_qualifying(
+        track: TrackGeometry,
+        config: RaceConfig,
+        qualifying: &QualifyingResult,
+    ) -> Self {
+        let mut config = config;
+        config.team = roster::clamp_team(config.team);
+        config.substeps = config.substeps.max(1);
+        config.compound = config.weather.starting_compound(config.compound);
+        // slots[car index] = grid slot 1..=20 from the Qualifying grid.
+        let mut slots = [0u8; RACE_CAR_COUNT];
+        for (position, &car) in qualifying.grid.iter().enumerate() {
+            if let Some(slot) = slots.get_mut(usize::from(car)) {
+                *slot = (position + 1) as u8;
+            }
+        }
+        // A QualifyingResult always holds each car once; guard against a
+        // hand-built one so no car starts on slot 0.
+        let mut seen = [false; RACE_CAR_COUNT];
+        let valid = slots.iter().all(|&slot| {
+            let index = usize::from(slot);
+            if slot == 0 || index > RACE_CAR_COUNT || seen[index - 1] {
+                false
+            } else {
+                seen[index - 1] = true;
+                true
+            }
+        });
+        if !valid {
+            for (index, slot) in slots.iter_mut().enumerate() {
+                *slot = (index + 1) as u8;
+            }
+        }
+        config.grid_slot = slots[0];
+        Self::build(track, config, slots)
+    }
+
+    /// Shared race builder: `slots[car index]` is the car's grid slot (1 pole
+    /// to 20 last); index 0 is the player and 1..=19 the AI cars in roster order.
+    fn build(track: TrackGeometry, config: RaceConfig, slots: [u8; RACE_CAR_COUNT]) -> Self {
         let total_laps = config
             .distance
             .laps(official_lap_count(&track.pack().circuit));
@@ -590,40 +679,10 @@ impl RaceSession {
         ];
         let lights_out_at = lights_on_at[4] + hold_ticks;
 
-        // AI drivers and the seeded grid order: faster pace score takes the
-        // best remaining grid slot.
         let field: [FieldDriver; AI_CAR_COUNT] = roster::ai_field(config.team);
-        let mut grid_rng = RaceRng::new(config.seed ^ 0x4752_4944_0000_0002);
-        let mut order: [usize; AI_CAR_COUNT] = std::array::from_fn(|index| index);
-        let mut scores = [0.0_f64; AI_CAR_COUNT];
-        let mut drivers: Vec<Option<AiDriver>> = Vec::with_capacity(AI_CAR_COUNT);
-        let mut driver_rngs = Vec::with_capacity(AI_CAR_COUNT);
-        for (index, score) in scores.iter_mut().enumerate() {
-            let mut rng = RaceRng::new(
-                config
-                    .seed
-                    .wrapping_add(0x4149_0000_0000_0000)
-                    .wrapping_add((index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
-            );
-            let grid_variation = grid_rng.range(-AI_GRID_VARIATION, AI_GRID_VARIATION);
-            let driver =
-                AiDriver::new(config.difficulty, &mut rng, &track.pack().corners, length_m);
-            *score = driver.pace_offset + grid_variation;
-            drivers.push(Some(driver));
-            driver_rngs.push(rng);
-        }
-        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
 
-        let remaining_slots: Vec<u8> = (1..=RACE_CAR_COUNT as u8)
-            .filter(|slot| *slot != config.grid_slot)
-            .collect();
-        let mut ai_slot = [0u8; AI_CAR_COUNT];
-        for (rank, &driver_index) in order.iter().enumerate() {
-            ai_slot[driver_index] = remaining_slots[rank];
-        }
-
-        // Player on the chosen grid slot.
-        let player_grid_slot = grid_slot_pose(&track, config.grid_slot);
+        // Player on their grid slot.
+        let player_grid_slot = grid_slot_pose(&track, slots[0]);
         let player_grid = (player_grid_slot.x, player_grid_slot.z);
         let mut player = Session::new(
             track.clone(),
@@ -649,17 +708,10 @@ impl RaceSession {
         player.set_lap_invalidation(false);
         player.set_reset_penalty_ms(0);
 
-        // AI cars on the remaining grid slots, on the Compound rule
-        // (Dry: Short -> soft, Standard/Full -> medium; wet presets force
-        // intermediates or wets).
-        let ai_compound = if config.weather.is_wet() {
-            config.weather.starting_compound(Compound::Medium)
-        } else {
-            match config.distance {
-                RaceDistance::Short => Compound::Soft,
-                RaceDistance::Standard | RaceDistance::Full => Compound::Medium,
-            }
-        };
+        // AI cars on their grid slots, on the Compound rule (Dry: Short ->
+        // soft, Standard/Full -> medium; wet presets force intermediates or
+        // wets).
+        let ai_compound = ai_starting_compound(config.weather, config.distance);
         let mut ai = Vec::with_capacity(AI_CAR_COUNT);
         let mut locs = [CarLoc::default(); RACE_CAR_COUNT];
         locs[0] = CarLoc {
@@ -668,13 +720,15 @@ impl RaceSession {
             speed_ms: 0.0,
             on_track: true,
         };
-        for (driver_index, driver_slot) in ai_slot.iter().enumerate() {
+        for (driver_index, driver_slot) in slots[1..].iter().enumerate() {
             let slot = grid_slot_pose(&track, *driver_slot);
             let mut car = Car::new(CarParams::spec_2026());
             car.set_weather(config.weather);
             car.fit_compound(ai_compound);
             car.place_at_speed(slot.x, slot.z, slot.yaw, 0.0, 1);
-            let mut rng = driver_rngs[driver_index];
+            let mut rng = ai_driver_rng(config.seed, driver_index);
+            let driver =
+                AiDriver::new(config.difficulty, &mut rng, &track.pack().corners, length_m);
             let reaction_s =
                 config.difficulty.reaction_delay_s() + rng.range(0.0, AI_REACTION_SPREAD_S);
             let reaction_ticks = (reaction_s * 1000.0 / TICK_MS as f64).round() as u64;
@@ -685,9 +739,6 @@ impl RaceSession {
                 speed_ms: 0.0,
                 on_track: true,
             };
-            let driver = drivers[driver_index]
-                .take()
-                .expect("every AI driver was created once");
             ai.push(AiCar {
                 name: field[driver_index].name,
                 team: field[driver_index].team,

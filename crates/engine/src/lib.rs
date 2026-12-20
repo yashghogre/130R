@@ -13,6 +13,7 @@ pub mod input;
 pub mod log;
 pub mod mfd;
 pub mod profile;
+pub mod qualifying;
 pub mod race;
 pub mod records;
 pub mod roster;
@@ -30,6 +31,9 @@ pub use car::{
 pub use input::{ActionState, Preset, SteeringCalibration};
 pub use log::{InputLog, TrackId};
 pub use mfd::{MfdPage, MfdState};
+pub use qualifying::{
+    QualifyingEntry, QualifyingPhase, QualifyingResult, QualifyingSession, QualifyingSnapshot,
+};
 pub use race::{
     PenaltyKind, PenaltyNotice, RaceCarSnapshot, RaceConfig, RaceDistance, RacePhase, RaceSession,
     RaceSnapshot, official_lap_count,
