@@ -65,9 +65,13 @@ Grip is a multiplier on the dry soft baseline (peak friction `SPEC_MU_NOMINAL`
 - **High-wear threshold: 50% wear (`HIGH_WEAR_THRESHOLD = 0.50`).** When Tyre
   wear reaches the threshold, `high_wear_warning` turns true and the HUD shows
   `TYRE WEAR HIGH` (and the `TYRE` value turns amber).
-- A fresh set is fitted at a pit stop (pit stops arrive later; `Car::fit_compound`
-  sets the Compound and resets wear). Resetting to the track keeps the current
-  tyres and wear.
+- A fresh set is fitted at a pit stop: the stop fits the Compound chosen on
+  the MFD Pit page (Soft, Medium or Hard in Dry; forced intermediate or wet in
+  rain), resets Tyre wear to 0.0 and also repairs Aero damage, with no extra
+  time beyond the 2 s stop. `Car::fit_compound` sets the Compound and resets
+  wear; `Car::pit_stop` does both and repairs Aero damage. Resetting to the
+  track keeps the current tyres and wear. Pit stops and the pit limiter are
+  documented with measured numbers in [pit-damage.md](pit-damage.md).
 
 **Measured (Beginner, Dry, Soft, four Monza laps):**
 

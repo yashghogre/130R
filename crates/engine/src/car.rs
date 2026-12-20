@@ -599,6 +599,76 @@ pub fn wear_grip_factor(tyre_wear: f64) -> f64 {
     1.0 - WEAR_GRIP_LOSS * tyre_wear.clamp(0.0, 1.0)
 }
 
+// ---------------------------------------------------------------------------
+// Aero damage. Wall and car impacts above a threshold damage the front wing;
+// heavy impacts also damage the floor. Damage cuts downforce and adds drag
+// until a pit stop repairs it. The research report (§5.3, §7.1) describes the
+// rule but gives no coefficients, so every number below is tuned game balance
+// and measured by the headless tests in `crates/engine/tests/pit_damage.rs`.
+// ---------------------------------------------------------------------------
+
+/// Closing speed into a wall or another car below which there is no Aero
+/// damage, m/s (tuned: about 11 km/h of closing speed).
+pub const AERO_DAMAGE_MIN_IMPACT_MS: f64 = 3.0;
+/// Closing speed at or above which an impact is heavy and also damages the
+/// floor, m/s (tuned: about 43 km/h of closing speed).
+pub const AERO_DAMAGE_HEAVY_IMPACT_MS: f64 = 12.0;
+/// Share of downforce lost with a damaged front wing (tuned).
+pub const FRONT_WING_DOWNFORCE_LOSS: f64 = 0.15;
+/// Share of downforce lost with a damaged floor (tuned: the floor makes most
+/// of a 2026 car's downforce, so its loss is larger than the front wing's).
+pub const FLOOR_DOWNFORCE_LOSS: f64 = 0.20;
+/// Share of drag added by a damaged front wing (tuned).
+pub const FRONT_WING_DRAG_ADD: f64 = 0.10;
+/// Share of drag added by a damaged floor (tuned).
+pub const FLOOR_DRAG_ADD: f64 = 0.06;
+
+/// Severity of a wall or car impact (for Aero damage and collision rules).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ImpactSeverity {
+    Light,
+    Heavy,
+}
+
+/// Aero damage on the car: a damaged front wing and/or floor, repaired at any
+/// pit stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AeroDamage {
+    pub front_wing: bool,
+    pub floor: bool,
+}
+
+impl AeroDamage {
+    /// True when the front wing or the floor is damaged.
+    pub fn is_damaged(self) -> bool {
+        self.front_wing || self.floor
+    }
+
+    /// Share of downforce left after the damage (1.0 when undamaged).
+    pub fn downforce_scale(self) -> f64 {
+        let mut scale = 1.0;
+        if self.front_wing {
+            scale -= FRONT_WING_DOWNFORCE_LOSS;
+        }
+        if self.floor {
+            scale -= FLOOR_DOWNFORCE_LOSS;
+        }
+        scale
+    }
+
+    /// Drag multiplier after the damage (1.0 when undamaged).
+    pub fn drag_scale(self) -> f64 {
+        let mut scale = 1.0;
+        if self.front_wing {
+            scale += FRONT_WING_DRAG_ADD;
+        }
+        if self.floor {
+            scale += FLOOR_DRAG_ADD;
+        }
+        scale
+    }
+}
+
 /// Corner phase that selects which differential lock setting is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiffPhase {
@@ -1017,6 +1087,8 @@ pub struct Car {
     pub weather: WeatherPreset,
     /// Tyre wear, 0.0 fresh to 1.0 fully worn; lowers grip as it builds.
     pub tyre_wear: f64,
+    /// Aero damage from wall or car impacts; repaired at any pit stop.
+    pub aero_damage: AeroDamage,
 }
 
 impl Car {
@@ -1029,6 +1101,7 @@ impl Car {
             compound: Compound::Soft,
             weather: WeatherPreset::Dry,
             tyre_wear: 0.0,
+            aero_damage: AeroDamage::default(),
         }
     }
 
@@ -1036,6 +1109,60 @@ impl Car {
     pub fn fit_compound(&mut self, compound: Compound) {
         self.compound = compound;
         self.tyre_wear = 0.0;
+    }
+
+    /// Pit stop: fits a fresh set of `compound` (resetting Tyre wear) and
+    /// repairs all Aero damage.
+    pub fn pit_stop(&mut self, compound: Compound) {
+        self.fit_compound(compound);
+        self.aero_damage = AeroDamage::default();
+    }
+
+    /// Applies a wall or car impact at `closing_speed_ms` (m/s). Returns the
+    /// severity when it causes Aero damage: light impacts damage the front
+    /// wing, heavy impacts also damage the floor. Below the damage threshold
+    /// nothing changes and `None` is returned.
+    pub fn apply_impact(&mut self, closing_speed_ms: f64) -> Option<ImpactSeverity> {
+        if !closing_speed_ms.is_finite() || closing_speed_ms < AERO_DAMAGE_MIN_IMPACT_MS {
+            return None;
+        }
+        self.aero_damage.front_wing = true;
+        if closing_speed_ms >= AERO_DAMAGE_HEAVY_IMPACT_MS {
+            self.aero_damage.floor = true;
+            Some(ImpactSeverity::Heavy)
+        } else {
+            Some(ImpactSeverity::Light)
+        }
+    }
+
+    /// Share of downforce left after Aero damage (1.0 when undamaged).
+    pub fn downforce_scale(&self) -> f64 {
+        self.aero_damage.downforce_scale()
+    }
+
+    /// Drag multiplier after Aero damage (1.0 when undamaged).
+    pub fn drag_scale(&self) -> f64 {
+        self.aero_damage.drag_scale()
+    }
+
+    /// Downforce at the current speed and Active Aero mode, N.
+    pub fn downforce_n(&self) -> f64 {
+        let speed = self.speed();
+        0.5 * self.params.air_density
+            * self.params.cla(self.state.aero_mode)
+            * speed
+            * speed
+            * self.downforce_scale()
+    }
+
+    /// Aerodynamic drag at the current speed and Active Aero mode, N.
+    pub fn drag_n(&self) -> f64 {
+        let speed = self.speed();
+        0.5 * self.params.air_density
+            * self.params.cda(self.state.aero_mode)
+            * speed
+            * speed
+            * self.drag_scale()
     }
 
     /// Sets the session Weather preset.
@@ -1181,11 +1308,13 @@ impl Car {
         let surface = self.grip_scale;
         let tyre_grip = self.tyre_grip_scale();
         let compound = self.compound;
+        let downforce_scale = self.aero_damage.downforce_scale();
+        let drag_scale = self.aero_damage.drag_scale();
         let mut wear = self.tyre_wear;
         let s = &mut self.state;
 
         let speed = s.u.hypot(s.v);
-        let cla = p.cla(s.aero_mode);
+        let cla = p.cla(s.aero_mode) * downforce_scale;
         let downforce = 0.5 * p.air_density * cla * speed * speed;
         let m = p.mass;
         let l = p.wheelbase;
@@ -1448,7 +1577,7 @@ impl Car {
 
         // Aerodynamic drag and rolling resistance.
         if speed > MIN_RESISTANCE_SPEED_MS {
-            let drag = 0.5 * p.air_density * p.cda(s.aero_mode) * speed * speed;
+            let drag = 0.5 * p.air_density * p.cda(s.aero_mode) * drag_scale * speed * speed;
             let total_load = (front_axle + rear_axle).max(0.0);
             let roll = p.rolling_resistance * total_load * (speed / ROLLING_FULL_SPEED_MS).min(1.0);
             let resistance = drag + roll;

@@ -9,8 +9,8 @@ use std::f64::consts::PI;
 
 use crate::TICK_MS;
 use crate::car::{
-    AeroMode, BRAKE_MIGRATION_MAX, Compound, DIFF_MAX_LEVEL, DiffPhase, EngineMap,
-    OVERTAKE_EXTRA_ENERGY_J, WeatherPreset,
+    AeroDamage, AeroMode, BRAKE_MIGRATION_MAX, Compound, DIFF_MAX_LEVEL, DiffPhase, EngineMap,
+    ImpactSeverity, OVERTAKE_EXTRA_ENERGY_J, SPEC_WHEELBASE_M, WeatherPreset,
 };
 use crate::input::steering_lock_angle;
 use crate::input::{ActionState, Preset, SteeringCalibration};
@@ -33,6 +33,53 @@ pub const OVERTAKE_GAP_S: f64 = 1.0;
 /// Preallocated trace capacity for one Monza lap at 500 Hz (about 2.7 laps of
 /// 80 s); keeps the per-tick trace push allocation-free in normal driving.
 const TRACE_CAPACITY: usize = 120_000;
+/// Duration of a stationary pit stop (fresh tyres and Aero damage repair), s
+/// (research report §5.3: the stop itself is about 2 s; tuned against the
+/// measured 20-25 s total pit loss in `docs/pit-damage.md`).
+pub const PIT_STOP_TIME_S: f64 = 2.0;
+/// Ticks a stationary pit stop lasts at the fixed 2 ms tick.
+pub const PIT_STOP_TICKS: u32 = (PIT_STOP_TIME_S * 1000.0 / TICK_MS as f64) as u32;
+/// Default player pit box slot (1-based), mid pit lane: leaves Pit Assist
+/// enough runway to stop from racing speed at every shipped circuit (box 1
+/// can sit right at the entry, for example at COTA).
+pub const DEFAULT_PIT_BOX_SLOT: u8 = 10;
+/// Distance either side of the box station within which a car counts as in
+/// its pit box, metres (tuned: packs space boxes 7.5-11.5 m apart and draw
+/// them about 3 m long).
+pub const PIT_BOX_HALF_LENGTH_M: f64 = 3.0;
+/// Lateral distance from the pit lane centre within which a car counts as in
+/// its box, metres (tuned: the box rectangle is about 2.4 m wide).
+pub const PIT_BOX_HALF_WIDTH_M: f64 = 1.5;
+/// Speed at or below which the car counts as stationary in its box, km/h.
+pub const PIT_STOP_MAX_SPEED_KMH: f64 = 1.0;
+/// Planning deceleration Pit Assist uses to slow for the pit speed limit and
+/// the box, m/s^2 (tuned below the car's full-brake grip so the Beginner
+/// pedal ramps keep margin; measured in `docs/pit-damage.md`).
+pub const PIT_ASSIST_DECEL_MS2: f64 = 9.0;
+/// Speed margin over the Pit Assist target before it brakes, m/s.
+const PIT_ASSIST_SPEED_MARGIN_MS: f64 = 0.4;
+/// Speed below which Pit Assist holds the brake at rest, m/s.
+const PIT_ASSIST_STOP_SPEED_MS: f64 = 0.05;
+/// Pure-pursuit lookahead of Pit Assist, s of travel, clamped to the limits.
+const PIT_ASSIST_LOOKAHEAD_S: f64 = 0.45;
+const PIT_ASSIST_LOOKAHEAD_MIN_M: f64 = 7.0;
+const PIT_ASSIST_LOOKAHEAD_MAX_M: f64 = 24.0;
+const PIT_ASSIST_STEER_DEADBAND: f64 = 0.03;
+
+/// Where the car is in a pit visit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PitPhase {
+    /// On the circuit, not in the pit lane.
+    #[default]
+    OnTrack,
+    /// In the pit lane, driving to (or past) the pit box.
+    InLane,
+    /// Stationary in the player's box while the stop runs.
+    Stopped,
+    /// Stop complete (fresh tyres fitted, Aero damage repaired); leaving the
+    /// box and driving along the pit lane to rejoin the circuit.
+    Released,
+}
 
 /// What the Textmode HUD and any future presenter read. Copy data only.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -77,6 +124,25 @@ pub struct SessionSnapshot {
     pub tyre_wear: f64,
     /// True once Tyre wear reaches the high-wear threshold.
     pub high_wear_warning: bool,
+    /// Aero damage from wall or car impacts, repaired at a pit stop.
+    pub aero_damage: AeroDamage,
+    /// Downforce at the current speed and Active Aero mode, N.
+    pub downforce_n: f64,
+    /// Aerodynamic drag at the current speed and Active Aero mode, N.
+    pub drag_n: f64,
+    /// Pit visit state (OnTrack, InLane, Stopped or Released).
+    pub pit_phase: PitPhase,
+    /// True while the pit speed limiter caps the throttle (manual in Advanced,
+    /// automatic in the pit lane for Beginner's Pit Assist).
+    pub pit_limiter_on: bool,
+    /// Speed limit of this circuit's pit lane, km/h.
+    pub pit_limit_kmh: f64,
+    /// Player's pit box slot (1-based).
+    pub pit_box_slot: u8,
+    /// Compound selected for the next pit stop (forced by wet Weather presets).
+    pub pit_compound: Compound,
+    /// Time left in the stationary stop while `pit_phase` is `Stopped`, ms.
+    pub pit_stop_remaining_ms: u64,
     pub battery_pct: f64,
     pub battery_j: f64,
     pub battery_capacity_j: f64,
@@ -178,6 +244,11 @@ pub struct Session {
     overtake_pending: bool,
     overtake_available: bool,
     overtake_active: bool,
+    pit_phase: PitPhase,
+    pit_limiter_on: bool,
+    pit_compound: Compound,
+    pit_box_slot: u8,
+    pit_stop_ticks: u32,
 }
 
 impl Session {
@@ -206,6 +277,11 @@ impl Session {
             overtake_pending: false,
             overtake_available: false,
             overtake_active: false,
+            pit_phase: PitPhase::OnTrack,
+            pit_limiter_on: false,
+            pit_compound: config.weather.starting_compound(config.compound),
+            pit_box_slot: DEFAULT_PIT_BOX_SLOT,
+            pit_stop_ticks: 0,
         }
     }
 
@@ -215,6 +291,55 @@ impl Session {
     /// until full traffic feeds it from positions.
     pub fn set_car_ahead_gap_s(&mut self, gap_s: Option<f64>) {
         self.car_ahead_gap_s = gap_s;
+    }
+
+    /// Chooses the Compound fitted at the next pit stop. Wet Weather presets
+    /// force intermediates or wets, so the stored choice follows the preset.
+    pub fn set_pit_compound(&mut self, compound: Compound) {
+        self.pit_compound = self.sim.config.weather.starting_compound(compound);
+    }
+
+    /// Sets the player's pit box slot (1-based), clamped to the circuit's boxes.
+    pub fn set_pit_box(&mut self, slot: u8) {
+        let count = self.sim.track.pack().pit_lane.boxes.len().max(1);
+        let max = u8::try_from(count).unwrap_or(u8::MAX);
+        self.pit_box_slot = slot.clamp(1, max);
+    }
+
+    /// Applies an impact from another car at `closing_speed_ms` (m/s): light
+    /// impacts damage the front wing, heavy impacts also damage the floor.
+    /// Returns the severity when Aero damage was applied; race collisions in
+    /// later tickets call this from the session.
+    pub fn apply_car_impact(&mut self, closing_speed_ms: f64) -> Option<ImpactSeverity> {
+        self.sim.car.apply_impact(closing_speed_ms)
+    }
+
+    /// Places the car at world `(x, z)` heading `yaw`, at `speed_ms` in
+    /// `gear`, restarting the lap clock and sector splits. Used for scenario
+    /// setup (such as starting in the pit lane for the diagnostic hook); the
+    /// session config, tyres and Aero damage are kept.
+    pub fn place_car(&mut self, x: f64, z: f64, yaw: f64, speed_ms: f64, gear: i8) {
+        self.sim.car.place_at_speed(x, z, yaw, speed_ms, gear);
+        let point = self.sim.track.project_near(x, z, 0.0);
+        self.sim.track_point = point;
+        self.sim.prev_s = point.s;
+        self.sim.off_track = false;
+        self.sim.off_track_ticks = 0;
+        self.sim.off_track_recovery_ticks = 0;
+        self.sim.lap_start_tick = self.sim.tick;
+        self.sim.penalty_ms = 0;
+        self.sector_times = [None; SECTOR_COUNT];
+        self.sector_start_ms = 0;
+        self.lap_trace.clear();
+        self.lap_trace.push(TraceSample {
+            s_m: point.s,
+            time_ms: 0.0,
+        });
+        self.pit_phase = PitPhase::OnTrack;
+        self.pit_stop_ticks = 0;
+        self.pit_limiter_on = false;
+        self.sim.limiter_kmh = None;
+        self.sim.assist_brake = 0.0;
     }
 
     pub fn config(&self) -> SimConfig {
@@ -255,6 +380,27 @@ impl Session {
         // pauses the session.
         self.handle_mfd(actions);
 
+        let assists = self.sim.params().assists;
+        // Pit visits use the car's position from the last tick: update the
+        // phase and finish any stop before the physics step, so fitted tyres,
+        // repairs and the limiter are part of this tick's state hash.
+        self.update_pit_state();
+        if assists.pit_assist {
+            self.pit_limiter_on = self.pit_phase != PitPhase::OnTrack;
+        } else if actions.pit_limiter() {
+            self.pit_limiter_on = !self.pit_limiter_on;
+        }
+        self.sim.limiter_kmh = self
+            .pit_limiter_on
+            .then(|| self.sim.track.pit_lane_speed_limit_kmh());
+        // In the pit lane Beginner's Pit Assist drives the car: entry speed,
+        // limiter, steering along the lane, the box stop and the release.
+        let actions = if assists.pit_assist && self.pit_phase != PitPhase::OnTrack {
+            self.pit_assist_actions()
+        } else {
+            actions
+        };
+
         // Overtake Mode: Beginner's energy assist switches it on whenever it is
         // unlocked for the lap and ignores the manual toggle; Advanced toggles
         // it by hand only while it is available.
@@ -266,6 +412,8 @@ impl Session {
         }
         if actions.reset() {
             self.overtake_active = false;
+            self.pit_limiter_on = false;
+            self.sim.limiter_kmh = None;
         }
         // MFD settings survive a reset (manual or automatic off-track
         // recovery); the car state is re-synced afterwards.
@@ -319,6 +467,143 @@ impl Session {
             s_m: after_s,
             time_ms: elapsed as f64,
         });
+    }
+
+    /// Advances the pit visit state machine from the car's last position:
+    /// OnTrack → InLane when the car leaves the track ribbon into the pit lane
+    /// corridor, InLane → Stopped when it is stationary in its own box, and
+    /// Stopped → Released after `PIT_STOP_TIME_S` (fitting the chosen Compound
+    /// and repairing Aero damage). Released → OnTrack when it rejoins the track.
+    fn update_pit_state(&mut self) {
+        let x = self.sim.car.state.x;
+        let z = self.sim.car.state.y;
+        let on_track = self
+            .sim
+            .track
+            .is_on_track(self.sim.track_point.s, self.sim.track_point.d);
+        let in_lane = self.sim.track.in_pit_corridor(x, z)
+            && (!on_track || self.sim.track.in_pit_entry(x, z));
+        let in_box = in_lane && self.in_pit_box();
+        let stopped = self.sim.car.speed_kmh() <= PIT_STOP_MAX_SPEED_KMH;
+        match self.pit_phase {
+            PitPhase::OnTrack => {
+                if in_lane {
+                    self.pit_phase = PitPhase::InLane;
+                    self.pit_stop_ticks = 0;
+                }
+            }
+            PitPhase::InLane => {
+                if !in_lane {
+                    self.pit_phase = PitPhase::OnTrack;
+                    self.pit_stop_ticks = 0;
+                } else if in_box && stopped {
+                    self.pit_phase = PitPhase::Stopped;
+                    self.pit_stop_ticks = 0;
+                }
+            }
+            PitPhase::Stopped => {
+                if !in_box || !stopped {
+                    self.pit_phase = if in_lane {
+                        PitPhase::InLane
+                    } else {
+                        PitPhase::OnTrack
+                    };
+                    self.pit_stop_ticks = 0;
+                } else if self.pit_stop_ticks + 1 >= PIT_STOP_TICKS {
+                    let weather = self.sim.config.weather;
+                    let compound = weather.starting_compound(self.pit_compound);
+                    self.pit_compound = compound;
+                    self.sim.car.pit_stop(compound);
+                    self.pit_phase = PitPhase::Released;
+                    self.pit_stop_ticks = 0;
+                } else {
+                    self.pit_stop_ticks += 1;
+                }
+            }
+            PitPhase::Released => {
+                if !in_lane {
+                    self.pit_phase = PitPhase::OnTrack;
+                    self.pit_stop_ticks = 0;
+                }
+            }
+        }
+    }
+
+    /// True when the car sits in its own pit box: within the box window along
+    /// the lap station and near the lane centre.
+    fn in_pit_box(&self) -> bool {
+        let Some(pit_box) = self.sim.track.pit_box(self.pit_box_slot) else {
+            return false;
+        };
+        let length = self.sim.track.length_m().max(1e-9);
+        let diff = (self.sim.track_point.s - pit_box.s_m).abs();
+        let along = diff.min((length - diff).max(0.0));
+        if along > PIT_BOX_HALF_LENGTH_M {
+            return false;
+        }
+        let lane = self
+            .sim
+            .track
+            .project_pit_lane(self.sim.car.state.x, self.sim.car.state.y);
+        lane.lateral_m.abs() <= PIT_BOX_HALF_WIDTH_M
+    }
+
+    /// Canonical actions produced by Beginner's Pit Assist while it drives in
+    /// the pit lane: pure-pursuit steering along the lane path, braking to the
+    /// lane limit and then to the box, holding the stop, and releasing out.
+    fn pit_assist_actions(&self) -> ActionState {
+        let car = &self.sim.car;
+        let track = &self.sim.track;
+        let speed = car.speed();
+        let lane = track.project_pit_lane(car.state.x, car.state.y);
+        let limit_ms = track.pit_lane_speed_limit_kmh() / 3.6;
+        let target_ms = match self.pit_phase {
+            PitPhase::OnTrack => limit_ms,
+            PitPhase::InLane => {
+                let box_s = track
+                    .pit_box_lane_s_m(self.pit_box_slot)
+                    .unwrap_or(lane.lane_s_m);
+                let distance = (box_s - lane.lane_s_m).max(0.0);
+                (2.0 * PIT_ASSIST_DECEL_MS2 * distance).sqrt().min(limit_ms)
+            }
+            PitPhase::Stopped => 0.0,
+            PitPhase::Released => limit_ms,
+        };
+
+        let lookahead = (PIT_ASSIST_LOOKAHEAD_S * speed)
+            .clamp(PIT_ASSIST_LOOKAHEAD_MIN_M, PIT_ASSIST_LOOKAHEAD_MAX_M);
+        let frame = track.pit_lane_frame(lane.lane_s_m + lookahead);
+        let dx = frame.x - car.state.x;
+        let dz = frame.z - car.state.y;
+        let (sin_yaw, cos_yaw) = car.state.yaw.sin_cos();
+        let x_t = dx * cos_yaw + dz * sin_yaw;
+        let y_t = -dx * sin_yaw + dz * cos_yaw;
+        let eta = y_t.atan2(x_t);
+        let curvature = 2.0 * eta.sin() / lookahead;
+        let desired_angle = (SPEC_WHEELBASE_M * curvature).atan();
+        let lock = steering_lock_angle(car, &self.sim.params()).max(1e-6);
+        let desired_steer = (desired_angle / lock).clamp(-1.0, 1.0);
+
+        let mut actions = ActionState::default();
+        let steer = self.sim.driver.steer;
+        if desired_steer > steer + PIT_ASSIST_STEER_DEADBAND {
+            actions = actions.with(ActionState::STEER_LEFT, true);
+        } else if desired_steer < steer - PIT_ASSIST_STEER_DEADBAND {
+            actions = actions.with(ActionState::STEER_RIGHT, true);
+        }
+
+        if self.pit_phase == PitPhase::Stopped {
+            actions = actions.with(ActionState::BRAKE, true);
+        } else if target_ms <= PIT_ASSIST_STOP_SPEED_MS {
+            if speed > PIT_ASSIST_STOP_SPEED_MS {
+                actions = actions.with(ActionState::BRAKE, true);
+            }
+        } else if speed > target_ms + PIT_ASSIST_SPEED_MARGIN_MS {
+            actions = actions.with(ActionState::BRAKE, true);
+        } else if speed < target_ms - PIT_ASSIST_SPEED_MARGIN_MS {
+            actions = actions.with(ActionState::THROTTLE, true);
+        }
+        actions
     }
 
     fn finish_lap(&mut self, old_best: Option<u64>, after_s: f64) {
@@ -402,6 +687,12 @@ impl Session {
     }
 
     fn adjust_mfd(&mut self, delta: i8) {
+        if self.mfd.page == MfdPage::Pit {
+            if self.mfd.row == 0 {
+                self.cycle_pit_compound(delta);
+            }
+            return;
+        }
         let state = &mut self.sim.car.state;
         match self.mfd.page {
             MfdPage::Brakes => match self.mfd.row {
@@ -431,8 +722,27 @@ impl Session {
                     state.engine_map = state.engine_map.adjusted(delta);
                 }
             }
-            MfdPage::Info => {}
+            MfdPage::Info | MfdPage::Pit => {}
         }
+    }
+
+    /// Moves the pit-stop Compound choice by `delta` through the Compounds the
+    /// session Weather preset allows (the three dry Compounds in Dry; the
+    /// forced wet Compound otherwise, which cannot change).
+    fn cycle_pit_compound(&mut self, delta: i8) {
+        let weather = self.sim.config.weather;
+        let choices: &[Compound] = match weather {
+            WeatherPreset::Dry => &Compound::DRY,
+            WeatherPreset::LightRain => &[Compound::Intermediate],
+            WeatherPreset::HeavyRain => &[Compound::Wet],
+        };
+        if choices.len() < 2 {
+            return;
+        }
+        let chosen = weather.starting_compound(self.pit_compound);
+        let current = choices.iter().position(|&c| c == chosen).unwrap_or(0);
+        let next = (current as i8 + delta).rem_euclid(choices.len() as i8) as usize;
+        self.set_pit_compound(choices[next]);
     }
 
     fn driver_settings(&self) -> (u8, u8, u8, u8, EngineMap) {
@@ -533,6 +843,19 @@ impl Session {
             compound: base.compound,
             tyre_wear: base.tyre_wear,
             high_wear_warning: base.high_wear_warning,
+            aero_damage: base.aero_damage,
+            downforce_n: base.downforce_n,
+            drag_n: base.drag_n,
+            pit_phase: self.pit_phase,
+            pit_limiter_on: self.pit_limiter_on,
+            pit_limit_kmh: self.sim.track.pit_lane_speed_limit_kmh(),
+            pit_box_slot: self.pit_box_slot,
+            pit_compound: self.pit_compound,
+            pit_stop_remaining_ms: if self.pit_phase == PitPhase::Stopped {
+                u64::from(PIT_STOP_TICKS.saturating_sub(self.pit_stop_ticks)) * TICK_MS
+            } else {
+                0
+            },
             battery_pct: base.battery_pct,
             battery_j: base.battery_j,
             battery_capacity_j: base.battery_capacity_j,

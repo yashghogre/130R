@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
-use engine::car::{BRAKE_MIGRATION_MAX, Compound, DIFF_MAX_LEVEL, WeatherPreset};
+use engine::car::{AeroDamage, BRAKE_MIGRATION_MAX, Compound, DIFF_MAX_LEVEL, WeatherPreset};
 use engine::input::{Action, ActionState, Bindings, Key, Layout, Preset, SteeringCalibration};
 use engine::log::{InputLog, TrackId};
 use engine::mfd::MfdPage;
 use engine::profile::{Camera, Settings};
-use engine::session::{Session, SessionConfig, SessionSnapshot, interpolate_pose};
+use engine::session::{PitPhase, Session, SessionConfig, SessionSnapshot, interpolate_pose};
 use engine::sim::{DEFAULT_SUBSTEPS, TickAccumulator};
 use engine::track::{TrackGeometry, TrackPack};
 
@@ -158,6 +158,7 @@ fn edge_bit(action: Action) -> Option<u32> {
         Action::MfdAdjustUp => Some(ActionState::MFD_ADJUST_UP),
         Action::MfdAdjustDown => Some(ActionState::MFD_ADJUST_DOWN),
         Action::ResetToTrack => Some(ActionState::RESET),
+        Action::PitLimiter => Some(ActionState::PIT_LIMITER),
         _ => None,
     }
 }
@@ -198,25 +199,17 @@ pub fn run(
                 crate::view3d::View3dOutcome::FallbackToTextmode => {
                     // Terminal refused every frame medium or no GPU: the same
                     // session rules run in Textmode, gameplay is identical.
-                    run_loop(
-                        &track,
-                        track_id,
-                        Session::new(track.clone(), config),
-                        config,
-                        bindings,
-                    )
+                    let mut session = Session::new(track.clone(), config);
+                    apply_test_start(&mut session);
+                    run_loop(&track, track_id, session, config, bindings)
                 }
             }
         }
         DisplayPath::Textmode { .. } => {
             let _ = settings.camera;
-            run_loop(
-                &track,
-                track_id,
-                Session::new(track.clone(), config),
-                config,
-                bindings,
-            )
+            let mut session = Session::new(track.clone(), config);
+            apply_test_start(&mut session);
+            run_loop(&track, track_id, session, config, bindings)
         }
     };
     drop(keyboard);
@@ -230,6 +223,31 @@ pub fn run(
 }
 
 type LoopExit = Result<(SessionOutcome, InputLog), String>;
+
+/// Debug-build diagnostic hook: when `130R_TEST_PIT_START` is set, starts the
+/// session on the pit lane 18 m before the player's box at 45 km/h with heavy
+/// Aero damage, so PTY tests can watch the pit HUD, Textmode map and 3D view
+/// states in real time.
+pub(crate) fn apply_test_start(session: &mut Session) {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("130R_TEST_PIT_START").is_some() {
+        let start = {
+            let track = session.track();
+            let slot = session.snapshot().pit_box_slot;
+            track.pit_box_lane_s_m(slot).map(|box_s| {
+                let lane_s = (box_s - 18.0).max(0.0);
+                let frame = track.pit_lane_frame(lane_s);
+                (frame.x, frame.z, frame.tangent_z.atan2(frame.tangent_x))
+            })
+        };
+        if let Some((x, z, yaw)) = start {
+            session.place_car(x, z, yaw, 45.0 / 3.6, 2);
+            session.apply_car_impact(20.0);
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = session;
+}
 
 fn run_loop(
     track: &TrackGeometry,
@@ -440,7 +458,7 @@ fn hints_for(bindings: &Bindings, layout: Layout, preset: Preset) -> String {
         Preset::Advanced => {
             let _ = write!(
                 hints,
-                " {} pause  {} reset to track  {}/{} half pedals  {}/{} shift  {} aero  {} overtake  {} Boost  {}/{} brake bias  {} MFD",
+                " {} pause  {} reset to track  {}/{} half pedals  {}/{} shift  {} aero  {} overtake  {} Boost  {}/{} brake bias  {} MFD  {} limiter",
                 key_label(bindings, layout, Action::Pause),
                 key_label(bindings, layout, Action::ResetToTrack),
                 key_label(bindings, layout, Action::HalfThrottle),
@@ -453,6 +471,7 @@ fn hints_for(bindings: &Bindings, layout: Layout, preset: Preset) -> String {
                 key_label(bindings, layout, Action::BrakeBiasRearward),
                 key_label(bindings, layout, Action::BrakeBiasForward),
                 key_label(bindings, layout, Action::MfdOpen),
+                key_label(bindings, layout, Action::PitLimiter),
             );
         }
     }
@@ -529,6 +548,7 @@ impl View {
         self.map.blit(&mut self.grid);
         let pose = interpolate_pose(prev, current, alpha);
         self.map.draw_car(&mut self.grid, &pose);
+        self.map.draw_pit_box(&mut self.grid, current);
         self.draw_hud(current);
         let footer = self.grid.rows().saturating_sub(1);
         self.grid.put_str(1, footer, &self.hints, INK_DIM, false);
@@ -879,7 +899,7 @@ impl View {
         } else {
             INK_VALUE
         };
-        let _ = put_fmt(
+        let col = put_fmt(
             grid,
             scratch,
             col + 1,
@@ -888,8 +908,32 @@ impl View {
             s.weather.is_wet(),
             format_args!("{}", s.weather.label()),
         );
+        // Aero damage state, always visible: None, Front wing, Floor or both.
+        let damage_ink = if s.aero_damage.is_damaged() {
+            INK_BAD
+        } else {
+            INK_GOOD
+        };
+        let damage_col = put_fmt(
+            grid,
+            scratch,
+            col + 4,
+            3,
+            INK_LABEL,
+            false,
+            format_args!("AERO DMG"),
+        );
+        let _ = put_fmt(
+            grid,
+            scratch,
+            damage_col + 1,
+            3,
+            damage_ink,
+            s.aero_damage.is_damaged(),
+            format_args!("{}", damage_label(s.aero_damage)),
+        );
 
-        // Row 4: grip and off-track flags.
+        // Row 4: grip, damage, pit and off-track flags.
         let mut col = put_fmt(grid, scratch, 1, 4, INK_LABEL, false, format_args!("FLAGS"));
         let mut any = false;
         if s.off_track {
@@ -924,6 +968,41 @@ impl View {
             col = grid.put_str(col + 1, 4, " TYRE WEAR HIGH ", INK_BAD, true);
             any = true;
         }
+        if s.aero_damage.is_damaged() {
+            col = grid.put_str(col + 1, 4, " AERO DAMAGE ", INK_BAD, true);
+            any = true;
+        }
+        if s.pit_limiter_on {
+            col = grid.put_str(col + 1, 4, " PIT LIMITER ON ", INK_ACCENT, true);
+            any = true;
+        } else if s.pit_phase != PitPhase::OnTrack && !s.preset.assists().pit_assist {
+            col = grid.put_str(col + 1, 4, " PIT LIMITER OFF ", INK_WARN, true);
+            any = true;
+        }
+        match s.pit_phase {
+            PitPhase::OnTrack => {}
+            PitPhase::InLane => {
+                if s.preset.assists().pit_assist {
+                    col = grid.put_str(col + 1, 4, " PIT ASSIST ", INK_ACCENT, true);
+                }
+                col = grid.put_str(col + 1, 4, " STOP IN PIT BOX ", INK_WARN, true);
+                any = true;
+            }
+            PitPhase::Stopped => {
+                scratch.clear();
+                let _ = write!(
+                    scratch,
+                    " PIT STOP {:.1}s ",
+                    s.pit_stop_remaining_ms as f64 / 1000.0
+                );
+                col = grid.put_str(col + 1, 4, scratch, INK_ACCENT, true);
+                any = true;
+            }
+            PitPhase::Released => {
+                col = grid.put_str(col + 1, 4, " PIT RELEASE ", INK_GOOD, true);
+                any = true;
+            }
+        }
         if !any {
             col = grid.put_str(col + 1, 4, " OK", INK_GOOD, true);
         }
@@ -940,7 +1019,8 @@ impl View {
             MfdPage::Brakes => 2,
             MfdPage::Differential => 3,
             MfdPage::Energy => 2,
-            MfdPage::Info => 10,
+            MfdPage::Info => 11,
+            MfdPage::Pit => 2,
         };
         let width = 58usize.min(self.grid.cols().saturating_sub(2).max(20));
         let height = body_lines + 3;
@@ -1063,6 +1143,15 @@ impl View {
                     format_args!("{}", s.weather.label()),
                 );
                 row += 1;
+                draw_mfd_text(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    "Aero damage",
+                    format_args!("{}", damage_label(s.aero_damage)),
+                );
+                row += 1;
                 draw_mfd_value(
                     grid,
                     scratch,
@@ -1134,6 +1223,26 @@ impl View {
                     row,
                     "Power",
                     format_args!("{:.0} kW", s.power_w / 1000.0),
+                );
+            }
+            MfdPage::Pit => {
+                draw_mfd_value(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    s.mfd.row == 0,
+                    "Pit Compound",
+                    format_args!("{}", s.pit_compound.label()),
+                );
+                row += 1;
+                draw_mfd_text(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    "Aero damage",
+                    format_args!("{}", damage_label(s.aero_damage)),
                 );
             }
         }
@@ -1258,14 +1367,39 @@ impl View {
                     INK_VALUE,
                     false,
                     format_args!(
-                        "Aero {}  Overtake {}  Battery {:.0}%  Fuel {:.3} kg  Tyre {} {:.0}%  {}",
+                        "Aero {}  Overtake {}  Battery {:.0}%  Fuel {:.3} kg  Tyre {} {:.0}%  {}  Dmg {}",
                         aero_label(s),
                         overtake_text(s),
                         s.battery_pct,
                         s.fuel_used_kg,
                         s.compound.label(),
                         s.tyre_wear * 100.0,
-                        s.weather.label()
+                        s.weather.label(),
+                        damage_label(s.aero_damage)
+                    ),
+                );
+            }
+            MfdPage::Pit => {
+                col = put_fmt(
+                    grid,
+                    scratch,
+                    col + 2,
+                    status_row,
+                    INK_ACCENT,
+                    true,
+                    format_args!(">Pit Compound {}", s.pit_compound.label()),
+                );
+                let _ = put_fmt(
+                    grid,
+                    scratch,
+                    col + 3,
+                    status_row,
+                    INK_VALUE,
+                    false,
+                    format_args!(
+                        "Aero damage {}  Limiter {}",
+                        damage_label(s.aero_damage),
+                        if s.pit_limiter_on { "ON" } else { "off" }
                     ),
                 );
             }
@@ -1376,6 +1510,16 @@ fn aero_label(s: &SessionSnapshot) -> &'static str {
         "Straight"
     } else {
         "Corner"
+    }
+}
+
+/// Short label for the HUD and MFD: None, Front wing, Floor or Front+Floor.
+fn damage_label(damage: AeroDamage) -> &'static str {
+    match (damage.front_wing, damage.floor) {
+        (false, false) => "None",
+        (true, false) => "Front wing",
+        (false, true) => "Floor",
+        (true, true) => "Front+Floor",
     }
 }
 
@@ -1496,5 +1640,137 @@ pub(crate) fn draw_box(grid: &mut Grid, left: usize, top: usize, width: usize, h
             let ink = if border { INK_ACCENT } else { INK_VALUE };
             grid.put(left + c, top + r, ch, ink, border);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{View, load_track};
+    use crate::textmode::ColourMode;
+    use engine::SessionSnapshot;
+    use engine::SteeringCalibration;
+    use engine::TrackId;
+    use engine::car::{AeroDamage, Compound, WeatherPreset};
+    use engine::input::{Bindings, Preset};
+    use engine::session::{PitPhase, Session, SessionConfig};
+
+    fn base_snapshot() -> SessionSnapshot {
+        let track = load_track(TrackId::Monza).expect("Monza pack loads");
+        let config = SessionConfig {
+            preset: Preset::Beginner,
+            calibration: SteeringCalibration::X,
+            substeps: 4,
+            seed: 130,
+            weather: WeatherPreset::Dry,
+            compound: Compound::Soft,
+        };
+        Session::new(track, config).snapshot()
+    }
+
+    fn render_hud(snapshot: &SessionSnapshot) -> String {
+        let track = load_track(TrackId::Monza).expect("Monza pack loads");
+        let bindings = Bindings::default();
+        let mut view = View::new(
+            &track,
+            120,
+            30,
+            &bindings,
+            snapshot.preset,
+            snapshot.weather,
+        );
+        view.draw_hud(snapshot);
+        let mut ansi = String::new();
+        view.grid.render(ColourMode::TrueColor, &mut ansi);
+        let mut plain = String::with_capacity(ansi.len());
+        let mut chars = ansi.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                for next in chars.by_ref() {
+                    if next == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                plain.push(ch);
+            }
+        }
+        plain
+    }
+
+    #[test]
+    fn hud_shows_damage_state_wear_warning_and_pit_prompts() {
+        let mut snap = base_snapshot();
+        let hud = render_hud(&snap);
+        assert!(hud.contains("AERO DMG"), "damage label missing:\n{hud}");
+        assert!(hud.contains("None"), "undamaged state missing:\n{hud}");
+        assert!(!hud.contains("AERO DAMAGE"));
+
+        snap.tyre_wear = 0.6;
+        snap.high_wear_warning = true;
+        snap.aero_damage = AeroDamage {
+            front_wing: true,
+            floor: true,
+        };
+        let hud = render_hud(&snap);
+        assert!(hud.contains("TYRE Soft 60%"), "tyre state missing:\n{hud}");
+        assert!(
+            hud.contains("TYRE WEAR HIGH"),
+            "wear warning missing:\n{hud}"
+        );
+        assert!(
+            hud.contains("AERO DMG Front+Floor"),
+            "damage state missing:\n{hud}"
+        );
+        assert!(hud.contains("AERO DAMAGE"), "damage flag missing:\n{hud}");
+
+        // Pit Assist in the lane: limiter, assist and box prompts.
+        snap.pit_phase = PitPhase::InLane;
+        snap.pit_limiter_on = true;
+        let hud = render_hud(&snap);
+        assert!(
+            hud.contains("PIT LIMITER ON"),
+            "limiter flag missing:\n{hud}"
+        );
+        assert!(hud.contains("PIT ASSIST"), "assist flag missing:\n{hud}");
+        assert!(
+            hud.contains("STOP IN PIT BOX"),
+            "box prompt missing:\n{hud}"
+        );
+
+        // Stationary stop countdown.
+        snap.pit_phase = PitPhase::Stopped;
+        snap.pit_stop_remaining_ms = 1200;
+        let hud = render_hud(&snap);
+        assert!(
+            hud.contains("PIT STOP 1.2s"),
+            "stop countdown missing:\n{hud}"
+        );
+
+        // Release: fresh tyres and repaired damage.
+        snap.pit_phase = PitPhase::Released;
+        snap.aero_damage = AeroDamage::default();
+        snap.tyre_wear = 0.0;
+        snap.high_wear_warning = false;
+        let hud = render_hud(&snap);
+        assert!(
+            hud.contains("PIT RELEASE"),
+            "release prompt missing:\n{hud}"
+        );
+        assert!(
+            hud.contains("AERO DMG None"),
+            "repaired state missing:\n{hud}"
+        );
+        assert!(!hud.contains("AERO DAMAGE"));
+
+        // Advanced in the lane without the limiter is prompted to switch it on.
+        snap.preset = Preset::Advanced;
+        snap.pit_phase = PitPhase::InLane;
+        snap.pit_limiter_on = false;
+        let hud = render_hud(&snap);
+        assert!(
+            hud.contains("PIT LIMITER OFF"),
+            "limiter prompt missing:\n{hud}"
+        );
+        assert!(!hud.contains("PIT ASSIST"));
     }
 }

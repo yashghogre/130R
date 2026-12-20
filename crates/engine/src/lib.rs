@@ -18,14 +18,15 @@ pub mod test_track;
 pub mod track;
 
 pub use car::{
-    AeroMode, Assists, Car, CarControls, CarParams, CarState, Compound, DiffPhase, EngineMap,
-    HIGH_WEAR_THRESHOLD, WeatherPreset, wear_grip_factor,
+    AeroDamage, AeroMode, Assists, Car, CarControls, CarParams, CarState, Compound, DiffPhase,
+    EngineMap, HIGH_WEAR_THRESHOLD, ImpactSeverity, WeatherPreset, wear_grip_factor,
 };
 pub use input::{ActionState, Preset, SteeringCalibration};
 pub use log::{InputLog, TrackId};
 pub use mfd::{MfdPage, MfdState};
 pub use session::{
-    Pose, Session, SessionConfig, SessionSnapshot, interpolate_pose, replay_log as replay_session,
+    DEFAULT_PIT_BOX_SLOT, PIT_BOX_HALF_LENGTH_M, PIT_STOP_TIME_S, PitPhase, Pose, Session,
+    SessionConfig, SessionSnapshot, interpolate_pose, replay_log as replay_session,
 };
 pub use sim::{
     DEFAULT_SUBSTEPS, DriveSim, DriveSnapshot, ReplayResult, SimConfig, TickAccumulator, replay_log,

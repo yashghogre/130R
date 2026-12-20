@@ -7,7 +7,7 @@ use std::f64::consts::PI;
 use std::fmt::Write as _;
 
 use engine::car::WeatherPreset;
-use engine::session::Pose;
+use engine::session::{PitPhase, Pose, SessionSnapshot};
 use engine::track::TrackGeometry;
 
 /// Whether the terminal gets 24-bit colour or the 256-colour fallback.
@@ -124,6 +124,13 @@ pub const INK_TUNNEL: Ink = Ink {
     g: 115,
     b: 175,
     c256: 67,
+};
+/// Pit lane tarmac on the Textmode map: lighter and warmer than the road.
+pub const INK_PIT: Ink = Ink {
+    r: 170,
+    g: 180,
+    b: 195,
+    c256: 247,
 };
 pub const INK_START: Ink = Ink {
     r: 255,
@@ -317,6 +324,8 @@ pub struct TrackMap {
     center_v: f64,
     cell_w: f64,
     base: Vec<Cell>,
+    /// Map grid cell of every pit box, in slot order.
+    pit_box_cells: Vec<(usize, usize)>,
 }
 
 impl TrackMap {
@@ -373,9 +382,11 @@ impl TrackMap {
             center_v,
             cell_w: cell_w.max(1e-6),
             base: vec![BLANK; cols * map_rows],
+            pit_box_cells: Vec::new(),
         };
 
         // Road ribbon: centreline polyline, closing the loop.
+        let pack = track.pack();
         let road_ink = if weather.is_wet() {
             INK_ROAD_WET
         } else {
@@ -387,8 +398,22 @@ impl TrackMap {
             map.line(a.x, a.z, b.x, b.z, road_ink);
         }
 
+        // Pit lane: the open path from entry to exit drawn in a lighter ink
+        // and block shade so it reads beside the main straight.
+        let pit_path = &pack.pit_lane.path;
+        for index in 0..pit_path.len().saturating_sub(1) {
+            let a = pit_path[index];
+            let b = pit_path[index + 1];
+            map.line_with(a[0], a[1], b[0], b[1], '▓', INK_PIT);
+        }
+        map.pit_box_cells = pack
+            .pit_lane
+            .boxes
+            .iter()
+            .map(|slot| map.cell_of(slot.x, slot.z))
+            .collect();
+
         // Tunnel spans recoloured so features such as the Monaco tunnel read.
-        let pack = track.pack();
         for tunnel in &pack.features.tunnels {
             for frame in frames {
                 let inside = if tunnel.start_s_m <= tunnel.end_s_m {
@@ -478,6 +503,10 @@ impl TrackMap {
     }
 
     fn line(&mut self, x0: f64, z0: f64, x1: f64, z1: f64, ink: Ink) {
+        self.line_with(x0, z0, x1, z1, '█', ink);
+    }
+
+    fn line_with(&mut self, x0: f64, z0: f64, x1: f64, z1: f64, ch: char, ink: Ink) {
         let (c0, r0) = self.cell_of(x0, z0);
         let (c1, r1) = self.cell_of(x1, z1);
         let (c0, r0, c1, r1) = (c0 as isize, r0 as isize, c1 as isize, r1 as isize);
@@ -487,7 +516,7 @@ impl TrackMap {
             let col = c0 + ((c1 - c0) as f64 * t).round() as isize;
             let row = r0 + ((r1 - r0) as f64 * t).round() as isize;
             if col >= 0 && row >= 0 {
-                self.put_base(col as usize, row as usize, '█', ink, false);
+                self.put_base(col as usize, row as usize, ch, ink, false);
             }
         }
     }
@@ -590,5 +619,95 @@ impl TrackMap {
                 true,
             );
         }
+    }
+
+    /// Marks the player's pit box on the map: amber normally, red while the
+    /// car is stopped in it for service, green after the stop is complete and
+    /// the car is released. Drawn over the car so the box state reads at stop.
+    pub fn draw_pit_box(&self, grid: &mut Grid, snapshot: &SessionSnapshot) {
+        let Some(&(col, row)) = self
+            .pit_box_cells
+            .get(usize::from(snapshot.pit_box_slot.saturating_sub(1)))
+        else {
+            return;
+        };
+        let screen_row = self.row_offset + row;
+        if screen_row >= grid.rows {
+            return;
+        }
+        let (ink, bold) = match snapshot.pit_phase {
+            PitPhase::OnTrack | PitPhase::InLane => (INK_ACCENT, false),
+            PitPhase::Stopped => (INK_BAD, true),
+            PitPhase::Released => (INK_GOOD, true),
+        };
+        grid.put(col, screen_row, '▣', ink, bold);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INK_BAD, INK_GOOD, INK_PIT, TrackMap};
+    use crate::session_ui::load_track;
+    use engine::SteeringCalibration;
+    use engine::TrackId;
+    use engine::car::{Compound, WeatherPreset};
+    use engine::input::{ActionState, Preset};
+    use engine::session::{PIT_STOP_TICKS, PitPhase, Session, SessionConfig};
+
+    #[test]
+    fn pit_lane_and_box_are_drawn_and_coloured_by_pit_phase() {
+        let track = load_track(TrackId::Monza).expect("Monza pack");
+        let map = TrackMap::new(&track, 120, 30, false, WeatherPreset::Dry);
+        assert_eq!(map.pit_box_cells.len(), track.pack().pit_lane.boxes.len());
+        let pit_cells = map
+            .base
+            .iter()
+            .filter(|cell| cell.ch == '▓' && cell.ink == INK_PIT)
+            .count();
+        assert!(
+            pit_cells > 0,
+            "the pit lane path should be drawn on the map"
+        );
+
+        // Park the car stationary in the player's box.
+        let config = SessionConfig {
+            preset: Preset::Beginner,
+            calibration: SteeringCalibration::X,
+            substeps: 4,
+            seed: 130,
+            weather: WeatherPreset::Dry,
+            compound: Compound::Medium,
+        };
+        let mut session = Session::new(track.clone(), config);
+        let slot = session.snapshot().pit_box_slot;
+        let box_s = track
+            .pit_box_lane_s_m(slot)
+            .expect("player box lane station");
+        let frame = track.pit_lane_frame(box_s);
+        let yaw = frame.tangent_z.atan2(frame.tangent_x);
+        session.place_car(frame.x, frame.z, yaw, 0.0, 1);
+        session.tick(ActionState::default()); // OnTrack -> InLane
+        session.tick(ActionState::default()); // InLane -> Stopped
+        let stopped = session.snapshot();
+        assert_eq!(stopped.pit_phase, PitPhase::Stopped);
+
+        let mut grid = super::Grid::new(120, 30);
+        map.blit(&mut grid);
+        map.draw_pit_box(&mut grid, &stopped);
+        let (col, row) = map.pit_box_cells[usize::from(slot - 1)];
+        let screen_row = map.row_offset + row;
+        let cell = grid.cells[screen_row * grid.cols + col];
+        assert_eq!(cell.ch, '▣');
+        assert_eq!(cell.ink, INK_BAD, "stopped box marker is red");
+
+        for _ in 0..PIT_STOP_TICKS {
+            session.tick(ActionState::default());
+        }
+        let released = session.snapshot();
+        assert_eq!(released.pit_phase, PitPhase::Released);
+        map.draw_pit_box(&mut grid, &released);
+        let cell = grid.cells[screen_row * grid.cols + col];
+        assert_eq!(cell.ch, '▣');
+        assert_eq!(cell.ink, INK_GOOD, "released box marker is green");
     }
 }

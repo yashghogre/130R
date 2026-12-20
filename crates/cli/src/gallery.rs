@@ -371,6 +371,7 @@ fn scene_params<'a>(
         ambient: look.ambient,
         sun_intensity: look.sun_intensity,
         time,
+        pit_highlight: None,
     }
 }
 

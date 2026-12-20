@@ -7,7 +7,8 @@
 
 use crate::TICK_MS;
 use crate::car::{
-    AeroMode, Car, CarParams, Compound, DiffPhase, EngineMap, HIGH_WEAR_THRESHOLD, WeatherPreset,
+    AeroDamage, AeroMode, Car, CarParams, Compound, DiffPhase, EngineMap, HIGH_WEAR_THRESHOLD,
+    WeatherPreset,
 };
 use crate::input::{ActionState, DriverInput, InputParams, Preset, SteeringCalibration};
 use crate::log::InputLog;
@@ -45,6 +46,16 @@ pub const BRAKE_BIAS_STEP: f64 = 0.01;
 pub const BRAKE_BIAS_REARWARD_LIMIT: f64 = 0.45;
 /// Forward limit of the brake-bias adjustment in the prototype (front share).
 pub const BRAKE_BIAS_FORWARD_LIMIT: f64 = 0.72;
+/// Throttle closes over the last this many m/s below the active speed limit,
+/// so the pit limiter holds the car at the limit, m/s (tuned: 3.6 km/h band).
+pub const LIMITER_THROTTLE_BAND_MS: f64 = 1.0;
+/// Half-width of the car body for wall contact, metres (tuned: 2.0 m wide
+/// Spec car against the pack barriers, which sit at least 0.25 m off the edge).
+pub const CAR_HALF_WIDTH_M: f64 = 1.0;
+/// Speed loss on a damaging wall hit: forward speed is divided by
+/// `1 + impact_speed_ms / WALL_IMPACT_SPEED_LOSS_MS` (tuned: a 12 m/s hit
+/// keeps 83% of forward speed, a 30 m/s hit 67%).
+pub const WALL_IMPACT_SPEED_LOSS_MS: f64 = 60.0;
 /// A lap completes when the car crosses from beyond this fraction of the lap
 /// length to below `LAP_LINE_AHEAD_FRACTION` of it.
 const LAP_LINE_BEHIND_FRACTION: f64 = 0.75;
@@ -114,6 +125,12 @@ pub struct DriveSnapshot {
     pub tyre_wear: f64,
     /// True once Tyre wear reaches the high-wear threshold.
     pub high_wear_warning: bool,
+    /// Aero damage from wall or car impacts, repaired at a pit stop.
+    pub aero_damage: AeroDamage,
+    /// Downforce at the current speed and Active Aero mode, N.
+    pub downforce_n: f64,
+    /// Aerodynamic drag at the current speed and Active Aero mode, N.
+    pub drag_n: f64,
     pub battery_pct: f64,
     pub battery_j: f64,
     pub battery_capacity_j: f64,
@@ -171,6 +188,8 @@ pub struct DriveSim<T: TrackModel = TestTrack> {
     pub resets: u32,
     pub aero_requested: bool,
     pub boost_active: bool,
+    /// Active pit limiter speed limit, km/h; `None` when the limiter is off.
+    pub limiter_kmh: Option<f64>,
     state_hash: u64,
     history_hash: u64,
 }
@@ -214,6 +233,7 @@ impl<T: TrackModel> DriveSim<T> {
             resets: 0,
             aero_requested: false,
             boost_active: false,
+            limiter_kmh: None,
             state_hash: 0,
             history_hash: 0xcbf2_9ce4_8422_2325,
         };
@@ -266,11 +286,19 @@ impl<T: TrackModel> DriveSim<T> {
             .track
             .project_near(self.car.state.x, self.car.state.y, self.prev_s);
         let before_on_track = self.track.is_on_track(before.s, before.d);
-        self.car.grip_scale = if before_on_track { 1.0 } else { OFF_TRACK_GRIP };
+        let before_in_pit = self
+            .track
+            .in_pit_corridor(self.car.state.x, self.car.state.y);
+        self.car.grip_scale = if before_on_track || before_in_pit {
+            1.0
+        } else {
+            OFF_TRACK_GRIP
+        };
 
         // Braking assist: slow to the scaled racing-line speed profile at the
-        // current station. Zero in Advanced and on tracks without a profile.
-        self.assist_brake = if assists.braking_assist {
+        // current station. Zero in Advanced, in the pit lane (Pit Assist
+        // drives there) and on tracks without a profile.
+        self.assist_brake = if assists.braking_assist && !before_in_pit {
             braking_assist_pedal(&self.car, self.track.racing_line_speed_kmh(before.s))
         } else {
             0.0
@@ -330,12 +358,25 @@ impl<T: TrackModel> DriveSim<T> {
             controls.throttle = 0.0;
             controls.brake = controls.brake.max(self.assist_brake);
         }
+        // Pit limiter: closes the throttle as the car reaches the lane limit
+        // and cuts it above. It never brakes, so the driver (or Pit Assist)
+        // still has to slow down to the limit on entry.
+        if let Some(limit_kmh) = self.limiter_kmh {
+            let room = (limit_kmh / 3.6 - self.car.speed()) / LIMITER_THROTTLE_BAND_MS;
+            controls.throttle = controls.throttle.min(room.clamp(0.0, 1.0));
+        }
         self.boost_active = controls.boost && controls.throttle > 0.05;
         self.car.step(&controls, &assists, dt, self.config.substeps);
 
-        let after = self
+        let mut after = self
             .track
             .project_near(self.car.state.x, self.car.state.y, self.prev_s);
+        if !self
+            .track
+            .in_pit_corridor(self.car.state.x, self.car.state.y)
+        {
+            after = self.resolve_wall_collision(after);
+        }
         self.tick += 1;
 
         if !reset_this_tick
@@ -350,7 +391,10 @@ impl<T: TrackModel> DriveSim<T> {
             self.penalty_ms = 0;
         }
 
-        self.off_track = !self.track.is_on_track(after.s, after.d);
+        self.off_track = !self.track.is_on_track(after.s, after.d)
+            && !self
+                .track
+                .in_pit_corridor(self.car.state.x, self.car.state.y);
         if self.off_track {
             self.off_track_ticks += 1;
             self.off_track_recovery_ticks += 1;
@@ -389,6 +433,56 @@ impl<T: TrackModel> DriveSim<T> {
         let mut fnv = Fnv::new_from(self.history_hash);
         fnv.write_u64(self.state_hash);
         self.history_hash = fnv.finish();
+    }
+
+    /// Wall contact: when the car's side reaches a barrier, clamps it to the
+    /// barrier line, removes the velocity component into the wall, scrubs
+    /// forward speed on a damaging hit and applies Aero damage from the
+    /// closing speed. Returns the updated track point.
+    fn resolve_wall_collision(&mut self, after: TrackPoint) -> TrackPoint {
+        let Some((left_barrier, right_barrier)) = self.track.barrier_offsets(after.s) else {
+            return after;
+        };
+        let left_limit = left_barrier - CAR_HALF_WIDTH_M;
+        let right_limit = -(right_barrier - CAR_HALF_WIDTH_M);
+        let hit_left = after.d > left_limit;
+        let hit_right = after.d < right_limit;
+        if !hit_left && !hit_right {
+            return after;
+        }
+        let clamped_d = if hit_left { left_limit } else { right_limit };
+        let (cx, cz, track_yaw) = self.track.centerline(after.s);
+        let (sin_track, cos_track) = track_yaw.sin_cos();
+        let (tangent_x, tangent_z) = (cos_track, sin_track);
+        let (left_x, left_z) = (-sin_track, cos_track);
+        let x = cx + left_x * clamped_d;
+        let z = cz + left_z * clamped_d;
+        let impact_speed = {
+            let s = &mut self.car.state;
+            let (sin_yaw, cos_yaw) = s.yaw.sin_cos();
+            let vx = s.u * cos_yaw - s.v * sin_yaw;
+            let vz = s.u * sin_yaw + s.v * cos_yaw;
+            let lateral = vx * left_x + vz * left_z;
+            let impact_speed = if hit_left { lateral } else { -lateral };
+            let forward = vx * tangent_x + vz * tangent_z;
+            let kept_forward = if impact_speed >= crate::car::AERO_DAMAGE_MIN_IMPACT_MS {
+                forward / (1.0 + impact_speed / WALL_IMPACT_SPEED_LOSS_MS)
+            } else {
+                forward
+            };
+            let new_vx = tangent_x * kept_forward;
+            let new_vz = tangent_z * kept_forward;
+            s.x = x;
+            s.y = z;
+            s.u = new_vx * cos_yaw + new_vz * sin_yaw;
+            s.v = -new_vx * sin_yaw + new_vz * cos_yaw;
+            impact_speed
+        };
+        self.car.apply_impact(impact_speed);
+        TrackPoint {
+            s: after.s,
+            d: clamped_d,
+        }
     }
 
     /// Hash of the complete mutable simulation state at the last tick.
@@ -443,6 +537,9 @@ impl<T: TrackModel> DriveSim<T> {
             compound: self.car.compound,
             tyre_wear: self.car.tyre_wear,
             high_wear_warning: self.car.tyre_wear >= HIGH_WEAR_THRESHOLD,
+            aero_damage: self.car.aero_damage,
+            downforce_n: self.car.downforce_n(),
+            drag_n: self.car.drag_n(),
             battery_pct: 100.0 * s.battery_j / battery_capacity_j,
             battery_j: s.battery_j,
             battery_capacity_j,
@@ -546,6 +643,9 @@ impl<T: TrackModel> DriveSim<T> {
         fnv.write_f64(self.car.tyre_wear);
         fnv.write_u64(u64::from(self.car.compound.as_u8()));
         fnv.write_u64(u64::from(self.car.weather.as_u8()));
+        fnv.write_u64(u64::from(self.car.aero_damage.front_wing));
+        fnv.write_u64(u64::from(self.car.aero_damage.floor));
+        fnv.write_f64(self.limiter_kmh.unwrap_or(-1.0));
         fnv.finish()
     }
 }

@@ -1126,11 +1126,22 @@ fn mfd_pages_open_and_adjust_settings_without_pausing() {
     session.tick(up);
     assert_eq!(session.snapshot().engine_map, EngineMap::Race);
 
-    // Info page is read-only; pages wrap back to Brakes.
+    // Info page is read-only; the Pit page picks the Compound for the next
+    // stop; pages then wrap back to Brakes.
     session.tick(next_page);
     assert_eq!(session.snapshot().mfd.page, MfdPage::Info);
     session.tick(up);
     assert_eq!(session.snapshot().engine_map, EngineMap::Race);
+    session.tick(next_page);
+    assert_eq!(session.snapshot().mfd.page, MfdPage::Pit);
+    assert_eq!(session.snapshot().mfd.row, 0);
+    assert_eq!(session.snapshot().pit_compound, Compound::Soft);
+    session.tick(up);
+    assert_eq!(session.snapshot().pit_compound, Compound::Medium);
+    session.tick(ActionState::default().with(ActionState::MFD_ADJUST_DOWN, true));
+    assert_eq!(session.snapshot().pit_compound, Compound::Soft);
+    session.tick(ActionState::default().with(ActionState::MFD_ADJUST_DOWN, true));
+    assert_eq!(session.snapshot().pit_compound, Compound::Hard);
     session.tick(next_page);
     assert_eq!(session.snapshot().mfd.page, MfdPage::Brakes);
     assert_eq!(session.snapshot().mfd.row, 0);

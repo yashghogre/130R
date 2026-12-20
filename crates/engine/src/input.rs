@@ -385,8 +385,11 @@ impl ActionState {
     pub const MFD_SELECT_DOWN: u32 = 1 << 18;
     pub const MFD_ADJUST_UP: u32 = 1 << 19;
     pub const MFD_ADJUST_DOWN: u32 = 1 << 20;
+    /// Toggles the pit limiter on or off (Advanced; Beginner's Pit Assist
+    /// engages it automatically in the pit lane).
+    pub const PIT_LIMITER: u32 = 1 << 21;
     /// Mask covering every defined action bit.
-    pub const ALL_BITS: u32 = (1 << 21) - 1;
+    pub const ALL_BITS: u32 = (1 << 22) - 1;
 
     pub fn from_bits(bits: u32) -> Self {
         Self(bits & Self::ALL_BITS)
@@ -471,6 +474,9 @@ impl ActionState {
     }
     pub fn mfd_adjust_down(self) -> bool {
         self.contains(Self::MFD_ADJUST_DOWN)
+    }
+    pub fn pit_limiter(self) -> bool {
+        self.contains(Self::PIT_LIMITER)
     }
 }
 
@@ -766,7 +772,7 @@ pub fn steering_lock_angle(car: &Car, params: &InputParams) -> f64 {
     let p = &car.params;
     let mode = car.state.aero_mode;
     let speed = car.speed();
-    let downforce = 0.5 * p.air_density * p.cla(mode) * speed * speed;
+    let downforce = 0.5 * p.air_density * p.cla(mode) * speed * speed * car.downforce_scale();
     let total_load = p.mass * car::GRAVITY + downforce;
     let avg_load = total_load / 4.0;
     let mu = p.peak_mu(avg_load) * p.grip_scale * car.grip_scale * car.tyre_grip_scale();

@@ -14,15 +14,17 @@ pub enum MfdPage {
     Differential,
     Energy,
     Info,
+    Pit,
 }
 
 impl MfdPage {
     /// Every page in cycle order.
-    pub const ALL: [MfdPage; 4] = [
+    pub const ALL: [MfdPage; 5] = [
         MfdPage::Brakes,
         MfdPage::Differential,
         MfdPage::Energy,
         MfdPage::Info,
+        MfdPage::Pit,
     ];
 
     pub fn label(self) -> &'static str {
@@ -31,6 +33,7 @@ impl MfdPage {
             MfdPage::Differential => "Differential",
             MfdPage::Energy => "Energy",
             MfdPage::Info => "Info",
+            MfdPage::Pit => "Pit",
         }
     }
 
@@ -39,7 +42,8 @@ impl MfdPage {
             MfdPage::Brakes => MfdPage::Differential,
             MfdPage::Differential => MfdPage::Energy,
             MfdPage::Energy => MfdPage::Info,
-            MfdPage::Info => MfdPage::Brakes,
+            MfdPage::Info => MfdPage::Pit,
+            MfdPage::Pit => MfdPage::Brakes,
         }
     }
 
@@ -50,6 +54,7 @@ impl MfdPage {
             MfdPage::Differential => 3,
             MfdPage::Energy => 1,
             MfdPage::Info => 0,
+            MfdPage::Pit => 1,
         }
     }
 }
