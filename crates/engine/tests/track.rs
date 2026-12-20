@@ -2834,3 +2834,36 @@ fn monaco_provenance_records_odbl_repairs_and_no_official_sources() {
         );
     }
 }
+
+#[test]
+fn kerb_contact_is_full_on_a_kerb_strip_and_zero_on_track_and_past_it() {
+    let pack = load_monza();
+    let track = engine::TrackGeometry::new(pack.clone());
+    let kerb = pack.kerbs.first().expect("Monza has kerbs");
+    let s = 0.5 * (kerb.start_s_m + kerb.end_s_m);
+    let (left, right) = track.width_at(s);
+    let (sign, edge) = match kerb.side {
+        Side::Left => (1.0, left),
+        Side::Right => (-1.0, right),
+    };
+    let on_kerb = track.kerb_contact(s, sign * (edge + 0.5 * kerb.width_m));
+    assert!(on_kerb > 0.99, "contact on the kerb strip was {on_kerb}");
+    assert_eq!(track.kerb_contact(s, 0.0), 0.0, "no kerb contact mid-track");
+    assert_eq!(
+        track.kerb_contact(s, sign * (edge - 0.3)),
+        0.0,
+        "no kerb contact well inside the track edge"
+    );
+    assert_eq!(
+        track.kerb_contact(s, sign * (edge + kerb.width_m + 0.3)),
+        0.0,
+        "no kerb contact beyond the kerb strip"
+    );
+    // The opposite side only touches a kerb where its own strip is present.
+    let opposite = -sign * (edge + 0.5 * kerb.width_m);
+    let opposite_contact = track.kerb_contact(s, opposite);
+    assert!(
+        (0.0..=1.0).contains(&opposite_contact),
+        "contact is bounded: {opposite_contact}"
+    );
+}

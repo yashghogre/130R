@@ -10,9 +10,11 @@ use engine::InputLog;
 use engine::car::{Compound, WeatherPreset};
 use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
 use engine::log::TrackId;
-use engine::profile::{Profile, default_config_dir, validate_name};
+use engine::profile::{MAX_VOLUME, Profile, VOLUME_STEP, default_config_dir, validate_name};
 use engine::sim::DEFAULT_SUBSTEPS;
 
+mod audio_demo;
+mod audio_out;
 mod caps;
 mod debug_log;
 mod doctor;
@@ -39,6 +41,7 @@ Usage:
   130r drive [options]          Drive the car-feel prototype on the flat test track
   130r replay <log>             Replay a recorded input log headlessly
   130r gallery --out <dir>      Render the 3D view screenshot gallery to PNG files
+  130r audio-demo --out <wav>   Render the procedural sound demo to a WAV file
   130r spike2                   Print the Spike 2 car-feel evidence tables
   130r --help                   Print this help
   130r --version                Print the version
@@ -77,7 +80,7 @@ const MAIN_ITEMS: &[&str] = &[
     "Quit",
 ];
 
-const SETTINGS_ITEMS: usize = 6;
+const SETTINGS_ITEMS: usize = 8;
 const NAME_ERROR: &str = "Name must be 1-16 printable characters.";
 /// Scheme choices in the Time Trial setup: (name, one-line summary).
 const SCHEME_ITEMS: [(&str, &str); 2] = [
@@ -127,6 +130,7 @@ fn main() -> ExitCode {
         }
         Some("drive") => run_drive(&args[1..]),
         Some("gallery") => run_gallery(&args[1..]),
+        Some("audio-demo") => run_audio_demo(&args[1..]),
         Some("replay") => run_replay(&args[1..]),
         Some("spike2") if args.len() == 1 => {
             print!("{}", engine::eval::spike2_evidence());
@@ -523,7 +527,33 @@ impl App {
                                 profile.settings.resolution_tier.label()
                             ));
                         }
-                        5 if key.code == KeyCode::Enter => {
+                        5 => {
+                            profile.settings.sound_on = !profile.settings.sound_on;
+                            profile
+                                .save_to_dir(&self.dir)
+                                .map_err(|err| err.to_string())?;
+                            *message = Some(format!(
+                                "Sound set to {}.",
+                                if profile.settings.sound_on {
+                                    "On"
+                                } else {
+                                    "Off"
+                                }
+                            ));
+                        }
+                        6 => {
+                            let volume = profile.settings.volume.min(MAX_VOLUME);
+                            profile.settings.volume = if key.code == KeyCode::Left {
+                                volume.saturating_sub(VOLUME_STEP)
+                            } else {
+                                volume.saturating_add(VOLUME_STEP).min(MAX_VOLUME)
+                            };
+                            profile
+                                .save_to_dir(&self.dir)
+                                .map_err(|err| err.to_string())?;
+                            *message = Some(format!("Volume set to {}%.", profile.settings.volume));
+                        }
+                        7 if key.code == KeyCode::Enter => {
                             self.screen = Screen::MainMenu {
                                 selected: 4,
                                 message: None,
@@ -830,12 +860,24 @@ impl App {
 
     fn settings_lines(&self, selected: usize, message: Option<&str>) -> Vec<String> {
         let profile = self.profile();
+        let on_off = if profile.settings.sound_on {
+            "On"
+        } else {
+            "Off"
+        };
+        let sound = if audio_out::audio_available() {
+            format!("Sound: {on_off}")
+        } else {
+            format!("Sound: {on_off} (audio unavailable)")
+        };
         let rows = [
             "Rename".to_string(),
             "Key bindings".to_string(),
             format!("Camera: {}", profile.settings.camera.label()),
             format!("Display: {}", profile.settings.display_override.label()),
             format!("Resolution: {}", profile.settings.resolution_tier.label()),
+            sound,
+            format!("Volume: {}%", profile.settings.volume),
             "Back".to_string(),
         ];
         let mut lines = vec![
@@ -1077,6 +1119,40 @@ fn run_gallery(args: &[String]) -> ExitCode {
             for file in files {
                 println!("wrote {}", file.display());
             }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("130r: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_audio_demo(args: &[String]) -> ExitCode {
+    let mut out_path: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            "--out" => {
+                let Some(raw) = args.get(index + 1) else {
+                    return usage_error("--out needs a WAV file path");
+                };
+                out_path = Some(PathBuf::from(raw));
+                index += 2;
+            }
+            other => return usage_error(&format!("unknown option '{other}'")),
+        }
+    }
+    let Some(path) = out_path else {
+        return usage_error("audio-demo needs --out <file.wav>");
+    };
+    match audio_demo::write_demo(&path) {
+        Ok(()) => {
+            println!("wrote {}", path.display());
             ExitCode::SUCCESS
         }
         Err(err) => {

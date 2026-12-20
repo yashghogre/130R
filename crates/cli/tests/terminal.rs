@@ -88,8 +88,16 @@ struct TerminalSession {
 }
 
 impl TerminalSession {
-    fn spawn(extra_env: &[(&str, &str)]) -> Self {
+    /// Command for the real binary with audio disabled: PTY tests never open
+    /// an audio device unless a test explicitly overrides `130R_NO_AUDIO`.
+    fn command() -> CommandBuilder {
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_130r"));
+        command.env("130R_NO_AUDIO", "1");
+        command
+    }
+
+    fn spawn(extra_env: &[(&str, &str)]) -> Self {
+        let mut command = Self::command();
         for (key, value) in extra_env {
             command.env(key, value);
         }
@@ -97,7 +105,7 @@ impl TerminalSession {
     }
 
     fn spawn_args(args: &[&str], extra_env: &[(&str, &str)]) -> Self {
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_130r"));
+        let mut command = Self::command();
         for arg in args {
             command.arg(arg);
         }
@@ -302,6 +310,7 @@ fn quitting_puts_the_terminal_back_into_cooked_mode() {
     command.arg("sh");
     command.arg(env!("CARGO_BIN_EXE_130r"));
     command.env("130R_CONFIG_DIR", dir.path());
+    command.env("130R_NO_AUDIO", "1");
     let mut session = TerminalSession::spawn_command(command);
 
     session.wait_for_screen(TITLE);
@@ -2082,6 +2091,148 @@ fn dry_setup_defaults_to_medium_and_player_can_pick_soft() {
     ]);
 
     session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn settings_sound_and_volume_persist_in_the_player_profile() {
+    let dir = TempDir::new("sound-settings");
+    seed_profile(dir.path(), "Yash");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    open_settings(&mut session);
+
+    // Rows: Rename, Key bindings, Camera, Display, Resolution, Sound, Volume,
+    // Back. Audio is disabled in tests, so Settings says it is unavailable.
+    session.wait_for_screen(&["Sound: On (audio unavailable)", "Volume: 50%"]);
+    for _ in 0..5 {
+        session.send(DOWN);
+    }
+    session.wait_for_screen(&["> Sound: On (audio unavailable)"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Sound: Off (audio unavailable)", "Sound set to Off."]);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Volume: 50%"]);
+    session.send(LEFT);
+    session.wait_for_screen(&["Volume: 40%", "Volume set to 40%."]);
+    session.send(LEFT);
+    session.wait_for_screen(&["Volume: 30%", "Volume set to 30%."]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Volume: 40%", "Volume set to 40%."]);
+
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    let saved = Profile::load_from_dir(dir.path())
+        .expect("load the saved Player profile")
+        .expect("the profile file exists");
+    assert!(!saved.settings.sound_on);
+    assert_eq!(saved.settings.volume, 40);
+
+    // Relaunch shows the saved Sound and Volume.
+    let mut second = TerminalSession::spawn_in(dir.path());
+    second.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    open_settings(&mut second);
+    second.wait_for_screen(&["Sound: Off (audio unavailable)", "Volume: 40%"]);
+    second.send(ESC);
+    second.wait_for_screen(&["Press q to quit"]);
+    second.send(b"q");
+    assert_eq!(second.wait_for_exit().exit_code(), 0);
+}
+
+#[test]
+fn audio_disabled_runs_silently_and_settings_reports_it() {
+    let dir = TempDir::new("audio-disabled");
+    seed_profile(dir.path(), "Yash");
+    // The PTY helper sets 130R_NO_AUDIO=1, so no audio device is opened.
+    let mut session = TerminalSession::spawn_in(dir.path());
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    open_settings(&mut session);
+    session.wait_for_screen(&["Sound: On (audio unavailable)", "Volume: 50%"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    // Settings returns to its own menu row; move back to Time Trial.
+    for _ in 0..4 {
+        session.send(UP);
+    }
+    session.wait_until("Time Trial highlighted", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Time Trial"))
+    });
+
+    // A full session still starts, drives and quits cleanly with no audio.
+    enter_monza_session(&mut session);
+    session.send(&[b'w'; 12]);
+    session.wait_until("speed above zero with audio disabled", |screen| {
+        hud_speed_kmh(screen).is_some_and(|speed| speed > 0.0)
+    });
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED", "Session clock frozen."]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn audio_thread_does_not_block_the_session_or_quit() {
+    let dir = TempDir::new("audio-sink");
+    seed_profile(dir.path(), "Yash");
+    let config_dir = dir.path().to_str().expect("utf-8 temp config dir");
+    // The test sink runs the real audio thread, shared snapshot slot and synth
+    // rendering without opening an audio device.
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config_dir),
+        ("130R_NO_AUDIO", "0"),
+        ("130R_AUDIO_TEST_SINK", "1"),
+    ]);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    open_settings(&mut session);
+    session.wait_for_screen(&["Sound: On", "Volume: 50%"]);
+    let settings_screen = session.parser.screen().contents();
+    assert!(
+        !settings_screen.contains("audio unavailable"),
+        "with the test sink audio is available; screen:\n{settings_screen}"
+    );
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    // Settings returns to its own menu row; move back to Time Trial.
+    for _ in 0..4 {
+        session.send(UP);
+    }
+    session.wait_until("Time Trial highlighted", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Time Trial"))
+    });
+
+    enter_monza_session(&mut session);
+    session.send(&[b'w'; 12]);
+    session.wait_until("speed rises with the audio thread running", |screen| {
+        hud_speed_kmh(screen).is_some_and(|speed| speed > 0.0)
+    });
+    // Pause and quit stay responsive while the audio thread is active.
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED", "Session clock frozen."]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
     let status = session.wait_for_exit();
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
     session.drain_output();

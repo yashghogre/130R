@@ -13,6 +13,12 @@ use crate::input::Bindings;
 pub const PROFILE_SCHEMA_VERSION: u32 = 1;
 pub const PROFILE_FILE_NAME: &str = "profile.json";
 pub const MAX_NAME_CHARS: usize = 16;
+/// Volume percentage of a new Player profile (moderate, about half).
+pub const DEFAULT_VOLUME: u8 = 50;
+/// Highest Volume percentage.
+pub const MAX_VOLUME: u8 = 100;
+/// Volume change per Settings key press, percent.
+pub const VOLUME_STEP: u8 = 10;
 
 /// The Player profile. One per installation, stored as JSON in the OS config directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,13 +30,30 @@ pub struct Profile {
 }
 
 /// Player choices that persist between sessions.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub bindings: Bindings,
     pub camera: Camera,
     pub display_override: DisplayOverride,
     pub resolution_tier: ResolutionTier,
+    /// Sound on/off.
+    pub sound_on: bool,
+    /// Volume percentage, 0 to 100.
+    pub volume: u8,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            bindings: Bindings::default(),
+            camera: Camera::default(),
+            display_override: DisplayOverride::default(),
+            resolution_tier: ResolutionTier::default(),
+            sound_on: true,
+            volume: DEFAULT_VOLUME,
+        }
+    }
 }
 
 /// The 3D view cameras, cycled in this order.
@@ -276,6 +299,17 @@ fn read_schema(path: &Path, bytes: &[u8]) -> Result<u32, ProfileError> {
     Ok(header.schema_version)
 }
 
+/// Rejects a Volume percentage outside 0 to 100.
+fn check_volume(path: &Path, volume: u8) -> Result<(), ProfileError> {
+    if volume > MAX_VOLUME {
+        return Err(ProfileError::Invalid {
+            path: path.to_path_buf(),
+            message: format!("settings.volume {volume} is outside 0-{MAX_VOLUME}"),
+        });
+    }
+    Ok(())
+}
+
 fn check_schema(path: &Path, found: u32) -> Result<(), ProfileError> {
     if found > PROFILE_SCHEMA_VERSION {
         return Err(ProfileError::NewerSchema {
@@ -325,6 +359,7 @@ impl Profile {
                 message: err.to_string(),
             })?;
         validate_name(&profile.name)?;
+        check_volume(&path, profile.settings.volume)?;
         Ok(Some(profile))
     }
 
@@ -347,6 +382,7 @@ impl Profile {
             });
         }
         validate_name(&self.name)?;
+        check_volume(&path, self.settings.volume)?;
 
         match fs::read(&path) {
             Ok(existing) => {

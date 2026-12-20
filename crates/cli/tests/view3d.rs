@@ -105,6 +105,8 @@ impl PtyTerminal {
         for key in ["TMUX", "SSH_CONNECTION", "SSH_TTY", "KITTY_WINDOW_ID"] {
             command.env_remove(key);
         }
+        // PTY tests never open a real audio device unless a test overrides this.
+        command.env("130R_NO_AUDIO", "1");
         for (key, value) in env {
             command.env(key, value);
         }

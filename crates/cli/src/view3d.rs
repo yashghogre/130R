@@ -21,6 +21,7 @@ use engine::session::{Session, SessionConfig, SessionSnapshot, interpolate_pose}
 use engine::sim::TickAccumulator;
 use engine::track::TrackGeometry;
 
+use crate::audio_out::AudioSession;
 use crate::caps::Capability;
 use crate::keyboard::HeldKeys;
 use crate::kitty::{self, FrameSize, Medium};
@@ -258,6 +259,8 @@ fn run_loop(
     let mut accumulator = TickAccumulator::new();
     let mut prev = session.snapshot();
     let mut current = prev;
+    let audio = AudioSession::start(settings);
+    audio.publish(current);
 
     let weather = config.weather;
     let mut view = View::new(
@@ -409,6 +412,7 @@ fn run_loop(
         // Fixed 500 Hz simulation ticks behind the render loop.
         let mut camera_dt = 0.0f32;
         if state == PauseState::Running {
+            session.set_paused(false);
             let now = Instant::now();
             let elapsed_ns = now
                 .saturating_duration_since(last_tick_time)
@@ -427,8 +431,11 @@ fn run_loop(
                 prev = current;
                 current = session.snapshot();
             }
+            audio.publish(current);
         } else {
             last_tick_time = Instant::now();
+            session.set_paused(true);
+            audio.publish(session.snapshot());
         }
         last_camera_time = Instant::now();
         let alpha = if state == PauseState::Running {
@@ -623,6 +630,8 @@ fn run_loop(
             next_deadline = Instant::now() + period;
         }
     };
+    // Quitting stops the audio stream and joins the audio thread cleanly.
+    drop(audio);
 
     if let Some(path) = stats_path {
         let wall_s = loop_started.elapsed().as_secs_f64();
