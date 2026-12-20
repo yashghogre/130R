@@ -31,13 +31,19 @@ const ROWS: u16 = 24;
 const COLS: u16 = 120;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-const TITLE: &[&str] = &["Terminal F1 Racing", "Enter your name"];
+const TITLE: &[&str] = &["Terminal Formula Racing", "Enter your name"];
 const NAME_ERROR: &str = "Name must be 1-16 printable characters.";
 const DOWN: &[u8] = b"\x1b[B";
 const UP: &[u8] = b"\x1b[A";
 const RIGHT: &[u8] = b"\x1b[C";
 const LEFT: &[u8] = b"\x1b[D";
 const ESC: &[u8] = b"\x1b";
+
+/// Row text without leading whitespace or Paddock panel border glyphs, so
+/// assertions work whether a row sits on a plain screen or inside a panel.
+fn row_text(line: &str) -> &str {
+    line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '│' | '┃' | '║'))
+}
 
 struct TempDir(PathBuf);
 
@@ -61,6 +67,11 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// Left panel cell of a row that may hold two columns on wide screens.
+fn left_cell(line: &str) -> &str {
+    row_text(line).split('│').next().unwrap_or("").trim_end()
 }
 
 fn seed_profile(dir: &Path, name: &str) {
@@ -99,6 +110,8 @@ impl TerminalSession {
     fn command() -> CommandBuilder {
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_130r"));
         command.env("130R_NO_AUDIO", "1");
+        // PTY tests never wait on launch splash timing unless they test it.
+        command.env("130R_SKIP_SPLASH", "1");
         command
     }
 
@@ -130,10 +143,23 @@ impl TerminalSession {
     }
 
     fn spawn_command(command: CommandBuilder) -> Self {
+        Self::spawn_sized_command(command, ROWS, COLS)
+    }
+
+    /// Spawns with an explicit terminal size (for narrow/wide layout tests).
+    fn spawn_sized(extra_env: &[(&str, &str)], rows: u16, cols: u16) -> Self {
+        let mut command = Self::command();
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        Self::spawn_sized_command(command, rows, cols)
+    }
+
+    fn spawn_sized_command(command: CommandBuilder, rows: u16, cols: u16) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
-                rows: ROWS,
-                cols: COLS,
+                rows,
+                cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -164,8 +190,8 @@ impl TerminalSession {
         let writer = pair.master.take_writer().expect("take pty writer");
         Self {
             parser: Parser::new(
-                NonZeroU16::new(ROWS).expect("non-zero rows"),
-                NonZeroU16::new(COLS).expect("non-zero cols"),
+                NonZeroU16::new(rows).expect("non-zero rows"),
+                NonZeroU16::new(cols).expect("non-zero cols"),
                 0,
             ),
             output,
@@ -842,7 +868,7 @@ fn step_through_weather_and_compound(
     session.wait_until("Dry highlighted by default", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Dry"))
+            .any(|line| row_text(line).starts_with("> Dry"))
     });
     session.send(b"\r");
     session.wait_for_screen(&[
@@ -858,7 +884,7 @@ fn step_through_weather_and_compound(
     session.wait_until("Medium highlighted by default", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Medium"))
+            .any(|line| row_text(line).starts_with("> Medium"))
     });
     session.send(b"\r");
 }
@@ -881,7 +907,7 @@ fn enter_circuit_session(session: &mut TerminalSession, circuit_label: &str) {
         session.wait_until("circuit highlighted", |screen| {
             screen
                 .lines()
-                .any(|line| line.trim_start().starts_with(&marked))
+                .any(|line| row_text(line).starts_with(&marked))
         });
     }
     session.send(b"\r");
@@ -897,7 +923,7 @@ fn enter_circuit_session(session: &mut TerminalSession, circuit_label: &str) {
     session.wait_until("Beginner highlighted by default", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Beginner"))
+            .any(|line| row_text(line).starts_with("> Beginner"))
     });
     session.send(DOWN);
     session.wait_for_screen(&["> Advanced"]);
@@ -1038,19 +1064,19 @@ fn scheme_picker_applies_beginner_with_racing_line_and_advanced_hides_it() {
     session.wait_until("Beginner highlighted by default", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Beginner"))
+            .any(|line| row_text(line).starts_with("> Beginner"))
     });
     session.send(DOWN);
     session.wait_until("Advanced highlighted", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Advanced"))
+            .any(|line| row_text(line).starts_with("> Advanced"))
     });
     session.send(UP);
     session.wait_until("Beginner highlighted again", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Beginner"))
+            .any(|line| row_text(line).starts_with("> Beginner"))
     });
     session.send(b"\r");
     step_through_weather_and_compound(&mut session, "Circuit: Monza", "Beginner");
@@ -1314,7 +1340,7 @@ fn circuit_picker_starts_buddh_and_its_log_replays_headlessly() {
     session.wait_until("Buddh highlighted", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Buddh"))
+            .any(|line| row_text(line).starts_with("> Buddh"))
     });
     session.send(b"\r");
     session.wait_for_screen(&[
@@ -1834,7 +1860,9 @@ fn menu_circuit_picker_selects_monaco_and_logs_a_replayable_monaco_track() {
             .parser
             .screen()
             .contents()
-            .contains("Select circuit")
+            .contains("Select circuit"),
+        "the circuit picker is gone after Esc:\n{}",
+        session.parser.screen().contents()
     );
 
     enter_circuit_session(&mut session, "Monaco");
@@ -1947,7 +1975,7 @@ fn setup_light_and_heavy_rain_force_compounds_and_show_wet_textmode_state() {
     session.wait_until("Dry highlighted by default", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Dry"))
+            .any(|line| row_text(line).starts_with("> Dry"))
     });
 
     // Light rain: Down once, Enter starts at once with intermediates forced.
@@ -2158,7 +2186,7 @@ fn dry_setup_defaults_to_medium_and_player_can_pick_soft() {
     session.wait_until("Dry highlighted by default", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Dry"))
+            .any(|line| row_text(line).starts_with("> Dry"))
     });
     session.send(b"\r");
     session.wait_for_screen(&[
@@ -2174,7 +2202,7 @@ fn dry_setup_defaults_to_medium_and_player_can_pick_soft() {
     session.wait_until("Medium highlighted by default", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Medium"))
+            .any(|line| row_text(line).starts_with("> Medium"))
     });
     session.send(b"\r");
     session.wait_for_screen(&[
@@ -2309,7 +2337,7 @@ fn audio_disabled_runs_silently_and_settings_reports_it() {
     session.wait_until("Time Trial highlighted", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Time Trial"))
+            .any(|line| row_text(line).starts_with("> Time Trial"))
     });
 
     // A full session still starts, drives and quits cleanly with no audio.
@@ -2360,7 +2388,7 @@ fn audio_thread_does_not_block_the_session_or_quit() {
     session.wait_until("Time Trial highlighted", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Time Trial"))
+            .any(|line| row_text(line).starts_with("> Time Trial"))
     });
 
     enter_monza_session(&mut session);
@@ -2455,7 +2483,7 @@ fn open_quick_race_setup(session: &mut TerminalSession) {
     session.wait_until("Quick Race highlighted on the main menu", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Quick Race"))
+            .any(|line| row_text(line).starts_with("> Quick Race"))
     });
     session.send(b"\r");
     session.wait_for_screen(&[
@@ -2502,7 +2530,7 @@ fn quick_race_setup_lists_and_changes_every_option() {
     assert!(
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Circuit")),
+            .any(|line| row_text(line).starts_with("> Circuit")),
         "the first row is highlighted; screen:\n{screen}"
     );
 
@@ -2702,7 +2730,7 @@ fn quick_race_beginner_textmode_shows_lights_race_hud_and_results() {
     assert!(
         results
             .lines()
-            .any(|line| line.trim_start().starts_with('>') && line.contains("Yash")),
+            .any(|line| row_text(line).starts_with('>') && line.contains("Yash")),
         "the player's results row carries a marker; screen:\n{results}"
     );
     assert!(
@@ -2903,11 +2931,9 @@ fn quick_race_advanced_reset_shows_penalty_notice_and_results_penalty() {
         "results screen has a penalty column; screen:\n{results}"
     );
     assert!(
-        results
-            .lines()
-            .any(|line| line.trim_start().starts_with('>')
-                && line.contains("Yash")
-                && line.contains("+5s")),
+        results.lines().any(|line| row_text(line).starts_with('>')
+            && line.contains("Yash")
+            && line.contains("+5s")),
         "the player's results row shows the +5s penalty; screen:\n{results}"
     );
 
@@ -2997,11 +3023,9 @@ fn quick_race_team_picker_sets_livery_teammate_and_excludes_the_players_seat_dri
         "the displaced Boreal Racing seat driver must not race; screen:\n{results}"
     );
     assert!(
-        results
-            .lines()
-            .any(|line| line.trim_start().starts_with('>')
-                && line.contains("Yash")
-                && line.contains("Boreal Racing")),
+        results.lines().any(|line| row_text(line).starts_with('>')
+            && line.contains("Yash")
+            && line.contains("Boreal Racing")),
         "the player's row shows the Player profile name and chosen team; screen:\n{results}"
     );
 
@@ -3065,7 +3089,7 @@ fn open_records(session: &mut TerminalSession) {
     session.wait_until("Records highlighted on the main menu", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Records"))
+            .any(|line| row_text(line).starts_with("> Records"))
     });
     session.send(b"\r");
     session.wait_for_screen(&[
@@ -3093,7 +3117,7 @@ fn records_screen_lists_every_circuit_and_weather_preset_from_the_profile() {
     for circuit in ["Monza", "Buddh", "COTA", "Suzuka", "Monaco"] {
         let rows = screen
             .lines()
-            .filter(|line| line.trim_start().starts_with(circuit))
+            .filter(|line| row_text(line).starts_with(circuit))
             .count();
         assert_eq!(
             rows, 3,
@@ -3101,17 +3125,27 @@ fn records_screen_lists_every_circuit_and_weather_preset_from_the_profile() {
         );
     }
     for weather in ["Dry", "Light rain", "Heavy rain"] {
-        assert_eq!(
-            screen.lines().filter(|line| line.contains(weather)).count(),
-            5,
-            "five rows for {weather}:\n{screen}"
-        );
+        let rows = screen
+            .lines()
+            .filter(|line| {
+                let row = row_text(line);
+                let left = row.split('│').next().unwrap_or(row);
+                ["Monza", "Buddh", "COTA", "Suzuka", "Monaco"]
+                    .iter()
+                    .any(|circuit| left.starts_with(circuit))
+                    && left.contains(weather)
+            })
+            .count();
+        assert_eq!(rows, 5, "five rows for {weather}:\n{screen}");
     }
 
     // Seeded records show their lap and sector times on one row.
     let monza_dry = screen
         .lines()
-        .find(|line| line.contains("Monza") && line.contains("Dry"))
+        .find(|line| {
+            let left = left_cell(line);
+            left.starts_with("Monza") && left.contains("Dry")
+        })
         .expect("Monza Dry row");
     for value in ["1:42.345", "34.123", "38.456", "29.766"] {
         assert!(
@@ -3121,7 +3155,10 @@ fn records_screen_lists_every_circuit_and_weather_preset_from_the_profile() {
     }
     let monaco_heavy = screen
         .lines()
-        .find(|line| line.contains("Monaco") && line.contains("Heavy rain"))
+        .find(|line| {
+            let left = left_cell(line);
+            left.starts_with("Monaco") && left.contains("Heavy rain")
+        })
         .expect("Monaco Heavy rain row");
     for value in ["1:32.500", "30.100", "32.200", "30.200"] {
         assert!(
@@ -3132,7 +3169,10 @@ fn records_screen_lists_every_circuit_and_weather_preset_from_the_profile() {
     // Empty slots show dashes for the best lap and every sector.
     let buddh_dry = screen
         .lines()
-        .find(|line| line.contains("Buddh") && line.contains("Dry"))
+        .find(|line| {
+            let left = left_cell(line);
+            left.starts_with("Buddh") && left.contains("Dry")
+        })
         .expect("Buddh Dry row");
     assert!(buddh_dry.contains("-:--.---"), "{buddh_dry}");
     let sector_dashes = buddh_dry.replace("-:--.---", "");
@@ -3145,7 +3185,7 @@ fn records_screen_lists_every_circuit_and_weather_preset_from_the_profile() {
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Records")),
+            .any(|line| row_text(line).starts_with("> Records")),
         "Records row stays selected:\n{}",
         session.screen()
     );
@@ -3175,7 +3215,7 @@ fn records_and_ghost_persist_across_restarts_in_textmode() {
     first.wait_until("Time Trial highlighted", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Time Trial"))
+            .any(|line| row_text(line).starts_with("> Time Trial"))
     });
     enter_monza_session(&mut first);
     first.wait_for_screen(&["GHOST", "FLAGS"]);
@@ -3222,7 +3262,7 @@ fn records_and_ghost_persist_across_restarts_in_textmode() {
     second.wait_until("Time Trial highlighted", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Time Trial"))
+            .any(|line| row_text(line).starts_with("> Time Trial"))
     });
     enter_monza_session(&mut second);
     second.wait_for_screen(&["GHOST", "FLAGS"]);
@@ -3378,7 +3418,10 @@ fn completed_valid_lap_writes_the_record_and_ghost_to_the_profile_for_the_next_r
     let screen = second.screen();
     let monza_dry = screen
         .lines()
-        .find(|line| line.contains("Monza") && line.contains("Dry"))
+        .find(|line| {
+            let left = left_cell(line);
+            left.starts_with("Monza") && left.contains("Dry")
+        })
         .expect("Monza Dry row");
     assert!(
         monza_dry.contains("0:00."),
@@ -3396,7 +3439,7 @@ fn completed_valid_lap_writes_the_record_and_ghost_to_the_profile_for_the_next_r
     second.wait_until("Time Trial highlighted", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Time Trial"))
+            .any(|line| row_text(line).starts_with("> Time Trial"))
     });
     enter_monza_session(&mut second);
     second.wait_for_screen(&["GHOST", "FLAGS"]);
@@ -3431,7 +3474,7 @@ fn open_grand_prix_setup(session: &mut TerminalSession) {
     session.wait_until("Grand Prix highlighted on the main menu", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Grand Prix"))
+            .any(|line| row_text(line).starts_with("> Grand Prix"))
     });
     session.send(b"\r");
     session.wait_for_screen(&[
@@ -3481,7 +3524,7 @@ fn grand_prix_setup_lists_quick_race_options_without_grid_slot_and_changes_them(
     assert!(
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Circuit")),
+            .any(|line| row_text(line).starts_with("> Circuit")),
         "the first row is highlighted; screen:\n{screen}"
     );
 
@@ -3531,7 +3574,7 @@ fn grand_prix_setup_lists_quick_race_options_without_grid_slot_and_changes_them(
             .screen()
             .contents()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Grand Prix")),
+            .any(|line| row_text(line).starts_with("> Grand Prix")),
         "Grand Prix stays highlighted on the main menu"
     );
     session.send(b"q");
@@ -3585,7 +3628,7 @@ fn grand_prix_qualifying_pause_freezes_the_clock_and_quit_abandons_the_grand_pri
             .screen()
             .contents()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Grand Prix")),
+            .any(|line| row_text(line).starts_with("> Grand Prix")),
         "quitting Qualifying returns to the main menu with Grand Prix highlighted"
     );
     session.send(b"q");
@@ -3688,10 +3731,10 @@ fn grand_prix_textmode_runs_qualifying_out_lap_flying_lap_results_grid_race_and_
     }
     let player_row = qualifying
         .lines()
-        .find(|line| line.trim_start().starts_with('>'))
+        .find(|line| row_text(line).starts_with('>'))
         .expect("the player's Qualifying row carries the > marker");
     assert!(
-        player_row.trim_start().starts_with("> 1 ") && player_row.contains("Yash"),
+        row_text(player_row).starts_with("> 1 ") && player_row.contains("Yash"),
         "the clean flying lap puts the player on pole; row:\n{player_row}"
     );
     assert!(
@@ -3753,7 +3796,7 @@ fn grand_prix_textmode_runs_qualifying_out_lap_flying_lap_results_grid_race_and_
     assert!(
         results
             .lines()
-            .any(|line| line.trim_start().starts_with('>') && line.contains("Yash")),
+            .any(|line| row_text(line).starts_with('>') && line.contains("Yash")),
         "the player's race row carries the > marker; screen:\n{results}"
     );
 
@@ -3768,7 +3811,7 @@ fn grand_prix_textmode_runs_qualifying_out_lap_flying_lap_results_grid_race_and_
         qualifying_after.contains("Y. Takeda")
             && qualifying_after
                 .lines()
-                .any(|line| line.trim_start().starts_with("> 1 ") && line.contains("Yash")),
+                .any(|line| row_text(line).starts_with("> 1 ") && line.contains("Yash")),
         "the Qualifying classification after the race shows the same grid; screen:\n{qualifying_after}"
     );
 
@@ -3781,7 +3824,7 @@ fn grand_prix_textmode_runs_qualifying_out_lap_flying_lap_results_grid_race_and_
             .screen()
             .contents()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Grand Prix")),
+            .any(|line| row_text(line).starts_with("> Grand Prix")),
         "Grand Prix stays highlighted on the main menu"
     );
     session.send(b"q");
@@ -3840,10 +3883,10 @@ fn grand_prix_invalidated_flying_lap_shows_warning_no_time_and_starts_last() {
     let qualifying = session.parser.screen().contents();
     let player_row = qualifying
         .lines()
-        .find(|line| line.trim_start().starts_with('>'))
+        .find(|line| row_text(line).starts_with('>'))
         .expect("the player's Qualifying row carries the > marker");
     assert!(
-        player_row.trim_start().starts_with("> 20 ") && player_row.contains("Yash"),
+        row_text(player_row).starts_with("> 20 ") && player_row.contains("Yash"),
         "an invalidated flying lap starts the player last (P20); row:\n{player_row}"
     );
     assert!(
@@ -3853,7 +3896,7 @@ fn grand_prix_invalidated_flying_lap_shows_warning_no_time_and_starts_last() {
     assert!(
         !qualifying
             .lines()
-            .any(|line| line.trim_start().starts_with('>')
+            .any(|line| row_text(line).starts_with('>')
                 && line.contains("Yash")
                 && line.contains("0:")),
         "no counted time appears on the player's row; screen:\n{qualifying}"
@@ -3909,7 +3952,7 @@ fn highlight_career_menu(session: &mut TerminalSession) {
     session.wait_until("Career highlighted on the main menu", |screen| {
         screen
             .lines()
-            .any(|line| line.trim_start().starts_with("> Career"))
+            .any(|line| row_text(line).starts_with("> Career"))
     });
 }
 
@@ -3951,7 +3994,7 @@ fn career_setup_offers_all_teams_difficulties_and_distances_and_esc_returns_to_t
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Team")),
+            .any(|line| row_text(line).starts_with("> Team")),
         "Team is highlighted by default; screen:\n{}",
         session.screen()
     );
@@ -4013,7 +4056,7 @@ fn career_setup_offers_all_teams_difficulties_and_distances_and_esc_returns_to_t
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Career")),
+            .any(|line| row_text(line).starts_with("> Career")),
         "Career stays highlighted on the main menu"
     );
     assert!(
@@ -4121,10 +4164,10 @@ fn career_textmode_runs_setup_intro_weather_qualifying_classification_race_resul
     }
     let player_row = qualifying
         .lines()
-        .find(|line| line.trim_start().starts_with('>'))
+        .find(|line| row_text(line).starts_with('>'))
         .expect("the player's Qualifying row carries the > marker");
     assert!(
-        player_row.trim_start().starts_with("> 1 ") && player_row.contains("Yash"),
+        row_text(player_row).starts_with("> 1 ") && player_row.contains("Yash"),
         "the clean sprint flying lap puts the player on pole; row:\n{player_row}"
     );
 
@@ -4252,11 +4295,9 @@ fn career_textmode_runs_setup_intro_weather_qualifying_classification_race_resul
     ]);
     let drivers = session.screen();
     assert!(
-        drivers
-            .lines()
-            .any(|line| line.trim_start().starts_with("> 1")
-                && line.contains("Yash")
-                && line.contains("25")),
+        drivers.lines().any(|line| row_text(line).starts_with("> 1")
+            && line.contains("Yash")
+            && line.contains("25")),
         "the player leads the drivers' standings with 25 points; screen:\n{drivers}"
     );
     session.send(RIGHT);
@@ -4271,9 +4312,9 @@ fn career_textmode_runs_setup_intro_weather_qualifying_classification_race_resul
     ]);
     let teams = session.screen();
     assert!(
-        teams.lines().any(
-            |line| line.trim_start().starts_with("> 1") && line.contains("Asterion Motorsport")
-        ),
+        teams
+            .lines()
+            .any(|line| row_text(line).starts_with("> 1") && line.contains("Asterion Motorsport")),
         "Asterion Motorsport leads the teams' standings; screen:\n{teams}"
     );
     session.send(LEFT);
@@ -4285,7 +4326,7 @@ fn career_textmode_runs_setup_intro_weather_qualifying_classification_race_resul
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Career")),
+            .any(|line| row_text(line).starts_with("> Career")),
         "leaving the Career calendar returns to the main menu with Career highlighted"
     );
     session.send(b"q");
@@ -4340,7 +4381,7 @@ fn career_quit_mid_round_saves_nothing_and_restart_keeps_weather_and_seed() {
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Career")),
+            .any(|line| row_text(line).starts_with("> Career")),
         "quitting Qualifying returns to the main menu with Career highlighted"
     );
     assert_eq!(
@@ -4641,7 +4682,7 @@ fn career_full_short_season_completes_five_rounds_with_a_champion() {
         assert!(
             classification
                 .lines()
-                .any(|line| line.trim_start().starts_with("> 1 ") && line.contains("Yash")),
+                .any(|line| row_text(line).starts_with("> 1 ") && line.contains("Yash")),
             "the clean sprint lap takes pole; screen:\n{classification}"
         );
 
@@ -4666,7 +4707,7 @@ fn career_full_short_season_completes_five_rounds_with_a_champion() {
         assert!(
             results
                 .lines()
-                .any(|line| line.trim_start().starts_with('>') && line.contains("Yash")),
+                .any(|line| row_text(line).starts_with('>') && line.contains("Yash")),
             "the player's race row carries the > marker; screen:\n{results}"
         );
 
@@ -4713,11 +4754,9 @@ fn career_full_short_season_completes_five_rounds_with_a_champion() {
     ]);
     let drivers = session.screen();
     assert!(
-        drivers
-            .lines()
-            .any(|line| line.trim_start().starts_with("> 1")
-                && line.contains("Yash")
-                && line.contains("125")),
+        drivers.lines().any(|line| row_text(line).starts_with("> 1")
+            && line.contains("Yash")
+            && line.contains("125")),
         "the champion leads the final drivers' standings with 125 points; screen:\n{drivers}"
     );
     for team in TEAMS {
@@ -4742,7 +4781,7 @@ fn career_full_short_season_completes_five_rounds_with_a_champion() {
     let champion_row = teams
         .lines()
         .find(|line| {
-            let trimmed = line.trim_start();
+            let trimmed = row_text(line);
             (trimmed.starts_with("1 ") || trimmed.starts_with("> 1 "))
                 && line.contains(team_champion_name)
         })
@@ -4754,7 +4793,7 @@ fn career_full_short_season_completes_five_rounds_with_a_champion() {
     assert!(
         teams
             .lines()
-            .any(|line| line.trim_start().starts_with(">") && line.contains("Asterion Motorsport")),
+            .any(|line| row_text(line).starts_with(">") && line.contains("Asterion Motorsport")),
         "the player's team is marked in the teams' standings; screen:\n{teams}"
     );
     let raw = fs::read_to_string(profile_path(dir.path())).unwrap();
@@ -4770,12 +4809,527 @@ fn career_full_short_season_completes_five_rounds_with_a_champion() {
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Career")),
+            .any(|line| row_text(line).starts_with("> Career")),
         "the season end screen returns to the main menu with Career highlighted"
     );
     session.send(b"q");
     let status = session.wait_for_exit();
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+// ---------------------------------------------------------------------------
+// Paddock UI: launch splash, main-menu hub, layout and colour fallback.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn launch_splash_shows_branding_skips_on_any_key_and_skip_env_skips_it_completely() {
+    let dir = TempDir::new("splash");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 temp config dir");
+
+    // With the skip hook off the splash is the first screen; any key skips it.
+    let mut session =
+        TerminalSession::spawn(&[("130R_CONFIG_DIR", config), ("130R_SKIP_SPLASH", "0")]);
+    session.wait_for_screen(&["Terminal Formula Racing", "Press any key to skip"]);
+    let splash = session.screen();
+    assert!(
+        splash.contains('●') || splash.contains('○'),
+        "start-light strip missing from the splash:\n{splash}"
+    );
+    assert!(
+        splash.contains('█'),
+        "checkered stripe and wordmark blocks missing from the splash:\n{splash}"
+    );
+    assert!(
+        !splash.contains("Time Trial"),
+        "the splash must not show the menu yet:\n{splash}"
+    );
+    session.send(b"x");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit", "DRIVE"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    // It also ends on its own after the short animation.
+    let mut timed =
+        TerminalSession::spawn(&[("130R_CONFIG_DIR", config), ("130R_SKIP_SPLASH", "0")]);
+    timed.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    assert!(
+        timed.raw_text().contains("Press any key to skip"),
+        "the splash must run before auto-advancing to the menu"
+    );
+    timed.send(b"q");
+    assert_eq!(timed.wait_for_exit().exit_code(), 0);
+    timed.drain_output();
+    timed.assert_terminal_restored();
+
+    // With 130R_SKIP_SPLASH=1 the splash never draws at all.
+    let mut skipped =
+        TerminalSession::spawn(&[("130R_CONFIG_DIR", config), ("130R_SKIP_SPLASH", "1")]);
+    skipped.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    assert!(
+        !skipped.raw_text().contains("Press any key to skip"),
+        "130R_SKIP_SPLASH=1 must skip the splash completely"
+    );
+    skipped.send(b"q");
+    assert_eq!(skipped.wait_for_exit().exit_code(), 0);
+    skipped.drain_output();
+    skipped.assert_terminal_restored();
+}
+
+#[test]
+fn paddock_main_menu_shows_groups_descriptions_live_context_and_info_card() {
+    let dir = TempDir::new("paddock-menu");
+    seed_records_profile(dir.path(), "Yash");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    session.wait_for_screen(&[
+        "Terminal Formula Racing",
+        "Player profile: Yash",
+        "■ Asterion Motorsport",
+        "Sound: On",
+        "DRIVE",
+        "GARAGE",
+        "Time Trial",
+        "Quick Race",
+        "Grand Prix",
+        "Career",
+        "Records",
+        "Settings",
+        "Quit",
+        "A solo session against the clock. Your best",
+        "lap is saved as a Ghost.",
+        "Career: Start a season",
+        "Records: 2/15 records",
+        "Sound: On (audio unavailable)",
+        "NEXT UP · MONZA",
+        "5.793 km · 8 corners · clockwise",
+        "Official race distance: 53 laps",
+        "Next up: Time Trial at Monza",
+        "Controls tip",
+        "Press q to quit",
+    ]);
+    let screen = session.screen();
+    assert!(
+        screen
+            .lines()
+            .any(|line| row_text(line).starts_with("> Time Trial")),
+        "Time Trial is highlighted by default:\n{screen}"
+    );
+    assert!(
+        screen.contains("██") || screen.contains("▓"),
+        "the info card draws the mini track map from the track pack:\n{screen}"
+    );
+
+    // Moving highlights each hub item and swaps its one-line description.
+    session.send(DOWN);
+    session.wait_for_screen(&[
+        "> Quick Race",
+        "Pick circuit, Race distance, AI difficulty and",
+        "grid slot, then go straight to lights out.",
+    ]);
+    session.send(DOWN);
+    session.wait_for_screen(&[
+        "> Grand Prix",
+        "Qualifying sets the grid, then comes the race.",
+    ]);
+    session.send(DOWN);
+    session.wait_for_screen(&[
+        "> Career",
+        "One season of five Grand Prix rounds with your",
+        "team.",
+        "Career: Start a season",
+    ]);
+    session.send(DOWN);
+    session.wait_for_screen(&[
+        "> Records",
+        "Best laps and sector times for every circuit",
+        "Weather preset.",
+    ]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    // An active Career turns the live context and info card into next-up info.
+    let career_dir = TempDir::new("paddock-career-context");
+    let mut profile = Profile::new("Yash").expect("valid name");
+    let mut career = Career::new(
+        130,
+        0,
+        AiDifficulty::Pro,
+        RaceDistance::Short,
+        Preset::Beginner,
+        Compound::Medium,
+    );
+    career.reveal_weather();
+    profile.start_career(career, false).expect("start Career");
+    profile
+        .save_to_dir(career_dir.path())
+        .expect("save seeded profile");
+    let mut career_session = TerminalSession::spawn_in(career_dir.path());
+    career_session.wait_for_screen(&[
+        "Career: Round 1/5 · Monza · Light rain",
+        "Records: 0/15 records",
+        "NEXT UP · MONZA",
+        "Next up: Career Round 1/5 · Monza · Light rain",
+        "> Time Trial",
+    ]);
+    career_session.send(b"q");
+    assert_eq!(career_session.wait_for_exit().exit_code(), 0);
+    career_session.drain_output();
+    career_session.assert_terminal_restored();
+}
+
+#[test]
+fn narrow_80x24_menus_keep_every_essential_line_and_use_the_colour_fallback() {
+    let dir = TempDir::new("paddock-narrow");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 temp config dir");
+    let mut session = TerminalSession::spawn_sized(
+        &[("130R_CONFIG_DIR", config), ("COLORTERM", "truecolor")],
+        24,
+        80,
+    );
+    session.wait_for_screen(&[
+        "Terminal Formula Racing",
+        "Yash",
+        "■ Asterion Motorsport",
+        "Sound: On",
+        "DRIVE",
+        "GARAGE",
+        "Time Trial",
+        "Quick Race",
+        "Grand Prix",
+        "Career",
+        "Records",
+        "Settings",
+        "Quit",
+        "A solo session against the clock. Your best lap is saved as a Ghost.",
+        "Career: Start a season",
+        "Records: 0/15 records",
+        "Sound: On (audio unavailable)",
+        "Next up: Time Trial at Monza · 5.793 km · 8 corners",
+        "Tip: Esc pauses a session; Q then Y returns to the Paddock.",
+        "Press q to quit   Ctrl-C quit",
+        "> Time Trial",
+    ]);
+    let screen = session.screen();
+    assert!(
+        !screen.contains("NEXT UP"),
+        "the narrow layout is single column with no right-hand card:\n{screen}"
+    );
+    assert!(
+        screen.lines().all(|line| line.chars().count() <= 80),
+        "narrow screen must fit 80 columns:\n{screen}"
+    );
+    assert!(
+        session.raw_text().contains("\x1b[48;2;190;28;36m"),
+        "24-bit red selection background missing from the Paddock menu"
+    );
+
+    // Circuit picker keeps its mini map, stats, footer hints and all five circuits.
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Time Trial - Select circuit",
+        "> Monza",
+        "Buddh",
+        "COTA",
+        "Suzuka",
+        "Monaco",
+        "5.793 km · 8 corners · clockwise",
+        "Official race distance: 53 laps",
+        "Up/Down move   Enter start   Esc back",
+    ]);
+    let picker = session.screen();
+    assert!(
+        picker.contains("██") || picker.contains("▓"),
+        "the narrow circuit card keeps the mini map:\n{picker}"
+    );
+    for _ in 0..4 {
+        session.send(DOWN);
+    }
+    session.wait_for_screen(&["> Monaco"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Time Trial - Select scheme",
+        "Circuit: Monaco",
+        "Team: Asterion Motorsport",
+        "> Beginner",
+        "Advanced",
+        "aids on, full racing line, WASD plus Boost",
+        "aids off, full 2026 controls",
+        "Up/Down move   Left/Right team   Enter next   Esc back",
+    ]);
+    session.send(ESC);
+    session.wait_for_screen(&["Select circuit", "> Monaco"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Terminal Formula Racing", "Press q to quit"]);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Quick Race"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Quick Race - Setup",
+        "> Circuit",
+        "Monza",
+        "Starting Compound",
+        "Medium    balanced grip and wear (default)",
+        "Pick the circuit for this session.",
+        "5.793 km · 8 corners · clockwise",
+        "Up/Down move   Left/Right change   Enter start race   Esc back",
+    ]);
+    session.send(ESC);
+    session.wait_for_screen(&["> Quick Race"]);
+    for _ in 0..4 {
+        session.send(DOWN);
+    }
+    session.wait_for_screen(&["> Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Settings",
+        "Rename",
+        "Key bindings",
+        "Sound: On (audio unavailable)",
+        "Volume: 50%",
+        "Back",
+    ]);
+    for _ in 0..5 {
+        session.send(DOWN);
+    }
+    session.wait_for_screen(&["> Sound: On (audio unavailable)"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Sound set to Off.", "Sound: Off (audio unavailable)"]);
+    session.send(&[0x03]);
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    // 256-colour fallback: no 24-bit escapes, red selection bar uses xterm-256.
+    let mut fallback =
+        TerminalSession::spawn_sized(&[("130R_CONFIG_DIR", config), ("COLORTERM", "")], 24, 80);
+    fallback.wait_for_screen(&["Terminal Formula Racing", "Press q to quit", "DRIVE"]);
+    let raw = fallback.raw_text();
+    assert!(
+        raw.contains("\x1b[48;5;160m"),
+        "256-colour selection background missing from the Paddock menu"
+    );
+    assert!(
+        !raw.contains("\x1b[38;2;") && !raw.contains("\x1b[48;2;"),
+        "256-colour fallback must not emit 24-bit escapes"
+    );
+    fallback.send(b"q");
+    assert_eq!(fallback.wait_for_exit().exit_code(), 0);
+    fallback.drain_output();
+    fallback.assert_terminal_restored();
+}
+
+#[test]
+fn narrow_first_run_records_and_career_tables_fit_80x24() {
+    // First run at 80x24: the welcome panel, validation error and field fit.
+    let dir = TempDir::new("paddock-narrow-first-run");
+    let config = dir.path().to_str().expect("utf-8 temp config dir");
+    let mut first = TerminalSession::spawn_sized(&[("130R_CONFIG_DIR", config)], 24, 80);
+    first.wait_for_screen(&[
+        "Terminal Formula Racing",
+        "WELCOME TO 130R",
+        "Enter your name (1-16 printable characters):",
+        "Enter save   Ctrl-C quit",
+    ]);
+    first.send(b"\r");
+    first.wait_for_screen(&[NAME_ERROR]);
+    first.send(b"Yash\r");
+    first.wait_for_screen(&["Yash", "DRIVE", "GARAGE", "Press q to quit"]);
+    first.send(b"q");
+    assert_eq!(first.wait_for_exit().exit_code(), 0);
+    first.drain_output();
+    first.assert_terminal_restored();
+
+    // Records at 80x24: all 15 circuit × Weather preset rows plus the summary.
+    let rec_dir = TempDir::new("paddock-narrow-records");
+    seed_records_profile(rec_dir.path(), "Yash");
+    let rec_config = rec_dir.path().to_str().expect("utf-8 temp config dir");
+    let mut records = TerminalSession::spawn_sized(&[("130R_CONFIG_DIR", rec_config)], 24, 80);
+    records.wait_for_screen(&["Terminal Formula Racing", "Records"]);
+    for _ in 0..4 {
+        records.send(DOWN);
+    }
+    records.wait_for_screen(&["> Records"]);
+    records.send(b"\r");
+    records.wait_for_screen(&[
+        "130R - Records",
+        "Circuit",
+        "Weather preset",
+        "Best lap",
+        "Monza",
+        "Buddh",
+        "COTA",
+        "Suzuka",
+        "Monaco",
+        "1:42.345",
+        "1:32.500",
+        "2/15 records set",
+        "Best lap: 1:32.500 (Monaco, Heavy rain)",
+        "Esc or Enter back to the main menu",
+    ]);
+    let screen = records.screen();
+    let rows = screen
+        .lines()
+        .filter(|line| {
+            let left = left_cell(line);
+            ["Monza", "Buddh", "COTA", "Suzuka", "Monaco"]
+                .iter()
+                .any(|circuit| left.starts_with(circuit))
+        })
+        .count();
+    assert_eq!(rows, 15, "all 15 table rows fit 80x24:\n{screen}");
+    records.send(ESC);
+    records.wait_for_screen(&["Press q to quit"]);
+    records.send(b"q");
+    assert_eq!(records.wait_for_exit().exit_code(), 0);
+    records.drain_output();
+    records.assert_terminal_restored();
+
+    // Career calendar and 20-row standings at 80x24.
+    let career_dir = TempDir::new("paddock-narrow-career");
+    let mut profile = Profile::new("Yash").expect("valid name");
+    let mut career = Career::new(
+        130,
+        0,
+        AiDifficulty::Pro,
+        RaceDistance::Short,
+        Preset::Beginner,
+        Compound::Medium,
+    );
+    career.reveal_weather();
+    profile.start_career(career, false).expect("start Career");
+    profile
+        .save_to_dir(career_dir.path())
+        .expect("save seeded profile");
+    let career_config = career_dir.path().to_str().expect("utf-8 temp config dir");
+    let mut hub = TerminalSession::spawn_sized(&[("130R_CONFIG_DIR", career_config)], 24, 80);
+    hub.wait_for_screen(&["Terminal Formula Racing", "DRIVE", "GARAGE"]);
+    for _ in 0..3 {
+        hub.send(DOWN);
+    }
+    hub.wait_for_screen(&["> Career"]);
+    hub.send(b"\r");
+    hub.wait_for_screen(&[
+        "130R - Career - Calendar",
+        "Round 1/5 Monza · Light rain · Next round (weather drawn)",
+        "Points 25-18-15-12-10-8-6-4-2-1 to the top 10; no fastest-lap point.",
+        "Enter start Round 1/5   N new Career   Esc back",
+    ]);
+    hub.send(RIGHT);
+    hub.wait_for_screen(&[
+        "130R - Career - Drivers' standings",
+        "Round 1/5 next   Player: Yash",
+        "POS",
+        "DRIVER",
+        "TEAM",
+        "PTS",
+        "WINS",
+        "T. Almeida",
+        "Ties: countback",
+    ]);
+    let standings = hub.screen();
+    assert!(
+        standings
+            .lines()
+            .any(|line| row_text(line).starts_with("> 1") && line.contains("Yash")),
+        "the player row is marked inside the panel:\n{standings}"
+    );
+    hub.send(RIGHT);
+    hub.wait_for_screen(&[
+        "130R - Career - Teams' standings",
+        "Asterion Motorsport",
+        "Onyx Competition",
+        "Enter next round",
+    ]);
+    hub.send(ESC);
+    hub.wait_for_screen(&["> Career", "Press q to quit"]);
+    hub.send(b"q");
+    assert_eq!(hub.wait_for_exit().exit_code(), 0);
+    hub.drain_output();
+    hub.assert_terminal_restored();
+}
+
+#[test]
+fn narrow_completed_season_end_shows_champion_rows_and_tabs_at_80x24() {
+    use engine::career::DriverId;
+
+    let dir = TempDir::new("paddock-narrow-season-end");
+    let mut profile = Profile::new("Yash").expect("valid name");
+    let mut career = Career::new(
+        130,
+        0,
+        AiDifficulty::Pro,
+        RaceDistance::Short,
+        Preset::Beginner,
+        Compound::Medium,
+    );
+    let player = career.player_driver();
+    let mut order = vec![player];
+    for team in 0..TEAMS.len() as u8 {
+        for seat in 0..2u8 {
+            let driver = DriverId::new(team, seat);
+            if driver != player {
+                order.push(driver);
+            }
+        }
+    }
+    while !career.is_complete() {
+        let weather = career.reveal_weather().expect("round weather");
+        career
+            .record_classification(weather, &order)
+            .expect("record round");
+    }
+    profile.start_career(career, false).expect("start Career");
+    profile
+        .save_to_dir(dir.path())
+        .expect("save completed profile");
+
+    let config = dir.path().to_str().expect("utf-8 temp config dir");
+    let mut session = TerminalSession::spawn_sized(&[("130R_CONFIG_DIR", config)], 24, 80);
+    session.wait_for_screen(&["Terminal Formula Racing", "DRIVE", "GARAGE"]);
+    for _ in 0..3 {
+        session.send(DOWN);
+    }
+    session.wait_for_screen(&["> Career"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Career - Season complete · Champion: Yash (125 pts)",
+        "POS",
+        "DRIVER",
+        "TEAM",
+        "PTS",
+        "WINS",
+        "125",
+        "T. Almeida",
+        "Ties: countback  ←→ standings  Enter menu  N new Career",
+    ]);
+    let drivers = session.screen();
+    assert!(
+        drivers.lines().any(|line| row_text(line).starts_with("> 1")
+            && line.contains("Yash")
+            && line.contains("125")),
+        "champion row inside the panel at 80x24:\n{drivers}"
+    );
+    session.send(RIGHT);
+    session.wait_for_screen(&[
+        "130R - Career - Season complete · Teams' champion:",
+        "POS",
+        "TEAM",
+        "Asterion Motorsport",
+        "Ties: countback (both cars)",
+    ]);
+    session.send(b"\r");
+    session.wait_for_screen(&["> Career", "Press q to quit"]);
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
     session.drain_output();
     session.assert_terminal_restored();
 }

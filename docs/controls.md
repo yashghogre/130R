@@ -39,6 +39,37 @@ Sources for the rules: the 2026 regulations summary in the design research repor
 their definition in `crates/engine/src/car.rs`, `crates/engine/src/input.rs` or
 `crates/engine/src/sim.rs`.
 
+## Paddock menus and launch splash
+
+Everything before a session starts uses the shared Paddock shell: a header with
+the `130R` wordmark, the `Terminal Formula Racing` tagline, driver name, team
+name with a colour swatch and sound status; bordered panels; a red selection
+bar; section headers; item descriptions; live context lines; and footer key
+hints. Menus stay real terminal text in 24-bit colour or the 256-colour
+fallback, in both the 3D view and Textmode. Wide terminals (108 columns or more
+and at least 22 rows) use a two-column layout with a contextual info card
+(circuit mini-map and stats, weather effect, team colour and teammate, and so
+on); narrow or short terminals, including 80×24, use one column with no
+essential text truncated. See [ui.md](ui.md) for the shell, palette, layout
+rules and screen-by-screen details.
+
+Launch shows a short branded splash (animated `130R` wordmark, checkered stripe
+and five-light start-light strip). Any key skips it, and it ends on its own
+after about one second. Set `130R_SKIP_SPLASH=1` to skip it completely. First
+run is a branded welcome screen with the name field, helper text, inline
+validation error, Enter to save and Ctrl-C to quit, keeping the 1–16 printable
+character rule.
+
+The main menu is the Paddock hub: **Drive** groups Time Trial, Quick Race,
+Grand Prix and Career; **Garage** groups Records, Settings and Quit. The
+highlighted item shows a one-line description, live context lines show the
+Career next round (or "Start a season"), the Records count (`n/15 records`) and
+sound status, and on wide layouts the right-hand info card shows a mini track
+map from the track pack with circuit stats, next-up info and a controls tip.
+All menu keys and flows are unchanged: Up/Down move, Left/Right change a value
+or tab, Enter confirms, Esc backs out, Q quits from the main menu, and Ctrl-C
+quits the app.
+
 ## Default Advanced keys
 
 | Key | Action | What it does |
