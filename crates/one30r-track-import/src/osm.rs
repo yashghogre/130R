@@ -16,53 +16,89 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::geo::{LatLon, haversine_m};
+use crate::geo::{self, LatLon, SAME_POINT_TOLERANCE_M};
 use crate::json::Json;
 
+/// OSM relation used as the Monza source.
 pub const MONZA_RELATION_ID: u64 = 284_565;
+/// OSM way that carries the COTA main straight and therefore the provisional start/finish.
 pub const COTA_MAIN_STRAIGHT_WAY: u64 = 118_258_939;
+/// OSM way that carries the Suzuka main straight and therefore the provisional start/finish.
 pub const SUZUKA_MAIN_STRAIGHT_WAY: u64 = 183_391_665;
 
 /// Ways whose nearest endpoint is within this distance are treated as joined.
 pub const SNAP_TOLERANCE_M: f64 = 2.0;
 
+/// Consecutive stitched pieces closer than this are continuous (no gap recorded).
+const CONTINUITY_TOLERANCE_M: f64 = 0.01;
+
+/// Score added to a Suzuka candidate way that has a name or English name.
+const SCORE_NAMED_WAY: i64 = 1;
+/// Extra score added to a Suzuka candidate way carrying an OSM `raceway:corner_number`.
+const SCORE_CORNER_NUMBERED_WAY: i64 = 3;
+
+/// One OSM way with its node order, tags and geometry.
 #[derive(Debug, Clone)]
 pub struct Way {
+    /// OSM way ID.
     pub id: u64,
+    /// OSM node IDs in way order; parallel to `geometry`.
     pub nodes: Vec<u64>,
+    /// OSM tags of the way.
     pub tags: BTreeMap<String, String>,
+    /// Way vertices in latitude/longitude degrees.
     pub geometry: Vec<LatLon>,
 }
 
+/// Type of an OSM relation member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemberKind {
+    /// A node member.
     Node,
+    /// A way member.
     Way,
+    /// A relation member.
     Relation,
+    /// Any other member type reported by Overpass.
     Other(String),
 }
 
+/// One member of an OSM relation, with inline geometry when Overpass returned it.
 #[derive(Debug, Clone)]
 pub struct RelationMember {
+    /// Member type.
     pub kind: MemberKind,
+    /// OSM ID of the referenced element.
     pub id: u64,
+    /// OSM role of the member, for example `start`, `finish` or `pit_lane`.
     pub role: String,
+    /// Inline geometry for way members, in latitude/longitude degrees.
     pub geometry: Vec<LatLon>,
+    /// Latitude in degrees for node members.
     pub lat: Option<f64>,
+    /// Longitude in degrees for node members.
     pub lon: Option<f64>,
 }
 
+/// One OSM relation from an Overpass response.
 #[derive(Debug, Clone)]
 pub struct Relation {
+    /// OSM relation ID.
     pub id: u64,
+    /// OSM tags of the relation.
     pub tags: BTreeMap<String, String>,
+    /// Ordered members of the relation.
     pub members: Vec<RelationMember>,
 }
 
+/// Parsed Overpass response: snapshot timestamp plus the ways and relations used here.
 #[derive(Debug, Clone)]
 pub struct OsmPull {
+    /// `osm3s.timestamp_osm_base` from the Overpass response, when present.
     pub osm_base: Option<String>,
+    /// Way elements in the pull.
     pub ways: Vec<Way>,
+    /// Relation elements in the pull.
     pub relations: Vec<Relation>,
 }
 
@@ -196,9 +232,12 @@ pub fn parse_osm(doc: &Json) -> Result<OsmPull, String> {
     })
 }
 
+/// An OSM way that contributes to the stitched route.
 #[derive(Debug, Clone)]
 pub struct UsedWay {
+    /// OSM way ID.
     pub id: u64,
+    /// OSM `name`, falling back to `name:en`; empty when the pull carries no tags for the way.
     pub name: String,
     /// Full OSM way length (haversine), even when the way was split.
     pub length_m: f64,
@@ -208,25 +247,38 @@ pub struct UsedWay {
     pub split_at_start: bool,
 }
 
+/// An OSM way rejected for the draft route, with the reason shown in the report.
 #[derive(Debug, Clone)]
 pub struct ExcludedWay {
+    /// OSM way ID.
     pub id: u64,
+    /// OSM `name`, falling back to `name:en`; empty when unavailable.
     pub name: String,
+    /// Full OSM way length (haversine).
     pub length_m: f64,
+    /// Human-readable reason the way was left out.
     pub reason: String,
 }
 
+/// A gap left between two stitched ways after endpoint matching failed.
 #[derive(Debug, Clone)]
 pub struct Gap {
+    /// Way before the gap, or `None` when the gap follows the first part.
     pub after_way: Option<u64>,
+    /// Way that starts after the gap.
     pub next_way: u64,
+    /// Size of the bridged gap in metres.
     pub gap_m: f64,
 }
 
+/// A junction node in the Suzuka candidate graph where ways branch.
 #[derive(Debug, Clone)]
 pub struct Junction {
+    /// OSM node ID of the junction.
     pub node_id: u64,
+    /// Latitude in degrees.
     pub lat: f64,
+    /// Longitude in degrees.
     pub lon: f64,
     /// Every candidate way touching this junction.
     pub ways: Vec<u64>,
@@ -234,26 +286,38 @@ pub struct Junction {
     pub chosen: Vec<u64>,
 }
 
+/// Start/finish point of the loop and where it came from.
 #[derive(Debug, Clone)]
 pub struct StartFinish {
+    /// Latitude in degrees.
     pub lat: f64,
+    /// Longitude in degrees.
     pub lon: f64,
+    /// Provenance note: OSM relation node, or a provisional midpoint.
     pub source: String,
 }
 
+/// Result of selecting and stitching one circuit's OSM ways.
 #[derive(Debug, Clone)]
 pub struct Route {
     /// Closed centreline in racing order, starting at the start/finish point.
     /// The first point is not repeated at the end.
     pub points: Vec<LatLon>,
+    /// Ways used, in racing order.
     pub used_ways: Vec<UsedWay>,
+    /// Ways excluded from the pull or the candidate component.
     pub excluded_ways: Vec<ExcludedWay>,
+    /// Gaps that had to be bridged while stitching.
     pub gaps: Vec<Gap>,
+    /// Distance in metres between the last stitched way end and the first way start.
     pub closure_gap_m: f64,
+    /// Branch junctions found among candidate ways (Suzuka only).
     pub junctions: Vec<Junction>,
+    /// Where the loop starts.
     pub start_finish: StartFinish,
 }
 
+/// Display name of a way: `name`, else `name:en`, else empty.
 pub fn way_name(way: &Way) -> String {
     if let Some(name) = way.tags.get("name").filter(|n| !n.is_empty()) {
         return name.clone();
@@ -261,10 +325,11 @@ pub fn way_name(way: &Way) -> String {
     way.tags.get("name:en").cloned().unwrap_or_else(String::new)
 }
 
+/// Length of a way's geometry in metres (spherical haversine).
 pub fn osm_way_length_m(way: &Way) -> f64 {
     way.geometry
         .windows(2)
-        .map(|pair| haversine_m(pair[0], pair[1]))
+        .map(|pair| geo::haversine_m(pair[0], pair[1]))
         .sum()
 }
 
@@ -284,6 +349,13 @@ fn node_position(way: &Way, node: u64) -> Option<LatLon> {
         .and_then(|idx| way.geometry.get(idx).copied())
 }
 
+/// Distance in metres from the last point of a loop back to its first point.
+fn closing_gap(points: &[LatLon]) -> Result<f64, String> {
+    let first = points.first().ok_or("route has no points")?;
+    let last = points.last().ok_or("route has no points")?;
+    Ok(geo::haversine_m(*last, *first))
+}
+
 // ---------------------------------------------------------------------------
 // Monza: ordered relation members with a start/finish node inside one way.
 // ---------------------------------------------------------------------------
@@ -293,6 +365,10 @@ struct MonzaPart {
     points: Vec<LatLon>,
 }
 
+/// Selects the Monza loop from relation 284565 by stitching members by endpoint.
+///
+/// The start/finish node lies inside the main straight member; that way is
+/// split there and the loop is rotated so travel starts at the node.
 pub fn select_monza(pull: &OsmPull) -> Result<Route, String> {
     let relation = pull
         .relations
@@ -330,7 +406,7 @@ pub fn select_monza(pull: &OsmPull) -> Result<Route, String> {
         let length_m: f64 = member
             .geometry
             .windows(2)
-            .map(|pair| haversine_m(pair[0], pair[1]))
+            .map(|pair| geo::haversine_m(pair[0], pair[1]))
             .sum();
         if member.role.to_lowercase().contains("pit") {
             excluded_ways.push(ExcludedWay {
@@ -352,19 +428,24 @@ pub fn select_monza(pull: &OsmPull) -> Result<Route, String> {
     let mut split: Option<(usize, usize, f64)> = None;
     for (idx, (member, _)) in track_members.iter().enumerate() {
         for (vertex, point) in member.geometry.iter().enumerate() {
-            let d = haversine_m(start, *point);
+            let d = geo::haversine_m(start, *point);
             if split.is_none_or(|(_, _, best)| d < best) {
                 split = Some((idx, vertex, d));
             }
         }
     }
-    let (split_idx, split_vertex, split_distance) = split.unwrap();
+    let Some((split_idx, split_vertex, split_distance)) = split else {
+        return Err("relation track ways have no geometry vertices".to_string());
+    };
     if split_distance > SNAP_TOLERANCE_M {
         return Err(format!(
             "start/finish node {} is {:.1} m from the nearest relation way vertex",
             start_member.id, split_distance
         ));
     }
+    let Some((split_member, _)) = track_members.get(split_idx) else {
+        return Err("internal error: split member index is out of range".to_string());
+    };
 
     let mut parts: Vec<MonzaPart> = Vec::new();
     for (idx, (member, _)) in track_members.iter().enumerate() {
@@ -387,26 +468,33 @@ pub fn select_monza(pull: &OsmPull) -> Result<Route, String> {
     // The piece from the split way's first vertex back to the start point
     // closes the loop; append it last.
     if split_vertex > 0 {
-        let member = &track_members[split_idx].0;
         parts.push(MonzaPart {
-            way_id: member.id,
-            points: member.geometry[..=split_vertex].to_vec(),
+            way_id: split_member.id,
+            points: split_member.geometry[..=split_vertex].to_vec(),
         });
     }
 
-    let mut chain: Vec<LatLon> = parts[0].points.clone();
-    let mut used_raw: Vec<(u64, bool)> = vec![(parts[0].way_id, false)];
+    let Some(first_part) = parts.first() else {
+        return Err("relation produced no stitched parts".to_string());
+    };
+    let mut chain: Vec<LatLon> = first_part.points.clone();
+    let mut used_raw: Vec<(u64, bool)> = vec![(first_part.way_id, false)];
     let mut remaining: Vec<usize> = (1..parts.len()).collect();
     let mut gaps = Vec::new();
     while !remaining.is_empty() {
-        let end = *chain.last().unwrap();
+        let Some(&end) = chain.last() else {
+            return Err("stitched chain is empty".to_string());
+        };
         let mut best: Option<(usize, f64, bool)> = None;
         for (pos, &part_idx) in remaining.iter().enumerate() {
-            let pts = &parts[part_idx].points;
-            let first = pts[0];
-            let last = *pts.last().unwrap();
-            let to_first = haversine_m(end, first);
-            let to_last = haversine_m(end, last);
+            let Some(part) = parts.get(part_idx) else {
+                return Err("internal error: Monza part index is out of range".to_string());
+            };
+            let (Some(&first), Some(&last)) = (part.points.first(), part.points.last()) else {
+                return Err(format!("relation member way {} has no points", part.way_id));
+            };
+            let to_first = geo::haversine_m(end, first);
+            let to_last = geo::haversine_m(end, last);
             let (dist, flip) = if to_last < to_first {
                 (to_last, true)
             } else {
@@ -416,7 +504,9 @@ pub fn select_monza(pull: &OsmPull) -> Result<Route, String> {
                 best = Some((pos, dist, flip));
             }
         }
-        let (pos, dist, flip) = best.unwrap();
+        let Some((pos, dist, flip)) = best else {
+            return Err("no remaining Monza relation part to stitch".to_string());
+        };
         let part_idx = remaining.remove(pos);
         let part = &parts[part_idx];
         let after_way = used_raw.last().map(|entry| entry.0);
@@ -440,8 +530,8 @@ pub fn select_monza(pull: &OsmPull) -> Result<Route, String> {
         }
     }
 
-    let closure_gap_m = haversine_m(*chain.last().unwrap(), chain[0]);
-    if closure_gap_m < 0.05 && chain.len() > 1 {
+    let closure_gap_m = closing_gap(&chain)?;
+    if closure_gap_m < SAME_POINT_TOLERANCE_M && chain.len() > 1 {
         chain.pop();
     }
 
@@ -451,7 +541,7 @@ pub fn select_monza(pull: &OsmPull) -> Result<Route, String> {
     let mut start_vertex = 0usize;
     let mut start_distance = f64::INFINITY;
     for (idx, point) in chain.iter().enumerate() {
-        let d = haversine_m(start, *point);
+        let d = geo::haversine_m(start, *point);
         if d < start_distance {
             start_distance = d;
             start_vertex = idx;
@@ -465,7 +555,6 @@ pub fn select_monza(pull: &OsmPull) -> Result<Route, String> {
     }
     chain.rotate_left(start_vertex);
 
-    let split_way_id = track_members[split_idx].0.id;
     let mut used_ways: Vec<UsedWay> = Vec::new();
     for (way_id, reversed) in used_raw {
         if let Some(existing) = used_ways.iter_mut().find(|u| u.id == way_id) {
@@ -485,7 +574,7 @@ pub fn select_monza(pull: &OsmPull) -> Result<Route, String> {
             split_at_start: false,
         });
     }
-    if let Some(pos) = used_ways.iter().position(|u| u.id == split_way_id) {
+    if let Some(pos) = used_ways.iter().position(|u| u.id == split_member.id) {
         used_ways.rotate_left(pos);
     }
 
@@ -532,6 +621,10 @@ fn cota_exclusion_reason(way: &Way) -> Option<String> {
     None
 }
 
+/// Selects the COTA loop: drops short course, pit lane, karting and long-lap
+/// ways, then follows the remaining oneway ways from the main straight.
+///
+/// The provisional start/finish is the middle vertex of the main straight way.
 pub fn select_cota(pull: &OsmPull) -> Result<Route, String> {
     let mut excluded_ways = Vec::new();
     let mut candidates: Vec<&Way> = Vec::new();
@@ -571,11 +664,16 @@ pub fn select_cota(pull: &OsmPull) -> Result<Route, String> {
     let mut order: Vec<usize> = vec![main_pos];
     let mut current = main_pos;
     loop {
-        let end_node = *candidates[current].nodes.last().unwrap();
+        let way = candidates[current];
+        let end_node = way
+            .nodes
+            .last()
+            .copied()
+            .ok_or_else(|| format!("way {} has no nodes", way.id))?;
         let Some(&next) = by_start.get(&end_node) else {
             return Err(format!(
                 "COTA loop is open: no candidate way starts at node {end_node} after way {}",
-                candidates[current].id
+                way.id
             ));
         };
         if next == main_pos {
@@ -604,26 +702,31 @@ pub fn select_cota(pull: &OsmPull) -> Result<Route, String> {
 
     let mut chain: Vec<LatLon> = Vec::new();
     for &idx in &order {
-        let geometry = &candidates[idx].geometry;
+        let way = candidates[idx];
         if chain.is_empty() {
-            chain.extend_from_slice(geometry);
+            chain.extend_from_slice(&way.geometry);
         } else {
-            chain.extend_from_slice(&geometry[1..]);
+            let Some(rest) = way.geometry.get(1..) else {
+                return Err(format!("way {} has no usable node geometry", way.id));
+            };
+            chain.extend_from_slice(rest);
         }
     }
     if chain.len() < 4 {
         return Err("COTA loop has too few points".to_string());
     }
-    let closure_gap_m = haversine_m(*chain.last().unwrap(), chain[0]);
+    let closure_gap_m = closing_gap(&chain)?;
 
     // Provisional start/finish: midpoint vertex of the main straight way.
     let main_geometry = &candidates[main_pos].geometry;
     let mid_idx = main_geometry.len() / 2;
-    let start = chain[mid_idx];
+    let start = *chain
+        .get(mid_idx)
+        .ok_or("COTA main straight midpoint is outside the loop")?;
     let mut points = Vec::with_capacity(chain.len());
     points.extend_from_slice(&chain[mid_idx..]);
     points.extend_from_slice(&chain[..mid_idx]);
-    if haversine_m(points[0], *points.last().unwrap()) < 0.05 {
+    if closing_gap(&points)? < SAME_POINT_TOLERANCE_M {
         points.pop();
     }
 
@@ -665,10 +768,10 @@ pub fn select_cota(pull: &OsmPull) -> Result<Route, String> {
 fn way_score(way: &Way) -> i64 {
     let mut score = 0;
     if !way_name(way).is_empty() {
-        score += 1;
+        score += SCORE_NAMED_WAY;
     }
     if way.tags.contains_key("raceway:corner_number") {
-        score += 3;
+        score += SCORE_CORNER_NUMBERED_WAY;
     }
     score
 }
@@ -737,6 +840,13 @@ impl LoopSearch<'_> {
     }
 }
 
+/// Selects the Suzuka main-course loop from the raw raceway way list.
+///
+/// Karting ways and pit lanes are dropped by tags and names, ways are split at
+/// junction nodes, and the closed route through the main straight with the
+/// highest score (named and corner-numbered ways) wins. Shortcut links, West
+/// Circuit links and separate layouts end up in `excluded_ways`.
+/// The provisional start/finish is the middle vertex of the main straight way.
 pub fn select_suzuka(pull: &OsmPull) -> Result<Route, String> {
     let mut excluded_ways = Vec::new();
     let mut candidates: Vec<&Way> = Vec::new();
@@ -841,7 +951,7 @@ pub fn select_suzuka(pull: &OsmPull) -> Result<Route, String> {
         for pair in cuts.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             let length_m = (a..b)
-                .map(|k| haversine_m(way.geometry[k], way.geometry[k + 1]))
+                .map(|k| geo::haversine_m(way.geometry[k], way.geometry[k + 1]))
                 .sum();
             edges.push(SplitEdge {
                 way: way_idx,
@@ -872,7 +982,9 @@ pub fn select_suzuka(pull: &OsmPull) -> Result<Route, String> {
             main_edges.len()
         ));
     }
-    let main_edge_idx = main_edges[0];
+    let Some(&main_edge_idx) = main_edges.first() else {
+        return Err("expected the main straight to be one unsplit edge, found none".to_string());
+    };
     let (main_start, main_end) = (edges[main_edge_idx].n0, edges[main_edge_idx].n1);
 
     let mut used = vec![false; edges.len()];
@@ -899,7 +1011,9 @@ pub fn select_suzuka(pull: &OsmPull) -> Result<Route, String> {
     let mut pieces: Vec<(usize, bool)> = vec![(main_edge_idx, true)];
     let mut cursor = main_end;
     for &edge_idx in &best_path {
-        let edge = &edges[edge_idx];
+        let Some(edge) = edges.get(edge_idx) else {
+            return Err("internal error: selected edge index is out of range".to_string());
+        };
         let forward = edge.n0 == cursor;
         cursor = if forward { edge.n1 } else { edge.n0 };
         pieces.push((edge_idx, forward));
@@ -913,24 +1027,37 @@ pub fn select_suzuka(pull: &OsmPull) -> Result<Route, String> {
     let mut gaps = Vec::new();
     let mut chosen_way_ids: HashSet<u64> = HashSet::new();
     for (edge_idx, forward) in &pieces {
-        let edge = &edges[*edge_idx];
-        let way = comp[edge.way];
-        let mut segment = way.geometry[edge.a..=edge.b].to_vec();
+        let Some(edge) = edges.get(*edge_idx) else {
+            return Err("internal error: selected edge index is out of range".to_string());
+        };
+        let Some(way) = comp.get(edge.way) else {
+            return Err("internal error: edge way index is out of range".to_string());
+        };
+        let Some(slice) = way.geometry.get(edge.a..=edge.b) else {
+            return Err(format!("way {} has an invalid split range", way.id));
+        };
+        let mut segment = slice.to_vec();
         if !forward {
             segment.reverse();
         }
         if chain.is_empty() {
             chain = segment;
         } else {
-            let gap = haversine_m(*chain.last().unwrap(), segment[0]);
-            if gap > 0.01 {
+            let Some(&chain_end) = chain.last() else {
+                return Err("Suzuka chain is empty".to_string());
+            };
+            let (Some(&segment_start), Some(rest)) = (segment.first(), segment.get(1..)) else {
+                return Err(format!("way {} produced an empty segment", way.id));
+            };
+            let gap = geo::haversine_m(chain_end, segment_start);
+            if gap > CONTINUITY_TOLERANCE_M {
                 gaps.push(Gap {
                     after_way: used_ways.last().map(|w| w.id),
                     next_way: way.id,
                     gap_m: gap,
                 });
             }
-            chain.extend_from_slice(&segment[1..]);
+            chain.extend_from_slice(rest);
         }
         if !chosen_way_ids.contains(&way.id) {
             chosen_way_ids.insert(way.id);
@@ -945,19 +1072,23 @@ pub fn select_suzuka(pull: &OsmPull) -> Result<Route, String> {
             entry.reversed = true;
         }
     }
-    let closure_gap_m = haversine_m(*chain.last().unwrap(), chain[0]);
-    if closure_gap_m < 0.05 && chain.len() > 1 {
+    let closure_gap_m = closing_gap(&chain)?;
+    if closure_gap_m < SAME_POINT_TOLERANCE_M && chain.len() > 1 {
         chain.pop();
     }
 
     // Provisional start/finish: midpoint vertex of the main straight way.
-    let main_geometry = &comp[main_comp].geometry;
-    let mid_idx = main_geometry.len() / 2;
-    let start = chain[mid_idx];
+    let Some(main_way) = comp.get(main_comp) else {
+        return Err("internal error: main straight missing from component".to_string());
+    };
+    let mid_idx = main_way.geometry.len() / 2;
+    let Some(&start) = chain.get(mid_idx) else {
+        return Err("Suzuka main straight midpoint is outside the loop".to_string());
+    };
     let mut points = Vec::with_capacity(chain.len());
     points.extend_from_slice(&chain[mid_idx..]);
     points.extend_from_slice(&chain[..mid_idx]);
-    if haversine_m(points[0], *points.last().unwrap()) < 0.05 {
+    if closing_gap(&points)? < SAME_POINT_TOLERANCE_M {
         points.pop();
     }
 
@@ -987,7 +1118,9 @@ pub fn select_suzuka(pull: &OsmPull) -> Result<Route, String> {
     branch_nodes.sort_unstable();
     let mut branch_points = Vec::new();
     for node in branch_nodes {
-        let touching = &comp_nodes[&node];
+        let Some(touching) = comp_nodes.get(&node) else {
+            continue;
+        };
         let mut ways: Vec<u64> = touching.iter().map(|&i| comp[i].id).collect();
         ways.sort_unstable();
         let mut chosen: Vec<u64> = ways

@@ -6,15 +6,31 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Public Overpass API interpreter endpoint used for fresh pulls.
 pub const OVERPASS_ENDPOINT: &str = "https://overpass-api.de/api/interpreter";
 /// Total attempts for one Overpass request (first try plus retries).
 pub const FETCH_ATTEMPTS: usize = 4;
+/// First retry waits this many seconds; each further retry doubles the wait.
+const BACKOFF_BASE_SECONDS: u64 = 1;
+/// Maximum duration of one `curl` Overpass request, in seconds.
 const CURL_TIMEOUT_SECONDS: u64 = 180;
 
+/// Status code and body returned by one HTTP attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpReply {
+    /// HTTP status code.
     pub status: u16,
+    /// Response body as text.
     pub body: String,
+}
+
+/// A cached Overpass response together with the cache file it came from.
+#[derive(Debug, Clone)]
+pub struct CachedOverpass {
+    /// Raw Overpass JSON text.
+    pub body: String,
+    /// Path of the cache file backing this response.
+    pub path: PathBuf,
 }
 
 fn is_transient(status: u16) -> bool {
@@ -51,7 +67,7 @@ where
             }
         };
         if retryable && try_index + 1 < FETCH_ATTEMPTS {
-            sleep(1u64 << try_index);
+            sleep(BACKOFF_BASE_SECONDS << try_index);
         }
     }
     Err(format!(
@@ -101,6 +117,7 @@ pub fn curl_overpass(query: &str) -> Result<HttpReply, String> {
     })
 }
 
+/// Fetches an Overpass query through `curl`, retrying transient failures.
 pub fn fetch_overpass(query: &str) -> Result<String, String> {
     fetch_with_retry(
         || curl_overpass(query),
@@ -115,13 +132,13 @@ pub fn load_or_fetch(
     file_name: &str,
     query: &str,
     refresh: bool,
-) -> Result<(String, PathBuf), String> {
+) -> Result<CachedOverpass, String> {
     let path = cache_dir.join(file_name);
     if !refresh
         && let Ok(text) = fs::read_to_string(&path)
         && !text.trim().is_empty()
     {
-        return Ok((text, path));
+        return Ok(CachedOverpass { body: text, path });
     }
     let body = fetch_overpass(query)?;
     fs::create_dir_all(cache_dir)
@@ -129,5 +146,5 @@ pub fn load_or_fetch(
     let tmp = cache_dir.join(format!("{file_name}.tmp"));
     fs::write(&tmp, &body).map_err(|error| format!("cannot write {}: {error}", tmp.display()))?;
     fs::rename(&tmp, &path).map_err(|error| format!("cannot move cache file: {error}"))?;
-    Ok((body, path))
+    Ok(CachedOverpass { body, path })
 }

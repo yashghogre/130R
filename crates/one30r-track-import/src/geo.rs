@@ -1,41 +1,68 @@
 //! Geometry for the track importer: projection, resampling, spline fitting and
 //! closure/crossing checks. All values are metres in a local tangent plane.
 
+/// Mean Earth radius in metres (IUGG mean radius), used by [`haversine_m`].
 pub const EARTH_RADIUS_M: f64 = 6_371_008.8;
+
+/// WGS84 semi-major axis in metres (NGA.STND.0036, WGS84).
+const WGS84_SEMI_MAJOR_AXIS_M: f64 = 6_378_137.0;
+/// Square of the first eccentricity of the WGS84 ellipsoid (NGA.STND.0036, WGS84).
+const WGS84_ECCENTRICITY_SQ: f64 = 0.006_694_379_990_14;
 
 /// Target spacing of the draft centreline points (spec asks for 2–5 m).
 pub const RESAMPLE_SPACING_M: f64 = 4.0;
 /// Spacing used to pick control points before fitting the closed spline.
+/// Chosen in Spike 3a: 10 m keeps all three draft lengths within 0.25 % of official.
 pub const CONTROL_SPACING_M: f64 = 10.0;
-/// Spline samples per control-point segment (dense polyline before resampling).
+/// Spline samples per control-point segment. At 10 m control spacing, 24 samples
+/// is dense enough (~0.4 m) to resample the spline at 4 m without losing shape.
 pub const SPLINE_SUBSAMPLES: usize = 24;
 
-/// Allowed spacing range for the resampled centreline, in metres.
+/// Minimum allowed point spacing for the resampled centreline, in metres (spec).
 pub const MIN_POINT_SPACING_M: f64 = 2.0;
+/// Maximum allowed point spacing for the resampled centreline, in metres (spec).
 pub const MAX_POINT_SPACING_M: f64 = 5.0;
 
-/// Hard validation gate and the tighter target from the spec (0.5–1 %).
+/// Hard validation gate: lap length within 1 % of the official figure (spec).
 pub const LENGTH_TOLERANCE_PCT: f64 = 1.0;
+/// Tighter length target from the spec (0.5 %).
 pub const LENGTH_TARGET_PCT: f64 = 0.5;
 
+/// Points closer than this are treated as the same vertex. OpenStreetMap
+/// coordinates are rounded to 7 decimals, about 1 cm on the ground.
+pub const SAME_POINT_TOLERANCE_M: f64 = 0.05;
+
+/// Smallest knot step in the centripetal spline when two control points coincide.
+const KNOT_EPSILON: f64 = 1e-6;
+/// Segments whose cross product is below this are parallel and never cross.
+const PARALLEL_EPSILON: f64 = 1e-12;
+/// A crossing must sit strictly inside both segments, not on a shared vertex.
+const ENDPOINT_EPSILON: f64 = 1e-9;
+
+/// A WGS84 latitude/longitude pair. Both fields are in degrees.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LatLon {
+    /// Latitude in degrees, north positive.
     pub lat: f64,
+    /// Longitude in degrees, east positive.
     pub lon: f64,
 }
 
 /// Local tangent-plane metres: `x` east, `z` north.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
+    /// Easting in metres from the projection origin.
     pub x: f64,
+    /// Northing in metres from the projection origin.
     pub z: f64,
 }
 
+/// Straight-line distance between two local points, in metres.
 pub fn distance(a: Point, b: Point) -> f64 {
     ((b.x - a.x).powi(2) + (b.z - a.z).powi(2)).sqrt()
 }
 
-/// Great-circle distance on a sphere of mean Earth radius.
+/// Great-circle distance on a sphere of mean Earth radius, in metres.
 pub fn haversine_m(a: LatLon, b: LatLon) -> f64 {
     let lat1 = a.lat.to_radians();
     let lat2 = b.lat.to_radians();
@@ -54,20 +81,20 @@ pub fn haversine_m(a: LatLon, b: LatLon) -> f64 {
 /// longitude.
 #[derive(Debug, Clone, Copy)]
 pub struct Projection {
+    /// Anchor of the local frame; maps to `(0, 0)`.
     pub origin: LatLon,
     metres_per_rad_lon: f64,
     metres_per_rad_lat: f64,
 }
 
 impl Projection {
+    /// Creates a tangent plane anchored at `origin`.
     pub fn new(origin: LatLon) -> Self {
-        const A: f64 = 6_378_137.0;
-        const E2: f64 = 0.006_694_379_990_14;
         let phi = origin.lat.to_radians();
         let sin = phi.sin();
-        let w = (1.0 - E2 * sin * sin).sqrt();
-        let prime_vertical = A / w;
-        let meridional = A * (1.0 - E2) / (w * w * w);
+        let w = (1.0 - WGS84_ECCENTRICITY_SQ * sin * sin).sqrt();
+        let prime_vertical = WGS84_SEMI_MAJOR_AXIS_M / w;
+        let meridional = WGS84_SEMI_MAJOR_AXIS_M * (1.0 - WGS84_ECCENTRICITY_SQ) / (w * w * w);
         Self {
             origin,
             metres_per_rad_lon: prime_vertical * phi.cos(),
@@ -75,6 +102,7 @@ impl Projection {
         }
     }
 
+    /// Projects a latitude/longitude point into local metres.
     pub fn project(&self, p: LatLon) -> Point {
         Point {
             x: (p.lon - self.origin.lon).to_radians() * self.metres_per_rad_lon,
@@ -82,6 +110,7 @@ impl Projection {
         }
     }
 
+    /// Converts local metres back to latitude/longitude degrees.
     pub fn unproject(&self, p: Point) -> LatLon {
         LatLon {
             lat: self.origin.lat + (p.z / self.metres_per_rad_lat).to_degrees(),
@@ -90,7 +119,7 @@ impl Projection {
     }
 }
 
-/// Length of a closed polyline (the last point connects back to the first).
+/// Length of a closed polyline (the last point connects back to the first), in metres.
 pub fn closed_length(points: &[Point]) -> f64 {
     if points.len() < 2 {
         return 0.0;
@@ -103,11 +132,14 @@ pub fn closed_length(points: &[Point]) -> f64 {
 }
 
 /// Resamples a closed polyline at uniform arc-length spacing, starting at the
-/// first input point. Returns the new points and their closed length. The
-/// returned list does not repeat the first point at the end.
+/// first input point. Returns the new points and their closed length in metres.
+/// The returned list does not repeat the first point at the end.
 pub fn resample_closed(points: &[Point], spacing: f64) -> (Vec<Point>, f64) {
     let mut pts = points.to_vec();
-    if pts.len() >= 2 && distance(pts[0], *pts.last().unwrap()) < 1e-6 {
+    if pts.len() >= 2
+        && let (Some(first), Some(last)) = (pts.first(), pts.last())
+        && distance(*first, *last) < SAME_POINT_TOLERANCE_M
+    {
         pts.pop();
     }
     let n_in = pts.len();
@@ -166,9 +198,9 @@ pub fn closed_centripetal_catmull_rom(control: &[Point], subsamples: usize) -> V
         let p1 = control[i];
         let p2 = control[(i + 1) % n];
         let p3 = control[(i + 2) % n];
-        let d01 = distance(p0, p1).sqrt().max(1e-6);
-        let d12 = distance(p1, p2).sqrt().max(1e-6);
-        let d23 = distance(p2, p3).sqrt().max(1e-6);
+        let d01 = distance(p0, p1).sqrt().max(KNOT_EPSILON);
+        let d12 = distance(p1, p2).sqrt().max(KNOT_EPSILON);
+        let d23 = distance(p2, p3).sqrt().max(KNOT_EPSILON);
         let t0 = 0.0;
         let t1 = t0 + d01;
         let t2 = t1 + d12;
@@ -194,12 +226,14 @@ fn lerp_t(a: Point, b: Point, t: f64, ta: f64, tb: f64) -> Point {
     }
 }
 
+/// A crossing between two segments of the centreline.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Crossing {
     /// Index of the first segment (`points[i]` to `points[i + 1]`).
     pub segment_a: usize,
     /// Index of the second segment.
     pub segment_b: usize,
+    /// Where the two segments cross, in local metres.
     pub point: Point,
 }
 
@@ -242,7 +276,7 @@ fn segment_crossing(p1: Point, p2: Point, p3: Point, p4: Point) -> Option<Point>
         z: p4.z - p3.z,
     };
     let denom = cross(r, s);
-    if denom.abs() < 1e-12 {
+    if denom.abs() < PARALLEL_EPSILON {
         return None;
     }
     let qp = Point {
@@ -251,8 +285,11 @@ fn segment_crossing(p1: Point, p2: Point, p3: Point, p4: Point) -> Option<Point>
     };
     let t = cross(qp, s) / denom;
     let u = cross(qp, r) / denom;
-    const EPS: f64 = 1e-9;
-    if t > EPS && t < 1.0 - EPS && u > EPS && u < 1.0 - EPS {
+    if t > ENDPOINT_EPSILON
+        && t < 1.0 - ENDPOINT_EPSILON
+        && u > ENDPOINT_EPSILON
+        && u < 1.0 - ENDPOINT_EPSILON
+    {
         Some(Point {
             x: p1.x + t * r.x,
             z: p1.z + t * r.z,
@@ -262,7 +299,7 @@ fn segment_crossing(p1: Point, p2: Point, p3: Point, p4: Point) -> Option<Point>
     }
 }
 
-/// Shortest distance from `p` to an open polyline.
+/// Shortest distance from `p` to an open polyline, in metres.
 pub fn distance_to_polyline(p: Point, line: &[Point]) -> f64 {
     let mut best = f64::INFINITY;
     for pair in line.windows(2) {

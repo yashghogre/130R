@@ -4,10 +4,14 @@ use std::fmt::Write as _;
 
 use crate::geo::{CONTROL_SPACING_M, RESAMPLE_SPACING_M};
 use crate::json::quote;
+use crate::osm::SNAP_TOLERANCE_M;
 use crate::pipeline::{ImportedCircuit, OVERPASS_CLEARANCE_M, PENDING_PRODUCTION_FIELDS};
 
+/// ODbL attribution line required on every OpenStreetMap-derived file.
 pub const ATTRIBUTION: &str = "© OpenStreetMap contributors";
+/// Licence name of the OpenStreetMap data.
 pub const LICENSE_NAME: &str = "ODbL 1.0";
+/// Canonical URL of the Open Database License 1.0.
 pub const LICENSE_URL: &str = "https://opendatacommons.org/licenses/odbl/1-0/";
 
 fn round_to(value: f64, decimals: i32) -> f64 {
@@ -401,7 +405,7 @@ fn render_circuit_section(out: &mut String, item: &ImportedCircuit) {
             out,
             "- **Gaps**: none — every consecutive way end meets the next way start within the \
              {} m snap tolerance.",
-            num(crate::osm::SNAP_TOLERANCE_M, 1)
+            num(SNAP_TOLERANCE_M, 1)
         );
     } else {
         out.push_str("- **Gaps** (bridged with straight lines; review by hand):\n");

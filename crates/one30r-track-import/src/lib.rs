@@ -8,6 +8,8 @@
 //! This crate is a workspace tool. It is not a dependency of `one30r-core` or
 //! the `130r` game binary.
 
+#![warn(missing_docs)]
+
 pub mod fetch;
 pub mod geo;
 pub mod json;

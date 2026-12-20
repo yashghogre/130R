@@ -1,6 +1,8 @@
 //! Circuit specs and the centreline pipeline: select → project → resample →
 //! fit closed spline → resample → validate.
 
+use std::collections::BTreeMap;
+
 use crate::geo::{
     self, CONTROL_SPACING_M, Crossing, LENGTH_TARGET_PCT, LENGTH_TOLERANCE_PCT, LatLon,
     MAX_POINT_SPACING_M, MIN_POINT_SPACING_M, Point, Projection, RESAMPLE_SPACING_M,
@@ -8,17 +10,32 @@ use crate::geo::{
 };
 use crate::osm::{self, OsmPull, Route, SNAP_TOLERANCE_M};
 
+/// How close the first centreline point must be to the projection origin `(0, 0)`.
+const ORIGIN_TOLERANCE_M: f64 = 1e-6;
+/// Allowed relative difference between the tail-to-first gap and the nominal
+/// point spacing for the loop to count as closed.
+const TAIL_GAP_RELATIVE_TOLERANCE: f64 = 0.02;
+
+/// Everything the importer needs to know about one circuit.
 #[derive(Debug, Clone, Copy)]
 pub struct CircuitSpec {
+    /// Short key used in file names and reports: `monza`, `suzuka` or `cota`.
     pub key: &'static str,
+    /// Human-readable circuit name.
     pub name: &'static str,
+    /// Official lap length in metres from the spec (Monza 5.793 km, Suzuka 5.807 km, COTA 5.513 km).
     pub official_length_m: f64,
+    /// File name of the cached Overpass response.
     pub cache_file: &'static str,
+    /// Overpass QL query used for a fresh pull.
     pub overpass_query: &'static str,
+    /// OpenStreetMap URL of the source relation or entry way.
     pub source_url: &'static str,
+    /// OSM relation ID for relation-based circuits (Monza), `None` for way-list circuits.
     pub relation_id: Option<u64>,
 }
 
+/// The three circuits imported by this tool, with their official lap lengths (spec).
 pub const CIRCUITS: [CircuitSpec; 3] = [
     CircuitSpec {
         key: "monza",
@@ -49,6 +66,7 @@ pub const CIRCUITS: [CircuitSpec; 3] = [
     },
 ];
 
+/// Production track pack fields that are still hand-authored after the draft import.
 pub const PENDING_PRODUCTION_FIELDS: [&str; 12] = [
     "width_profile",
     "elevation_profile",
@@ -68,49 +86,82 @@ pub const PENDING_PRODUCTION_FIELDS: [&str; 12] = [
 /// layered structure (the Suzuka overpass).
 pub const OVERPASS_CLEARANCE_M: f64 = 25.0;
 
+/// OSM way tagged as a bridge, tunnel or layered structure near a crossing.
 #[derive(Debug, Clone)]
 pub struct FeatureWay {
+    /// OSM way ID.
     pub id: u64,
     /// Short summary of the structure tags, e.g. `bridge=yes, layer=1`.
     pub tags: String,
 }
 
+/// One self-crossing of the centreline and the OSM structure that explains it.
 #[derive(Debug, Clone)]
 pub struct CrossingInfo {
+    /// Where and between which segments the centreline crosses itself.
     pub crossing: Crossing,
     /// OSM bridge/tunnel/layered ways within the clearance distance.
     pub feature_ways: Vec<FeatureWay>,
+    /// Distance in metres from the crossing to the nearest layered OSM way.
     pub nearest_distance_m: f64,
 }
 
+/// Validation results for one draft pack.
 #[derive(Debug, Clone)]
 pub struct Validation {
+    /// Loop is closed: start maps to the origin, stitched closure gap is small,
+    /// and the tail-to-first gap matches the nominal spacing.
     pub closed: bool,
+    /// Actual point spacing is within the spec range of 2–5 m.
     pub spacing_ok: bool,
+    /// Length is within 1 % of the official figure (hard gate).
     pub length_ok_1pct: bool,
+    /// Length is within 0.5 % of the official figure (tighter target).
     pub length_ok_0_5pct: bool,
+    /// Every self-crossing is explained by an OSM bridge/tunnel feature.
     pub self_intersections_ok: bool,
+    /// True when every hard gate passes.
     pub passed: bool,
 }
 
+/// One imported circuit: route, projected and resampled centreline, and validation.
 #[derive(Debug, Clone)]
 pub struct ImportedCircuit {
+    /// Circuit specification used for this import.
     pub spec: CircuitSpec,
+    /// OSM snapshot timestamp from the Overpass response.
     pub osm_base: Option<String>,
+    /// Selected ways, exclusions, gaps and junctions.
     pub route: Route,
+    /// Projection anchored at the start/finish point.
     pub projection: Projection,
+    /// Length of the closed stitched OSM polyline in projected metres.
     pub raw_length_m: f64,
+    /// Length of the dense closed spline in projected metres.
     pub spline_length_m: f64,
+    /// Final draft centreline points in local metres, about 4 m apart.
     pub points: Vec<Point>,
+    /// Final closed centreline length in metres.
     pub length_m: f64,
+    /// Signed percentage difference between `length_m` and the official figure.
     pub length_delta_pct: f64,
+    /// Actual average spacing of `points` in metres.
     pub actual_spacing_m: f64,
+    /// Distance in metres from the last point back to the first point.
     pub tail_gap_m: f64,
+    /// Self-crossings of the final centreline, with their OSM explanations.
     pub crossings: Vec<CrossingInfo>,
+    /// Validation outcome.
     pub validation: Validation,
 }
 
-fn is_layered_structure(tags: &std::collections::BTreeMap<String, String>) -> bool {
+struct FeatureLine {
+    id: u64,
+    tags: String,
+    points: Vec<Point>,
+}
+
+fn is_layered_structure(tags: &BTreeMap<String, String>) -> bool {
     tags.contains_key("bridge")
         || tags.contains_key("tunnel")
         || tags.contains_key("covered")
@@ -156,12 +207,15 @@ pub fn build_pack(spec: &CircuitSpec, pull: &OsmPull) -> Result<ImportedCircuit,
             spec.key
         ));
     }
+    let (Some(&first_point), Some(&last_point)) = (points.first(), points.last()) else {
+        return Err(format!("{}: resampled centreline is empty", spec.key));
+    };
     let actual_spacing_m = length_m / points.len() as f64;
     let length_delta_pct = geo::length_delta_pct(length_m, spec.official_length_m);
-    let tail_gap_m = geo::distance(*points.last().unwrap(), points[0]);
+    let tail_gap_m = geo::distance(last_point, first_point);
 
     // Crossings are allowed only where OSM has a bridge/tunnel/layered way.
-    let feature_lines: Vec<(u64, String, Vec<Point>)> = pull
+    let feature_lines: Vec<FeatureLine> = pull
         .ways
         .iter()
         .filter(|way| is_layered_structure(&way.tags))
@@ -172,27 +226,29 @@ pub fn build_pack(spec: &CircuitSpec, pull: &OsmPull) -> Result<ImportedCircuit,
                 .filter_map(|key| way.tags.get(*key).map(|value| format!("{key}={value}")))
                 .collect::<Vec<_>>()
                 .join(", ");
-            (
-                way.id,
+            let points = way
+                .geometry
+                .iter()
+                .map(|p| projection.project(*p))
+                .collect();
+            FeatureLine {
+                id: way.id,
                 tags,
-                way.geometry
-                    .iter()
-                    .map(|p| projection.project(*p))
-                    .collect(),
-            )
+                points,
+            }
         })
         .collect();
     let mut crossings = Vec::new();
     for crossing in geo::self_intersections(&points) {
         let mut feature_ways = Vec::new();
         let mut nearest_distance_m = f64::INFINITY;
-        for (way_id, tags, line) in &feature_lines {
-            let d = geo::distance_to_polyline(crossing.point, line);
+        for line in &feature_lines {
+            let d = geo::distance_to_polyline(crossing.point, &line.points);
             nearest_distance_m = nearest_distance_m.min(d);
             if d <= OVERPASS_CLEARANCE_M {
                 feature_ways.push(FeatureWay {
-                    id: *way_id,
-                    tags: tags.clone(),
+                    id: line.id,
+                    tags: line.tags.clone(),
                 });
             }
         }
@@ -204,10 +260,11 @@ pub fn build_pack(spec: &CircuitSpec, pull: &OsmPull) -> Result<ImportedCircuit,
         });
     }
 
-    let origin_ok = points[0].x.abs() < 1e-6 && points[0].z.abs() < 1e-6;
+    let origin_ok =
+        first_point.x.abs() < ORIGIN_TOLERANCE_M && first_point.z.abs() < ORIGIN_TOLERANCE_M;
     let closed = origin_ok
         && route.closure_gap_m <= SNAP_TOLERANCE_M
-        && (tail_gap_m - actual_spacing_m).abs() <= 0.02 * actual_spacing_m;
+        && (tail_gap_m - actual_spacing_m).abs() <= TAIL_GAP_RELATIVE_TOLERANCE * actual_spacing_m;
     let spacing_ok = (MIN_POINT_SPACING_M..=MAX_POINT_SPACING_M).contains(&actual_spacing_m);
     let length_ok_1pct =
         geo::length_within_pct(length_m, spec.official_length_m, LENGTH_TOLERANCE_PCT);

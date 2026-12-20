@@ -1,5 +1,7 @@
+//! Developer-only command-line entry point for the 130R track importer.
+
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use one30r_track_import::fetch;
@@ -33,14 +35,13 @@ struct Options {
     refresh: bool,
 }
 
-fn parse_options(args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
+fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
     let mut options = Options {
         cache_dir: PathBuf::from(".cache/overpass"),
         out_dir: PathBuf::from("data/tracks/drafts"),
         report: PathBuf::from("docs/spikes/03a-track-import-report.md"),
         refresh: false,
     };
-    let mut args = args.peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(None),
@@ -67,7 +68,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Option<Options>, 
     Ok(Some(options))
 }
 
-fn write_file(path: &PathBuf, contents: &str) -> Result<(), String> {
+fn write_file(path: &Path, contents: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -80,17 +81,19 @@ fn write_file(path: &PathBuf, contents: &str) -> Result<(), String> {
 fn run(options: &Options) -> Result<bool, String> {
     let mut imported: Vec<ImportedCircuit> = Vec::new();
     for spec in &pipeline::CIRCUITS {
-        let (text, cache_path) = fetch::load_or_fetch(
+        let cached = fetch::load_or_fetch(
             &options.cache_dir,
             spec.cache_file,
             spec.overpass_query,
+            // `--refresh` on the command line ignores an existing cache file.
             options.refresh,
         )
         .map_err(|error| format!("{}: {error}", spec.key))?;
-        let doc = json::parse(&text)
-            .map_err(|error| format!("{}: invalid Overpass JSON: {error}", cache_path.display()))?;
+        let doc = json::parse(&cached.body).map_err(|error| {
+            format!("{}: invalid Overpass JSON: {error}", cached.path.display())
+        })?;
         let pull =
-            osm::parse_osm(&doc).map_err(|error| format!("{}: {error}", cache_path.display()))?;
+            osm::parse_osm(&doc).map_err(|error| format!("{}: {error}", cached.path.display()))?;
         let pack =
             pipeline::build_pack(spec, &pull).map_err(|error| format!("{}: {error}", spec.key))?;
 

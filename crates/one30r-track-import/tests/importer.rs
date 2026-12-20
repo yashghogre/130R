@@ -113,30 +113,79 @@ fn monza_relation_stitches_members_and_splits_at_start_node() {
     let route = osm::select_monza(&pull).unwrap();
     let ids: Vec<u64> = route.used_ways.iter().map(|w| w.id).collect();
     assert_eq!(ids, vec![1, 2, 3, 4]);
-    assert!(route.used_ways[0].split_at_start);
-    assert!(route.used_ways[1].reversed);
-    assert!(route.used_ways[2].reversed);
-    assert!(!route.used_ways[3].reversed);
-    assert_eq!(route.excluded_ways.len(), 1);
+    assert!(
+        route.used_ways[0].split_at_start,
+        "the way carrying the start/finish node should be flagged as split"
+    );
+    assert!(
+        route.used_ways[1].reversed,
+        "way 2 is stored opposite to the travel direction"
+    );
+    assert!(
+        route.used_ways[2].reversed,
+        "way 3 is stored opposite to the travel direction"
+    );
+    assert!(
+        !route.used_ways[3].reversed,
+        "way 4 runs in its stored direction"
+    );
+    assert_eq!(
+        route.excluded_ways.len(),
+        1,
+        "only the pit lane is excluded"
+    );
     assert_eq!(route.excluded_ways[0].id, 9);
-    assert!(route.excluded_ways[0].reason.contains("pit_lane"));
-    assert!(route.gaps.is_empty());
-    assert!(route.closure_gap_m < 1e-6);
-    assert!((route.points[0].lat - m.0).abs() < 1e-9);
-    assert!((route.points[0].lon - m.1).abs() < 1e-9);
+    assert!(
+        route.excluded_ways[0].reason.contains("pit_lane"),
+        "the exclusion reason should name the pit_lane role"
+    );
+    assert!(route.gaps.is_empty(), "the test loop has no gaps");
+    assert!(route.closure_gap_m < 1e-6, "the test loop closes exactly");
+    assert!(
+        (route.points[0].lat - m.0).abs() < 1e-9,
+        "travel should start at the start/finish node latitude"
+    );
+    assert!(
+        (route.points[0].lon - m.1).abs() < 1e-9,
+        "travel should start at the start/finish node longitude"
+    );
     // Travel starts at M and reaches B next, then C, D, A.
-    assert!((route.points[1].lon - b.1).abs() < 1e-9);
-    assert!((route.points[2].lat - c.0).abs() < 1e-9);
-    assert!((route.points[4].lat - a.0).abs() < 1e-9);
-    assert!(route.start_finish.source.contains("node 5"));
+    assert!(
+        (route.points[1].lon - b.1).abs() < 1e-9,
+        "the way after the start node should reach B"
+    );
+    assert!(
+        (route.points[2].lat - c.0).abs() < 1e-9,
+        "way 2 should lead to C"
+    );
+    assert!(
+        (route.points[4].lat - a.0).abs() < 1e-9,
+        "the last vertex before closing should be A"
+    );
+    assert!(
+        route.start_finish.source.contains("node 5"),
+        "start/finish provenance should name the OSM node"
+    );
 
     let pack = pipeline::build_pack(&CIRCUITS[0], &pull).unwrap();
-    assert!(pack.validation.closed);
-    assert!(pack.validation.spacing_ok);
-    assert!(pack.points[0].x.abs() < 1e-9 && pack.points[0].z.abs() < 1e-9);
+    assert!(
+        pack.validation.closed,
+        "the resampled test loop should be closed"
+    );
+    assert!(
+        pack.validation.spacing_ok,
+        "4 m resampling should pass the spacing gate"
+    );
+    assert!(
+        pack.points[0].x.abs() < 1e-9 && pack.points[0].z.abs() < 1e-9,
+        "the start/finish point should sit at the projection origin"
+    );
     // A ~350 m test square cannot match the real Monza length.
-    assert!(!pack.validation.length_ok_1pct);
-    assert!(pack.route.excluded_ways[0].id == 9);
+    assert!(
+        !pack.validation.length_ok_1pct,
+        "a tiny test square must fail the official-length gate"
+    );
+    assert_eq!(pack.route.excluded_ways[0].id, 9);
 }
 
 #[test]
@@ -240,20 +289,47 @@ fn cota_filters_short_course_pit_karting_and_long_lap_ways() {
     assert_eq!(excluded[&23], "long-lap penalty loop");
     assert_eq!(excluded[&24], "short course layout");
     assert_eq!(excluded[&25], "short course layout");
-    assert!(route.gaps.is_empty());
-    assert!(route.closure_gap_m < 1e-6);
+    assert!(route.gaps.is_empty(), "the COTA test loop has no gaps");
+    assert!(
+        route.closure_gap_m < 1e-6,
+        "the COTA test loop closes exactly"
+    );
     // Start/finish is the middle vertex of the main straight way.
-    assert!((route.points[0].lat - p1.0).abs() < 1e-9);
-    assert!((route.points[0].lon - p1.1).abs() < 1e-9);
-    assert!(route.start_finish.source.contains("provisional"));
+    assert!(
+        (route.points[0].lat - p1.0).abs() < 1e-9,
+        "travel should start at the middle vertex latitude"
+    );
+    assert!(
+        (route.points[0].lon - p1.1).abs() < 1e-9,
+        "travel should start at the middle vertex longitude"
+    );
+    assert!(
+        route.start_finish.source.contains("provisional"),
+        "COTA start/finish should be marked provisional"
+    );
     // Travel runs from the middle vertex to the end of the main straight.
-    assert!((route.points[1].lat - p2.0).abs() < 1e-9);
-    assert!((route.points[1].lon - p2.1).abs() < 1e-9);
+    assert!(
+        (route.points[1].lat - p2.0).abs() < 1e-9,
+        "the second point should be the end of the main straight latitude"
+    );
+    assert!(
+        (route.points[1].lon - p2.1).abs() < 1e-9,
+        "the second point should be the end of the main straight longitude"
+    );
 
     let pack = pipeline::build_pack(&CIRCUITS[2], &pull).unwrap();
-    assert!(pack.validation.closed);
-    assert!(pack.validation.spacing_ok);
-    assert!(pack.points[0].x.abs() < 1e-9 && pack.points[0].z.abs() < 1e-9);
+    assert!(
+        pack.validation.closed,
+        "the resampled COTA test loop should be closed"
+    );
+    assert!(
+        pack.validation.spacing_ok,
+        "4 m resampling should pass the spacing gate"
+    );
+    assert!(
+        pack.points[0].x.abs() < 1e-9 && pack.points[0].z.abs() < 1e-9,
+        "the start/finish point should sit at the projection origin"
+    );
 }
 
 #[test]
@@ -375,11 +451,20 @@ fn suzuka_picks_main_loop_over_shortcuts_and_separate_layouts() {
         excluded[&112],
         "separate layout not connected to the main circuit"
     );
-    assert!(route.gaps.is_empty());
-    assert!(route.closure_gap_m < 1e-6);
+    assert!(route.gaps.is_empty(), "the Suzuka test loop has no gaps");
+    assert!(
+        route.closure_gap_m < 1e-6,
+        "the Suzuka test loop closes exactly"
+    );
     // Start/finish is the middle vertex of the main straight.
-    assert!((route.points[0].lat - mid.0).abs() < 1e-9);
-    assert!((route.points[0].lon - mid.1).abs() < 1e-9);
+    assert!(
+        (route.points[0].lat - mid.0).abs() < 1e-9,
+        "travel should start at the middle vertex latitude"
+    );
+    assert!(
+        (route.points[0].lon - mid.1).abs() < 1e-9,
+        "travel should start at the middle vertex longitude"
+    );
 
     // Branch nodes: node 1 (shortcut 106 rejoins the main straight), j1
     // (node 7), j2 (node 8, interior split of way 102), j3 (node 9).
@@ -396,9 +481,18 @@ fn suzuka_picks_main_loop_over_shortcuts_and_separate_layouts() {
     assert_eq!(node8.chosen, vec![102]);
 
     let pack = pipeline::build_pack(&CIRCUITS[1], &pull).unwrap();
-    assert!(pack.validation.closed);
-    assert!(pack.validation.spacing_ok);
-    assert!(pack.points[0].x.abs() < 1e-9 && pack.points[0].z.abs() < 1e-9);
+    assert!(
+        pack.validation.closed,
+        "the resampled Suzuka test loop should be closed"
+    );
+    assert!(
+        pack.validation.spacing_ok,
+        "4 m resampling should pass the spacing gate"
+    );
+    assert!(
+        pack.points[0].x.abs() < 1e-9 && pack.points[0].z.abs() < 1e-9,
+        "the start/finish point should sit at the projection origin"
+    );
 }
 
 #[test]
@@ -408,11 +502,20 @@ fn projection_round_trips_and_matches_haversine() {
     let p = ll(45.6240, 9.2900);
     let projected = projection.project(p);
     let back = projection.unproject(projected);
-    assert!((back.lat - p.lat).abs() < 1e-9);
-    assert!((back.lon - p.lon).abs() < 1e-9);
+    assert!(
+        (back.lat - p.lat).abs() < 1e-9,
+        "unproject should recover the latitude"
+    );
+    assert!(
+        (back.lon - p.lon).abs() < 1e-9,
+        "unproject should recover the longitude"
+    );
     let planar = geo::distance(geo::Point { x: 0.0, z: 0.0 }, projected);
     let spherical = geo::haversine_m(origin, p);
-    assert!((planar - spherical).abs() / spherical < 0.005);
+    assert!(
+        (planar - spherical).abs() / spherical < 0.005,
+        "planar distance {planar} m should be within 0.5 % of haversine {spherical} m"
+    );
     // Projection origin maps to (0, 0).
     let zero = projection.project(origin);
     assert_eq!(zero, Point { x: 0.0, z: 0.0 });
@@ -427,14 +530,27 @@ fn resample_closed_square_keeps_length_and_even_spacing() {
         Point { x: 0.0, z: 100.0 },
     ];
     let (points, length) = geo::resample_closed(&square, 4.0);
-    assert_eq!(points.len(), 100);
-    assert!((length - 400.0).abs() < 1e-9);
-    assert_eq!(points[0], square[0]);
+    assert_eq!(
+        points.len(),
+        100,
+        "a 400 m square at 4 m spacing has 100 points"
+    );
+    assert!(
+        (length - 400.0).abs() < 1e-9,
+        "resampling should preserve the 400 m perimeter, got {length}"
+    );
+    assert_eq!(
+        points[0], square[0],
+        "resampling starts at the first input point"
+    );
     for i in 0..points.len() {
         let d = geo::distance(points[i], points[(i + 1) % points.len()]);
         assert!((d - 4.0).abs() < 1e-9, "segment {i} is {d}");
     }
-    assert!((geo::closed_length(&points) - 400.0).abs() < 1e-9);
+    assert!(
+        (geo::closed_length(&points) - 400.0).abs() < 1e-9,
+        "the resampled closed square should still measure 400 m"
+    );
 }
 
 #[test]
@@ -449,11 +565,21 @@ fn closed_spline_passes_through_control_points_and_closes() {
         })
         .collect();
     let dense = geo::closed_centripetal_catmull_rom(&control, 24);
-    assert_eq!(dense.len(), control.len() * 24);
-    assert!(geo::distance(dense[0], control[0]) < 1e-9);
+    assert_eq!(
+        dense.len(),
+        control.len() * 24,
+        "24 samples per control segment"
+    );
+    assert!(
+        geo::distance(dense[0], control[0]) < 1e-9,
+        "the spline should start at the first control point"
+    );
     let circumference = geo::closed_length(&dense);
     let expected = std::f64::consts::TAU * 100.0;
-    assert!((circumference - expected).abs() / expected < 0.01);
+    assert!(
+        (circumference - expected).abs() / expected < 0.01,
+        "spline circumference {circumference} m should be within 1 % of {expected} m"
+    );
     let tail = geo::distance(*dense.last().unwrap(), dense[0]);
     assert!(tail < 30.0, "spline tail gap unexpectedly large: {tail}");
 }
@@ -466,7 +592,10 @@ fn self_intersection_finds_bow_tie_and_ignores_square() {
         Point { x: 10.0, z: 10.0 },
         Point { x: 0.0, z: 10.0 },
     ];
-    assert!(geo::self_intersections(&square).is_empty());
+    assert!(
+        geo::self_intersections(&square).is_empty(),
+        "a square has no self-crossings"
+    );
 
     let bow_tie = vec![
         Point { x: 0.0, z: 0.0 },
@@ -475,20 +604,44 @@ fn self_intersection_finds_bow_tie_and_ignores_square() {
         Point { x: 0.0, z: 10.0 },
     ];
     let crossings = geo::self_intersections(&bow_tie);
-    assert_eq!(crossings.len(), 1);
-    assert!((crossings[0].point.x - 5.0).abs() < 1e-9);
-    assert!((crossings[0].point.z - 5.0).abs() < 1e-9);
+    assert_eq!(crossings.len(), 1, "a bow tie crosses once");
+    assert!(
+        (crossings[0].point.x - 5.0).abs() < 1e-9,
+        "the crossing x should be 5 m"
+    );
+    assert!(
+        (crossings[0].point.z - 5.0).abs() < 1e-9,
+        "the crossing z should be 5 m"
+    );
 }
 
 #[test]
 fn length_validation_respects_half_and_one_percent_bands() {
     let official = 5793.0;
-    assert!(geo::length_within_pct(5793.0 * 1.0049, official, 0.5));
-    assert!(!geo::length_within_pct(5793.0 * 1.006, official, 0.5));
-    assert!(geo::length_within_pct(5793.0 * 1.006, official, 1.0));
-    assert!(!geo::length_within_pct(5793.0 * 1.011, official, 1.0));
-    assert!(geo::length_within_pct(5793.0 * 0.992, official, 1.0));
-    assert!(geo::length_delta_pct(5793.0 * 1.01, official) > 0.0);
+    assert!(
+        geo::length_within_pct(5793.0 * 1.0049, official, 0.5),
+        "+0.49 % should pass the 0.5 % target"
+    );
+    assert!(
+        !geo::length_within_pct(5793.0 * 1.006, official, 0.5),
+        "+0.6 % should fail the 0.5 % target"
+    );
+    assert!(
+        geo::length_within_pct(5793.0 * 1.006, official, 1.0),
+        "+0.6 % should pass the 1 % gate"
+    );
+    assert!(
+        !geo::length_within_pct(5793.0 * 1.011, official, 1.0),
+        "+1.1 % should fail the 1 % gate"
+    );
+    assert!(
+        geo::length_within_pct(5793.0 * 0.992, official, 1.0),
+        "-0.8 % should pass the 1 % gate"
+    );
+    assert!(
+        geo::length_delta_pct(5793.0 * 1.01, official) > 0.0,
+        "a longer measurement should give a positive delta"
+    );
 }
 
 #[test]
@@ -536,9 +689,12 @@ fn overpass_fetch_does_not_retry_client_errors_and_gives_up_after_attempts() {
         |seconds| sleeps.push(seconds),
     )
     .unwrap_err();
-    assert!(error.contains("400"));
-    assert_eq!(calls, 1);
-    assert!(sleeps.is_empty());
+    assert!(
+        error.contains("400"),
+        "the error should report HTTP 400: {error}"
+    );
+    assert_eq!(calls, 1, "HTTP 400 is not retried");
+    assert!(sleeps.is_empty(), "no backoff should happen for HTTP 400");
 
     let mut calls = 0;
     let mut sleeps = Vec::new();
@@ -553,9 +709,16 @@ fn overpass_fetch_does_not_retry_client_errors_and_gives_up_after_attempts() {
         |seconds| sleeps.push(seconds),
     )
     .unwrap_err();
-    assert_eq!(calls, fetch::FETCH_ATTEMPTS);
-    assert_eq!(sleeps, vec![1, 2, 4]);
-    assert!(error.contains("502"));
+    assert_eq!(
+        calls,
+        fetch::FETCH_ATTEMPTS,
+        "retries stop at FETCH_ATTEMPTS"
+    );
+    assert_eq!(sleeps, vec![1, 2, 4], "backoff doubles each retry");
+    assert!(
+        error.contains("502"),
+        "the final error should mention HTTP 502: {error}"
+    );
 
     // Transport errors are retried too.
     let mut calls = 0;
@@ -618,7 +781,9 @@ fn committed_draft_packs_validate_and_declare_provenance() {
                 .get("osm_base_timestamp")
                 .and_then(Json::as_str)
                 .map(|s| s.ends_with('Z'))
-                .unwrap_or(false)
+                .unwrap_or(false),
+            "{}: osm_base_timestamp should be a UTC timestamp",
+            spec.key
         );
 
         assert_eq!(
@@ -664,7 +829,9 @@ fn committed_draft_packs_validate_and_declare_provenance() {
             !json_at(&doc, &["osm_elements", "ways_excluded"])
                 .as_array()
                 .unwrap()
-                .is_empty()
+                .is_empty(),
+            "{}: at least one way should be listed as excluded",
+            spec.key
         );
         if spec.key == "monza" {
             assert_eq!(
@@ -678,7 +845,9 @@ fn committed_draft_packs_validate_and_declare_provenance() {
         assert!(
             pending
                 .iter()
-                .any(|field| field.as_str() == Some("elevation_profile"))
+                .any(|field| field.as_str() == Some("elevation_profile")),
+            "{}: elevation_profile should be listed as pending",
+            spec.key
         );
 
         // Geometry checks recomputed from the committed points.
@@ -697,7 +866,11 @@ fn committed_draft_packs_validate_and_declare_provenance() {
             "{}: spacing {spacing}",
             spec.key
         );
-        assert!(points[0].x.abs() < 1e-9 && points[0].z.abs() < 1e-9);
+        assert!(
+            points[0].x.abs() < 1e-9 && points[0].z.abs() < 1e-9,
+            "{}: the first point should be the projection origin",
+            spec.key
+        );
         let delta = geo::length_delta_pct(length, spec.official_length_m);
         assert!(
             delta.abs() <= 0.5,

@@ -4,17 +4,25 @@
 //! free: this parser only needs to read Overpass JSON and the draft packs the
 //! importer itself writes.
 
+/// A parsed JSON value. Object fields keep their input order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
+    /// JSON `null`.
     Null,
+    /// JSON `true` or `false`.
     Bool(bool),
+    /// JSON number.
     Number(f64),
+    /// JSON string.
     String(String),
+    /// JSON array.
     Array(Vec<Json>),
+    /// JSON object as ordered key/value pairs.
     Object(Vec<(String, Json)>),
 }
 
 impl Json {
+    /// Looks up an object field by key; returns `None` for non-objects or missing keys.
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Object(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -22,6 +30,7 @@ impl Json {
         }
     }
 
+    /// Returns the string when this value is a JSON string.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Json::String(s) => Some(s),
@@ -29,6 +38,7 @@ impl Json {
         }
     }
 
+    /// Returns the number when this value is a JSON number.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Json::Number(n) => Some(*n),
@@ -36,6 +46,7 @@ impl Json {
         }
     }
 
+    /// Returns the items when this value is a JSON array.
     pub fn as_array(&self) -> Option<&[Json]> {
         match self {
             Json::Array(items) => Some(items),
@@ -43,6 +54,7 @@ impl Json {
         }
     }
 
+    /// Returns the fields when this value is a JSON object.
     pub fn as_object(&self) -> Option<&[(String, Json)]> {
         match self {
             Json::Object(fields) => Some(fields),
@@ -229,16 +241,16 @@ impl Parser<'_> {
                         b't' => out.push('\t'),
                         b'u' => {
                             let first = self.hex4()?;
-                            let ch = if (0xD800..=0xDBFF).contains(&first) {
+                            let ch = if (0xd800..=0xdbff).contains(&first) {
                                 if self.peek() == Some(b'\\') {
                                     self.pos += 1;
                                     if self.peek() == Some(b'u') {
                                         self.pos += 1;
                                         let second = self.hex4()?;
-                                        if (0xDC00..=0xDFFF).contains(&second) {
+                                        if (0xdc00..=0xdfff).contains(&second) {
                                             let code = 0x10000
-                                                + (((first - 0xD800) as u32) << 10)
-                                                + (second - 0xDC00) as u32;
+                                                + (((first - 0xd800) as u32) << 10)
+                                                + (second - 0xdc00) as u32;
                                             char::from_u32(code).unwrap_or('\u{FFFD}')
                                         } else {
                                             '\u{FFFD}'
@@ -306,9 +318,12 @@ mod tests {
 
     #[test]
     fn rejects_truncated_and_trailing_input() {
-        assert!(parse("{\"a\": 1").is_err());
-        assert!(parse("{} x").is_err());
-        assert!(parse("").is_err());
+        assert!(
+            parse("{\"a\": 1").is_err(),
+            "unterminated object should fail"
+        );
+        assert!(parse("{} x").is_err(), "trailing characters should fail");
+        assert!(parse("").is_err(), "empty input should fail");
     }
 
     #[test]
