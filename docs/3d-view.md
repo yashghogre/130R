@@ -22,6 +22,14 @@ session starts (inside the menu's raw-mode terminal guard):
 
 - The active probe is a Kitty `a=q,i=31,s=2,v=2,f=32,t=d` query: it is never
   stored or displayed, and only an `OK` reply for id 31 counts.
+- Independently of the display path, session startup sends the Kitty keyboard
+  flags query (`CSI ? u`) once with a short 200 ms timeout
+  (`KEY_RELEASE_PROBE_TIMEOUT` in `src/caps.rs`), so a silent terminal adds no
+  noticeable delay. An answer selects release-aware held keys (a key stays
+  active until its Release event, with a 60 s safety cap and clearing on pause,
+  quit and focus loss); no answer keeps the 250 ms auto-repeat fallback. The
+  probe runs in Textmode too and is skipped only when stdin or stdout is not a
+  terminal. `130r doctor` uses the longer 1.2 s probe timeout.
 - Settings → Display → **Textmode** forces Textmode and skips the probe.
 - Settings → Display → **3D view** still falls back to Textmode automatically
   when the terminal cannot show it.
@@ -74,7 +82,11 @@ session starts (inside the menu's raw-mode terminal guard):
   pillar, hoop, marker cap); helmet and visor; front wing main plane,
   endplates and two separate flap elements; rear wing endplates, main plane,
   beam wing, rain light and a separate upper flap; four wheels with tyre,
-  rim and accent hub that spin and whose front pair steers; suspension arms
+  rim and accent hub that spin and whose front pair steers toward the steering
+  side (simulation steering is positive-left; `view3d::visual_steer_rad` flips
+  the sign once into `CarVisual::steer_rad`, which is positive-right in the
+  car-local +x right, +z forward render frame, for the player and every AI car);
+  suspension arms
   and pushrods to each hub; T-cam pod and engine-cover spine in the driver
   marker colour. Flap angle eases between Corner Mode and Straight Mode.
   Roughly 2.5k triangles per car. Team liveries come from 10 fictional colour
@@ -151,7 +163,8 @@ session starts (inside the menu's raw-mode terminal guard):
 - **HUD**: the session HUD (title, speed/gear/RPM/throttle/brake/aero/
   boost/overtake state, lap/times/battery/bias/Compound and Tyre wear,
   sectors/delta/Weather preset/Aero damage, flags including `TYRE WEAR HIGH`,
-  `AERO DAMAGE` and the pit prompts `PIT LIMITER ON`/`PIT LIMITER OFF`,
+  `AERO DAMAGE`, the Advanced cues `REVERSE` and `SHIFT UP`, and the pit
+  prompts `PIT LIMITER ON`/`PIT LIMITER OFF`,
   `PIT ASSIST`, `STOP IN PIT BOX`, `PIT STOP 1.2s` and `PIT RELEASE`) in rows
   0–4, camera and pause/quit status plus the key hint line in the bottom two
   rows. While the MFD is open (key `O`), those bottom rows show the current MFD
@@ -165,12 +178,13 @@ session starts (inside the menu's raw-mode terminal guard):
 
 Prints terminal name (with the hints it came from), 3D view support (probe
 result, old Ghostty version, or why no probe ran), truecolour, key-release
-support (Kitty keyboard flags query reply vs auto-repeat fallback), the chosen
-display path (honouring a forced Textmode in the Player profile, read-only) and
-install/upgrade guidance (`brew install --cask ghostty` / `kitty`,
-`brew upgrade --cask ghostty`, tmux passthrough note). It only reads the
-environment and the Player profile; it writes no file and does not enter the
-alternate screen.
+support (Kitty keyboard flags query reply vs auto-repeat fallback, with a
+recommendation to use a release-reporting terminal such as Ghostty 1.4+ or
+kitty for holding several keys at once), the chosen display path (honouring a
+forced Textmode in the Player profile, read-only) and install/upgrade guidance
+(`brew install --cask ghostty` / `kitty`, `brew upgrade --cask ghostty`, tmux
+passthrough note). It only reads the environment and the Player profile; it
+writes no file and does not enter the alternate screen.
 
 ## Screenshot gallery
 
@@ -203,7 +217,10 @@ circuit:
   Chicane, the Swimming Pool section, La Rascasse and a Heavy rain variant.
 
 Committed samples live in [`docs/screenshots/3d-view/`](screenshots/3d-view/).
-They are visual review aids, not pass/fail tests.
+They are visual review aids, not pass/fail tests. Gallery cars use the fixed
+render-frame steering value `steer_rad = 0.08` (positive-right under the
+documented `CarVisual::steer_rad` convention), so the existing PNG images stay
+valid after the simulation-to-render sign flip.
 
 The Time Trial circuit picker lists all five shipped circuits (Monza, Buddh,
 COTA, Suzuka and Monaco), and every one is covered by the gallery and the PTY

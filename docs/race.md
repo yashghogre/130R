@@ -316,15 +316,19 @@ When the player crosses the line on the final lap the 3D view image is deleted
   bold on top; the five HUD rows show title, telemetry, position, lap counter,
   race clock, last/best lap, gap, Tyres, battery, brake bias, Aero damage,
   weather, sectors, delta and flags (`LIGHTS OUT`, `JUMP START`, `FINAL LAP`,
-  `BOGGED DOWN`, `OVER-REV SPIN`). During the pre-start window and lights a
+  `BOGGED DOWN`, `OVER-REV SPIN`, plus the shared `REVERSE` and Advanced
+  `SHIFT UP` cues). During the pre-start window and lights a
   centred banner shows the countdown or lit-light count, five light glyphs
   (`●` red for lit, `○` dim for unlit), the scheme's launch guidance and the
   rev status (`OPTIMAL`, `OVER-REV`, `LOW REVS`).
 - **3D view**: all six cars are rendered every frame (seven instances each:
   body, four wheels, front and rear wing flaps). The player's car uses team
   palette 0 with the bright yellow marker; each AI car uses its team palette.
-  Front wheels steer, wheels spin at each car's speed, and wing flaps ease
-  between Corner Mode and Straight Mode per car. The top five HUD rows show
+  Front wheels of every car (player and AI) steer toward the steering side
+  (the simulation's positive-left angle is flipped once into the render
+  frame's positive-right `CarVisual::steer_rad`), wheels spin at each car's
+  speed, and wing flaps ease between Corner Mode and Straight Mode per car.
+  The top five HUD rows show
   the start HUD during the start sequence and the race HUD once the race is
   running; the bottom rows keep the camera/pause status and key hints. If the
   terminal is too small, has no GPU or refuses every frame medium, the same

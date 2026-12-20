@@ -338,6 +338,7 @@ fn visual_from_pose(
         y: pose.position.y,
         z: pose.position.z,
         yaw: pose.yaw,
+        // Render-frame sign: positive points the front wheels to the right.
         steer_rad: 0.08,
         wheel_spin_rad: spin,
         front_flap_rad,

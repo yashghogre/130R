@@ -197,9 +197,14 @@ pub const ENGINE_BRAKING_FACTOR: f64 = 1.0;
 pub const ENGINE_BRAKE_BASE_NM: f64 = 25.0;
 /// Speed-proportional part of engine braking torque, N m per rad/s (tuned).
 pub const ENGINE_BRAKE_RPM_SLOPE_NM_S: f64 = 0.03;
-/// Torque multiplier floor below 9,000 rpm, modelling low-rpm clutch/boost lag (tuned).
+/// Lowest value of the low-rpm torque multiplier, modelling low-rpm
+/// clutch/boost lag (tuned). The multiplier ramps linearly from this 20% floor
+/// (reached at 1,800 rpm) up to full torque at `LOW_RPM_TORQUE_FULL_RPM`.
 pub const LOW_RPM_TORQUE_FLOOR: f64 = 0.2;
-/// Engine speed at which the low-rpm torque multiplier reaches 1, rpm (tuned).
+/// Engine speed at which the low-rpm torque multiplier reaches 1, rpm (tuned):
+/// the multiplier is `rpm / LOW_RPM_TORQUE_FULL_RPM` clamped to
+/// `LOW_RPM_TORQUE_FLOOR ..= 1.0`, a linear ramp from the 20% floor at
+/// 1,800 rpm to full torque at 9,000 rpm.
 pub const LOW_RPM_TORQUE_FULL_RPM: f64 = 9_000.0;
 
 /// Battery capacity, J (Spike 2 assumption; the research report gives no
@@ -1473,6 +1478,7 @@ impl Car {
         if s.shift_timer <= 0.0 && s.gear != 0 {
             let over_rev = rpm >= p.rev_limit_rpm;
             if eff_throttle > PEDAL_DRIVE_THRESHOLD && !over_rev {
+                // Ramps linearly from the 20% floor at 1,800 rpm to full at 9,000 rpm.
                 let low_rpm_scale =
                     (rpm / LOW_RPM_TORQUE_FULL_RPM).clamp(LOW_RPM_TORQUE_FLOOR, 1.0);
                 let bog_scale = if self.launch_bog_s > 0.0 {

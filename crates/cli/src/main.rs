@@ -574,7 +574,8 @@ impl App {
                 KeyCode::Enter => {
                     self.screen = Screen::SchemePicker {
                         track_index: (*selected).min(TrackId::SHIPPED.len() - 1),
-                        selected: 1,
+                        // Beginner is the default; Advanced is one Down away.
+                        selected: 0,
                     };
                 }
                 _ => {}

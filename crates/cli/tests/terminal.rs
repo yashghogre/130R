@@ -882,7 +882,14 @@ fn enter_circuit_session(session: &mut TerminalSession, circuit_label: &str) {
         "Advanced",
         "Enter next",
     ]);
-    // Advanced is highlighted by default.
+    // Beginner is highlighted by default; Down moves to Advanced.
+    session.wait_until("Beginner highlighted by default", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Beginner"))
+    });
+    session.send(DOWN);
+    session.wait_for_screen(&["> Advanced"]);
     session.send(b"\r");
     step_through_weather_and_compound(session, &circuit_line, "Advanced");
     let title = format!("130R | {circuit_label} | Time Trial | Advanced");
@@ -1015,14 +1022,21 @@ fn scheme_picker_applies_beginner_with_racing_line_and_advanced_hides_it() {
         "Advanced",
         "Enter next",
     ]);
-    // Advanced is highlighted first; Up moves the choice to Beginner.
-    session.wait_until("Advanced highlighted by default", |screen| {
+    // Beginner is highlighted by default; Advanced is one key away (Down),
+    // and Up returns to Beginner.
+    session.wait_until("Beginner highlighted by default", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Beginner"))
+    });
+    session.send(DOWN);
+    session.wait_until("Advanced highlighted", |screen| {
         screen
             .lines()
             .any(|line| line.trim_start().starts_with("> Advanced"))
     });
     session.send(UP);
-    session.wait_until("Beginner highlighted", |screen| {
+    session.wait_until("Beginner highlighted again", |screen| {
         screen
             .lines()
             .any(|line| line.trim_start().starts_with("> Beginner"))
@@ -1299,6 +1313,8 @@ fn circuit_picker_starts_buddh_and_its_log_replays_headlessly() {
         "Advanced",
         "Enter next",
     ]);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Advanced"]);
     session.send(b"\r");
     step_through_weather_and_compound(&mut session, "Circuit: Buddh", "Advanced");
     session.wait_for_screen(&[
@@ -1395,6 +1411,8 @@ fn menu_time_trial_lists_cota_and_records_a_replayable_cota_log() {
         "Advanced",
         "Enter next",
     ]);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Advanced"]);
     session.send(b"\r");
     step_through_weather_and_compound(&mut session, "Circuit: COTA", "Advanced");
     session.wait_for_screen(&[
@@ -1893,7 +1911,7 @@ fn setup_light_and_heavy_rain_force_compounds_and_show_wet_textmode_state() {
         ("130R_SESSION_LOG", &log_text),
     ]);
 
-    // Time Trial -> Monza -> Advanced -> Weather picker.
+    // Time Trial -> Monza -> Advanced (Down from the default Beginner) -> Weather picker.
     enter_circuit_picker(&mut session);
     session.send(b"\r");
     session.wait_for_screen(&[
@@ -1903,6 +1921,8 @@ fn setup_light_and_heavy_rain_force_compounds_and_show_wet_textmode_state() {
         "Advanced",
         "Enter next",
     ]);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Advanced"]);
     session.send(b"\r");
     session.wait_for_screen(&[
         "130R - Time Trial - Select weather",
@@ -1981,12 +2001,19 @@ fn setup_light_and_heavy_rain_force_compounds_and_show_wet_textmode_state() {
     assert_eq!(saved.compound, engine::Compound::Intermediate);
     let _ = fs::remove_file(&log_path);
 
-    // Heavy rain: Enter on Time Trial, Monza default, Advanced default, then
+    // Heavy rain: Enter on Time Trial, Monza default, Down to Advanced, then
     // Down twice to Heavy rain; Enter starts at once with wets forced.
     session.send(b"\r");
     session.wait_for_screen(&["Select circuit", "> Monza"]);
     session.send(b"\r");
-    session.wait_for_screen(&["Select scheme", "Circuit: Monza", "Enter next"]);
+    session.wait_for_screen(&[
+        "Select scheme",
+        "> Beginner",
+        "Circuit: Monza",
+        "Enter next",
+    ]);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Advanced"]);
     session.send(b"\r");
     session.wait_for_screen(&["Select weather", "Scheme: Advanced", "Enter next"]);
     session.send(DOWN);
@@ -2038,8 +2065,7 @@ fn textmode_shows_pit_lane_box_stop_and_release_states_and_damage_repair() {
         "Advanced",
         "Enter next",
     ]);
-    // Beginner is one row up from the default Advanced.
-    session.send(UP);
+    // Beginner is highlighted by default.
     session.wait_for_screen(&["> Beginner"]);
     session.send(b"\r");
     step_through_weather_and_compound(&mut session, "Circuit: Monza", "Beginner");
@@ -2114,6 +2140,8 @@ fn dry_setup_defaults_to_medium_and_player_can_pick_soft() {
     enter_circuit_picker(&mut session);
     session.send(b"\r");
     session.wait_for_screen(&["Select scheme", "Circuit: Monza", "Enter next"]);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Advanced"]);
     session.send(b"\r");
     session.wait_for_screen(&["Select weather", "Scheme: Advanced", "Dry", "Enter next"]);
     session.wait_until("Dry highlighted by default", |screen| {
@@ -2170,8 +2198,10 @@ fn dry_setup_defaults_to_medium_and_player_can_pick_soft() {
     session.wait_for_screen(&["Select circuit", "> Monza"]);
     session.send(b"\r");
     session.wait_for_screen(&["Select scheme", "Enter next"]);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Advanced"]);
     session.send(b"\r");
-    session.wait_for_screen(&["Select weather", "Enter next"]);
+    session.wait_for_screen(&["Select weather", "Scheme: Advanced", "Enter next"]);
     session.send(b"\r");
     session.wait_for_screen(&["Select starting Compound", "Weather: Dry"]);
     session.send(ESC);
@@ -2656,4 +2686,116 @@ fn quick_race_beginner_textmode_shows_lights_race_hud_and_results() {
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
     session.drain_output();
     session.assert_terminal_restored();
+}
+
+/// True when the HUD throttle bar (between the `THR` label and `BRK` label on
+/// the speed row) has at least one filled cell.
+fn throttle_bar_filled(screen: &str) -> bool {
+    screen.lines().any(|line| {
+        let Some(rest) = line.find("THR").map(|index| &line[index..]) else {
+            return false;
+        };
+        let end = rest.find("BRK").unwrap_or(rest.len());
+        rest[..end].contains('█')
+    })
+}
+
+/// Every contiguous run of ticks where `bit` is set, as inclusive `(first, last)`
+/// tick indices into the session input log.
+fn bit_blocks(actions: &[engine::ActionState], bit: u32) -> Vec<(usize, usize)> {
+    let mut blocks = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, action) in actions.iter().enumerate() {
+        let on = action.bits() & bit != 0;
+        match (on, start) {
+            (true, None) => start = Some(index),
+            (false, Some(first)) => {
+                blocks.push((first, index - 1));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(first) = start {
+        blocks.push((first, actions.len() - 1));
+    }
+    blocks
+}
+
+#[test]
+fn plain_terminal_expires_a_held_key_after_the_250_ms_timeout_while_steering_repeats() {
+    let dir = TempDir::new("held-keys-plain");
+    seed_profile(dir.path(), "Yash");
+    let log = dir.path().join("session.bin");
+    let log_text = log.to_str().expect("utf-8 log path").to_string();
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("TERM", "xterm-256color"),
+        ("TERM_PROGRAM", "Apple_Terminal"),
+        ("TERM_PROGRAM_VERSION", "470"),
+        ("COLORTERM", ""),
+        ("130R_SESSION_LOG", &log_text),
+    ]);
+    enter_monza_session(&mut session);
+
+    // Press W once (no W repeats): on a terminal without key-release reporting
+    // the throttle falls back to expiring 250 ms after the last W event.
+    session.send(b"w");
+    session.wait_until("throttle bar filled after W press", |screen| {
+        throttle_bar_filled(screen)
+    });
+    // Now hold A by repeating its plain key press for 600 ms while W stays
+    // physically held but never repeats.
+    session.send(b"a");
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(600) {
+        session.pump_for(Duration::from_millis(25));
+        session.send(b"a");
+    }
+    session.wait_until("throttle bar empty after the 250 ms timeout", |screen| {
+        !throttle_bar_filled(screen)
+    });
+    // A fresh W repeat reactivates throttle; the fallback still works.
+    session.send(b"w");
+    session.wait_until("throttle bar filled after W repeat", |screen| {
+        throttle_bar_filled(screen)
+    });
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    let saved = engine::InputLog::load(&log).expect("load the session log");
+    assert_eq!(saved.preset, engine::Preset::Advanced);
+    let throttle = bit_blocks(&saved.actions, engine::ActionState::THROTTLE);
+    assert!(
+        throttle.len() >= 2,
+        "two separate W presses should make two throttle blocks, got {throttle:?}"
+    );
+    let first = throttle[0];
+    let first_ticks = first.1 - first.0 + 1;
+    assert!(
+        (60..=140).contains(&first_ticks),
+        "without W repeats the throttle should expire about 250 ms (125 ticks) after the press, lasted {first_ticks} ticks"
+    );
+    for (start, end) in &throttle {
+        let ticks = end - start + 1;
+        assert!(
+            ticks <= 140,
+            "a plain terminal must expire a held key after 250 ms, block lasted {ticks} ticks"
+        );
+    }
+    let steer = bit_blocks(&saved.actions, engine::ActionState::STEER_LEFT);
+    assert_eq!(
+        steer.len(),
+        1,
+        "repeated A presses should keep steering in one block, got {steer:?}"
+    );
+    let steer_ticks = steer[0].1 - steer[0].0 + 1;
+    assert!(
+        steer_ticks >= 200,
+        "steering repeats should keep steering active, lasted {steer_ticks} ticks"
+    );
 }

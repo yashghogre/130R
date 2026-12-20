@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::PopKeyboardEnhancementFlags;
+use crossterm::event::{DisableFocusChange, PopKeyboardEnhancementFlags};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -27,7 +27,13 @@ pub fn restore() {
         let mut out = io::stdout();
         let _ = out.write_all(b"\x1b[?2026l");
         let _ = out.write_all(kitty::DELETE_ALL_IMAGES);
-        let _ = execute!(out, PopKeyboardEnhancementFlags, Show, LeaveAlternateScreen);
+        let _ = execute!(
+            out,
+            DisableFocusChange,
+            PopKeyboardEnhancementFlags,
+            Show,
+            LeaveAlternateScreen
+        );
         let _ = disable_raw_mode();
         presenter::cleanup_process_resources();
     }

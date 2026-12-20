@@ -21,6 +21,9 @@ use crate::kitty;
 /// How long an active probe waits for the terminal's reply. Generous enough
 /// for a just-opened terminal window that is still initialising.
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Short timeout for the once-per-session key-release probe, so a terminal that
+/// does not answer adds no noticeable startup delay before the session starts.
+pub const KEY_RELEASE_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Terminal environment hints that matter for 3D view selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -221,6 +224,9 @@ fn other_terminal_name(hints: &EnvHints) -> String {
 pub struct Capability {
     pub env: EnvVerdict,
     pub graphics_probe: Option<bool>,
+    /// Result of the Kitty keyboard flags query: `Some(true)` when the terminal
+    /// answered and therefore reports key releases.
+    pub key_release_probe: Option<bool>,
 }
 
 impl Capability {
@@ -228,6 +234,12 @@ impl Capability {
     /// probe was answered with `OK`.
     pub fn has_3d_view(&self) -> bool {
         self.graphics_probe == Some(true)
+    }
+
+    /// True when the terminal answered the keyboard flags query and reports
+    /// key presses, repeats and releases.
+    pub fn reports_key_release(&self) -> bool {
+        self.key_release_probe == Some(true)
     }
 }
 
@@ -289,9 +301,29 @@ pub fn detect(hints: &EnvHints, active_probe: bool) -> Capability {
         ));
         None
     };
+    // The keyboard probe is independent of the display path: Textmode players
+    // on release-reporting terminals also get release-aware held keys. It runs
+    // once per session with a short timeout so silent terminals do not stall.
+    let key_release_probe = if hints.stdout_is_tty && hints.stdin_is_tty {
+        let started = std::time::Instant::now();
+        let answer = probe_key_release(KEY_RELEASE_PROBE_TIMEOUT);
+        crate::debug_log::log(&format!(
+            "key-release probe: {} in {:.0} ms",
+            if answer {
+                "supported"
+            } else {
+                "no reply or error"
+            },
+            started.elapsed().as_secs_f64() * 1000.0
+        ));
+        Some(answer)
+    } else {
+        None
+    };
     Capability {
         env,
         graphics_probe,
+        key_release_probe,
     }
 }
 
@@ -532,6 +564,7 @@ mod tests {
         Capability {
             env: verdict,
             graphics_probe,
+            key_release_probe: None,
         }
     }
 

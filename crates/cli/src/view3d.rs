@@ -25,7 +25,7 @@ use engine::track::TrackGeometry;
 
 use crate::audio_out::AudioSession;
 use crate::caps::Capability;
-use crate::keyboard::HeldKeys;
+use crate::keyboard::{HeldKeys, HoldMode};
 use crate::kitty::{self, FrameSize, Medium};
 use crate::presenter::{self, Presenter, PresenterConfig};
 use crate::race_ui;
@@ -307,11 +307,13 @@ fn run_inner(
     let mut presenter = Presenter::new(presenter_config(capability));
 
     let keyboard = crate::keyboard::KeyboardEnhancement::enable();
+    let hold_mode = HoldMode::from_release_reporting(capability.reports_key_release());
     let result = run_loop(
         track,
         mode,
         bindings,
         settings,
+        hold_mode,
         &car_mesh,
         &mut renderer,
         &mut presenter,
@@ -345,6 +347,7 @@ fn run_loop(
     mode: ViewMode,
     bindings: &Bindings,
     settings: &Settings,
+    hold_mode: HoldMode,
     car_mesh: &CarMesh,
     renderer: &mut Renderer,
     presenter: &mut Presenter,
@@ -365,7 +368,7 @@ fn run_loop(
     let is_race = matches!(mode, ViewMode::Race { .. });
     let car_count = if is_race { RACE_CAR_COUNT } else { 1 };
     let mut state = PauseState::Running;
-    let mut held = HeldKeys::new();
+    let mut held = HeldKeys::new(hold_mode);
     let mut actions_pending = ActionState::default();
     let mut actions_log: Vec<ActionState> = Vec::with_capacity(120_000);
     let mut accumulator = TickAccumulator::new();
@@ -541,6 +544,7 @@ fn run_loop(
                         resized_to = Some(new_layout);
                     }
                 }
+                Event::FocusLost => held.clear(),
                 _ => {}
             }
         }
@@ -925,6 +929,15 @@ fn pit_highlight(
     })
 }
 
+/// The single sign flip between the simulation and the renderer for every car
+/// (player and AI): the simulation's front-wheel `steer_angle` is positive-left,
+/// while `CarVisual::steer_rad` is positive-right in the car's local frame
+/// (+x right, +z forward), so the angle is negated and clamped to the visual
+/// steering lock. Render-only; never fed back into the simulation.
+fn visual_steer_rad(steer_angle: f64) -> f32 {
+    (-(steer_angle as f32)).clamp(-0.42, 0.42)
+}
+
 /// Car pose from a snapshot: simulation x/z, track elevation (and corner
 /// banking under the car) and heading.
 fn car_pose(track: &TrackGeometry, snapshot: &SessionSnapshot) -> CarPose {
@@ -957,8 +970,8 @@ fn build_car(
         y: pose.position.y,
         z: pose.position.z,
         yaw: pose.yaw,
-        // Visual steering angle from the front-wheel angle; never fed back.
-        steer_rad: (snapshot.steer_angle as f32).clamp(-0.42, 0.42),
+        // Visual steering angle from the simulation front-wheel angle; never fed back.
+        steer_rad: visual_steer_rad(snapshot.steer_angle),
         wheel_spin_rad: spin_rad,
         front_flap_rad: front_corner + (front_straight - front_corner) * flap_fraction,
         rear_flap_rad: rear_corner + (rear_straight - rear_corner) * flap_fraction,
@@ -1017,7 +1030,7 @@ fn build_race_instances(
             y,
             z,
             yaw,
-            steer_rad: (cur.steer_angle as f32).clamp(-0.42, 0.42),
+            steer_rad: visual_steer_rad(cur.steer_angle),
             wheel_spin_rad: car_spin[index],
             front_flap_rad: front_corner + (front_straight - front_corner) * flap,
             rear_flap_rad: rear_corner + (rear_straight - rear_corner) * flap,
@@ -1366,5 +1379,64 @@ mod tests {
         assert_eq!(percentile(&samples, 1.0), 100.0);
         assert_eq!(percentile(&[], 0.95), 0.0);
         assert_eq!(percentile(&[7.0], 0.95), 7.0);
+    }
+
+    #[test]
+    fn positive_simulation_steer_points_every_cars_front_wheels_left() {
+        use super::visual_steer_rad;
+        use crate::render::car::{CarMesh, push_car_instances, team_palette};
+        use crate::render::math::{Mat4, Vec3};
+        let mesh = CarMesh::build();
+        let steer_left = visual_steer_rad(0.25);
+        assert!(
+            steer_left < 0.0,
+            "positive simulation steering (left) must become a negative render angle"
+        );
+        let car = CarVisual {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.0,
+            steer_rad: steer_left,
+            wheel_spin_rad: 0.0,
+            front_flap_rad: 0.0,
+            rear_flap_rad: 0.0,
+            palette: team_palette(0, true),
+        };
+        let right_axis = car.model().transform_vector(Vec3::new(1.0, 0.0, 0.0));
+        let forward = Vec3::new(0.0, 0.0, 1.0);
+
+        let mut instances = Vec::new();
+        push_car_instances(&mut instances, &mesh, &car);
+        let left_wheel = Mat4 {
+            m: instances[1].model,
+        }
+        .transform_vector(forward);
+        assert!(
+            left_wheel.dot(right_axis) < 0.0,
+            "positive simulation steering must point the front wheels left: {left_wheel:?}"
+        );
+
+        let steer_right = visual_steer_rad(-0.25);
+        assert!(steer_right > 0.0);
+        instances.clear();
+        push_car_instances(
+            &mut instances,
+            &mesh,
+            &CarVisual {
+                steer_rad: steer_right,
+                ..car
+            },
+        );
+        let right_wheel = Mat4 {
+            m: instances[1].model,
+        }
+        .transform_vector(forward);
+        assert!(
+            right_wheel.dot(right_axis) > 0.0,
+            "negative simulation steering must point the front wheels right: {right_wheel:?}"
+        );
+        assert_eq!(visual_steer_rad(1.0), -0.42);
+        assert_eq!(visual_steer_rad(-1.0), 0.42);
     }
 }

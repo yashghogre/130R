@@ -40,6 +40,12 @@ pub const BRAKING_ASSIST_BAND_KMH: f64 = 4.0;
 /// the car back on the centreline, s (tuned game balance: a short kerb clip
 /// does not trigger it, a real excursion does).
 pub const OFF_TRACK_RECOVERY_DELAY_S: f64 = 1.0;
+/// Speed at which Beginner off-track recovery rejoins the track rolling
+/// forward along the centreline, m/s (tuned game balance: 12 m/s = 43.2 km/h,
+/// inside the 10–15 m/s band; research §7.1 auto-reset with time loss. Rolling
+/// rather than at rest avoids stopping dead while the time off track plus the
+/// speed still to recover remain a real time loss).
+pub const OFF_TRACK_RECOVERY_SPEED_MS: f64 = 12.0;
 /// Brake-bias change per key press (fraction of front bias), tuned in Spike 2.
 pub const BRAKE_BIAS_STEP: f64 = 0.01;
 /// Rearward limit of the brake-bias adjustment in the prototype (front share).
@@ -405,9 +411,10 @@ impl<T: TrackModel> DriveSim<T> {
         self.track_point = after;
 
         // Off-track recovery: after the delay, place the car back on the
-        // centreline at its current station, facing forward and at rest. The
-        // time lost getting back up to speed is the penalty; no lap-time
-        // penalty is added. Advanced never runs this automatically.
+        // centreline at its current station, facing forward and rolling at the
+        // capped recovery speed. The time off track plus the speed still to
+        // recover is the penalty; no lap-time penalty is added. Advanced never
+        // runs this automatically.
         let delay_ticks = (OFF_TRACK_RECOVERY_DELAY_S * 1000.0 / TICK_MS as f64).round() as u64;
         if assists.off_track_recovery
             && self.off_track
@@ -415,7 +422,8 @@ impl<T: TrackModel> DriveSim<T> {
         {
             let station = after.s.rem_euclid(self.track.length_m().max(1e-9));
             let (x, y, yaw) = self.track.centerline(station);
-            self.car.place_at_speed(x, y, yaw, 0.0, 1);
+            self.car
+                .place_at_speed(x, y, yaw, OFF_TRACK_RECOVERY_SPEED_MS, 1);
             self.car.state.aero_mode = AeroMode::Corner;
             self.car.state.brake_bias = self.car.params.default_brake_bias;
             self.car.grip_scale = 1.0;
