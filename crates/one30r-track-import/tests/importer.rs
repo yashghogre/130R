@@ -496,6 +496,275 @@ fn suzuka_picks_main_loop_over_shortcuts_and_separate_layouts() {
 }
 
 #[test]
+fn monaco_selector_removes_pit_exit_bridges_gap_and_trims_node_mismatch() {
+    let a = (45.0000, 9.0000);
+    let m = (45.0005, 9.0000);
+    let b = (45.0010, 9.0000);
+    let c = (45.0010, 9.0010);
+    let c3 = (45.0010, 9.0008);
+    let d = (45.0000, 9.0010);
+    let x = (45.0000, 9.00094);
+    let track_tags = [("highway", "raceway"), ("name", "Circuit de Monaco")];
+
+    // Way 101 carries the start/finish node m in its middle. Way 103 starts
+    // about 16 m short of way 102's end (the Portier gap). Way 104 is stored
+    // with a short stub prefix x..d and is entered at the shared interior node d.
+    let w1 = way(101, &[1, 5, 2], &[a, m, b], &track_tags);
+    let w2 = way(102, &[2, 3], &[b, c], &track_tags);
+    let w3 = way(103, &[6, 4], &[c3, d], &track_tags);
+    let w4 = way(104, &[40, 4, 1], &[x, d, a], &track_tags);
+    let pit = way(
+        106,
+        &[1, 7, 5],
+        &[a, (45.0002, 9.0001), m],
+        &[("highway", "raceway"), ("name", "Voie des stands")],
+    );
+    let pit_exit = way(
+        105,
+        &[1, 50, 2],
+        &[a, (45.0005, 9.0003), b],
+        &[("highway", "raceway"), ("name", "Sortie des stands")],
+    );
+    let relation = Relation {
+        id: osm::MONACO_RELATION_ID,
+        tags: tags(&[("name", "Circuit de Monaco")]),
+        members: vec![
+            node_member(4937755860, "start-finish", m.0, m.1),
+            way_member(106, "pit_lane", &pit),
+            way_member(103, "", &w3),
+            way_member(101, "", &w1),
+            way_member(105, "", &pit_exit),
+            way_member(102, "", &w2),
+            way_member(104, "", &w4),
+        ],
+    };
+    let mut pull = pull_with(vec![w1, w2, w3, w4, pit, pit_exit]);
+    pull.relations = vec![relation];
+
+    let route = osm::select_monaco(&pull).unwrap();
+    let used: Vec<u64> = route.used_ways.iter().map(|w| w.id).collect();
+    assert_eq!(
+        used,
+        vec![101, 102, 103, 104],
+        "racing order should start at the start/finish node"
+    );
+    assert!(
+        route.used_ways[0].split_at_start,
+        "way 101 carries the start/finish node"
+    );
+    assert!(
+        route.used_ways.iter().skip(1).all(|w| !w.reversed),
+        "ways stored in travel order should not be marked reversed"
+    );
+
+    let excluded: Vec<(u64, String)> = route
+        .excluded_ways
+        .iter()
+        .map(|w| (w.id, w.reason.clone()))
+        .collect();
+    assert_eq!(
+        excluded.len(),
+        2,
+        "pit lane and pit-exit duplicate are excluded"
+    );
+    assert!(
+        excluded
+            .iter()
+            .any(|(id, reason)| *id == 106 && reason.contains("pit_lane")),
+        "the role=pit_lane member should be excluded by role"
+    );
+    assert!(
+        excluded.iter().any(|(id, reason)| *id == 105
+            && reason.contains("Sortie des stands")
+            && reason.contains("101")),
+        "the named pit exit duplicating way 101 should be excluded"
+    );
+
+    assert_eq!(route.bridges.len(), 1, "one authored bridge across the gap");
+    let bridge = &route.bridges[0];
+    assert_eq!(
+        (bridge.after_way, bridge.next_way),
+        (102, 103),
+        "bridge should connect way 102 to way 103"
+    );
+    assert!(geo::haversine_m(bridge.from, ll(c.0, c.1)) < 1e-6);
+    assert!(geo::haversine_m(bridge.to, ll(c3.0, c3.1)) < 1e-6);
+    assert!(
+        (15.0..17.0).contains(&bridge.length_m),
+        "unexpected bridge length {}",
+        bridge.length_m
+    );
+    assert_eq!(bridge.from_node, Some(3));
+    assert_eq!(bridge.to_node, Some(6));
+
+    assert_eq!(route.trimmed_joins.len(), 1, "one node-mismatch trim");
+    let trim = &route.trimmed_joins[0];
+    assert_eq!((trim.way_id, trim.after_way), (104, 103));
+    assert!(geo::haversine_m(trim.entry, ll(d.0, d.1)) < 1e-6);
+    assert!(geo::haversine_m(trim.skipped_from, ll(x.0, x.1)) < 1e-6);
+    assert!(
+        (4.0..6.0).contains(&trim.skipped_m),
+        "unexpected skipped prefix {}",
+        trim.skipped_m
+    );
+    assert_eq!(trim.entry_node, Some(4));
+    assert_eq!(trim.skipped_from_node, Some(40));
+    assert!(route.closure_gap_m < 1e-6, "the stitched loop should close");
+    assert!(
+        geo::haversine_m(route.points[0], ll(m.0, m.1)) < 1e-9,
+        "travel should start at the start/finish node"
+    );
+
+    let spec = CIRCUITS
+        .iter()
+        .find(|spec| spec.key == "monaco")
+        .expect("monaco spec");
+    let pack = pipeline::build_pack(spec, &pull).unwrap();
+    assert!(
+        pack.validation.closed,
+        "the resampled Monaco test loop should be closed"
+    );
+    assert!(
+        pack.validation.spacing_ok,
+        "4 m resampling should pass the spacing gate"
+    );
+    assert!(
+        !pack.validation.length_ok_1pct,
+        "a tiny test loop must fail the official-length gate"
+    );
+    assert!(
+        pack.points[0].x.abs() < 1e-9 && pack.points[0].z.abs() < 1e-9,
+        "the start/finish point should sit at the projection origin"
+    );
+}
+
+#[test]
+fn buddh_selector_uses_circuit_relation_and_excludes_pit_and_alternate_links() {
+    let a = (28.3500, 77.5300);
+    let m = (28.3506, 77.5300);
+    let mid = (28.3509, 77.5300);
+    let b = (28.3512, 77.5300);
+    let c = (28.3506, 77.5310);
+    let d = (28.3500, 77.5310);
+    let track_tags = [("highway", "raceway")];
+
+    // Way 201 is the main loop way and carries the start node m in its middle.
+    // Way 205 joins two interior nodes of way 201 and is an alternate layout link.
+    let main = way(201, &[1, 5, 6, 2], &[a, m, mid, b], &track_tags);
+    let w2 = way(202, &[2, 3], &[b, c], &track_tags);
+    let w3 = way(203, &[3, 4], &[c, d], &track_tags);
+    let w4 = way(204, &[4, 1], &[d, a], &track_tags);
+    let pit = way(
+        299,
+        &[1, 7, 2],
+        &[a, (28.3506, 77.5303), b],
+        &[("highway", "raceway"), ("oneway", "yes")],
+    );
+    let link = way(205, &[5, 6], &[m, mid], &track_tags);
+    let relation = Relation {
+        id: osm::BUDDH_RELATION_ID,
+        tags: tags(&[
+            ("type", "circuit"),
+            ("name:en", "Buddh International Circuit"),
+        ]),
+        members: vec![
+            node_member(1986414860, "start", m.0, m.1),
+            way_member(299, "pit_lane", &pit),
+            way_member(203, "", &w3),
+            way_member(201, "", &main),
+            way_member(204, "", &w4),
+            way_member(202, "", &w2),
+        ],
+    };
+    let mut pull = pull_with(vec![main, w2, w3, w4, pit, link]);
+    pull.relations = vec![relation];
+
+    let route = osm::select_buddh(&pull).unwrap();
+    let used: Vec<u64> = route.used_ways.iter().map(|w| w.id).collect();
+    assert_eq!(used, vec![201, 202, 203, 204]);
+    assert!(
+        route.used_ways[0].split_at_start,
+        "way 201 carries the start node"
+    );
+    assert!(
+        route.bridges.is_empty(),
+        "Buddh selection should need no authored bridge"
+    );
+    assert!(
+        route.trimmed_joins.is_empty(),
+        "Buddh selection has no trims"
+    );
+    assert!(route.gaps.is_empty(), "Buddh selection has no gaps");
+    assert!(route.closure_gap_m < 1e-6, "the stitched loop should close");
+    assert!(
+        geo::haversine_m(route.points[0], ll(m.0, m.1)) < 1e-9,
+        "travel should start at the relation start node"
+    );
+    assert!(
+        route.start_finish.source.contains("1986414860"),
+        "start/finish provenance should name the OSM start node"
+    );
+
+    let excluded: Vec<(u64, String)> = route
+        .excluded_ways
+        .iter()
+        .map(|w| (w.id, w.reason.clone()))
+        .collect();
+    assert_eq!(
+        excluded.len(),
+        2,
+        "pit lane and alternate link are excluded"
+    );
+    assert!(
+        excluded
+            .iter()
+            .any(|(id, reason)| *id == 299 && reason.contains("pit_lane")),
+        "the role=pit_lane member should be excluded by role"
+    );
+    assert!(
+        excluded.iter().any(|(id, reason)| *id == 205
+            && reason.contains("alternate layout link")
+            && reason.contains("201")),
+        "a non-member link between interior nodes of way 201 should be excluded"
+    );
+
+    let spec = CIRCUITS
+        .iter()
+        .find(|spec| spec.key == "buddh")
+        .expect("buddh spec");
+    let pack = pipeline::build_pack(spec, &pull).unwrap();
+    assert!(
+        pack.validation.closed,
+        "the resampled Buddh test loop should be closed"
+    );
+    assert!(
+        pack.validation.spacing_ok,
+        "4 m resampling should pass the spacing gate"
+    );
+    assert!(
+        !pack.validation.length_ok_1pct,
+        "a tiny test loop must fail the official-length gate"
+    );
+    assert!(
+        pack.points[0].x.abs() < 1e-9 && pack.points[0].z.abs() < 1e-9,
+        "the start/finish point should sit at the projection origin"
+    );
+
+    // Without circuit relation 2532569 the selector refuses to invent a route.
+    let mut missing = pull.clone();
+    missing.relations = vec![Relation {
+        id: 2_261_609,
+        tags: tags(&[("type", "multipolygon"), ("leisure", "sports_centre")]),
+        members: Vec::new(),
+    }];
+    let error = osm::select_buddh(&missing).unwrap_err();
+    assert!(
+        error.contains("2532569"),
+        "missing circuit relation error should name 2532569: {error}"
+    );
+}
+
+#[test]
 fn projection_round_trips_and_matches_haversine() {
     let origin = ll(45.6189632, 9.2811729);
     let projection = geo::Projection::new(origin);
@@ -742,7 +1011,13 @@ fn overpass_fetch_does_not_retry_client_errors_and_gives_up_after_attempts() {
 
 #[test]
 fn committed_draft_packs_validate_and_declare_provenance() {
-    let expected_used = [("monza", 20usize), ("suzuka", 40usize), ("cota", 30usize)];
+    let expected_used = [
+        ("monza", 20usize),
+        ("suzuka", 40usize),
+        ("cota", 30usize),
+        ("monaco", 40usize),
+        ("buddh", 6usize),
+    ];
     for spec in &CIRCUITS {
         let path = repo_path(&format!("data/tracks/drafts/{}.json", spec.key));
         let text = fs::read_to_string(&path)
@@ -839,6 +1114,92 @@ fn committed_draft_packs_validate_and_declare_provenance() {
                 Some(284565.0)
             );
         }
+        let expected_relation = match spec.key {
+            "monza" => Some(284_565.0),
+            "monaco" => Some(148_194.0),
+            "buddh" => Some(2_532_569.0),
+            _ => None,
+        };
+        match expected_relation {
+            Some(id) => assert_eq!(
+                json_at(&doc, &["osm_elements", "relation_id"]).as_f64(),
+                Some(id),
+                "{}: relation_id should be {id}",
+                spec.key
+            ),
+            None => assert_eq!(
+                json_at(&doc, &["osm_elements", "relation_id"]),
+                &Json::Null,
+                "{}: a way-list circuit should have no relation_id",
+                spec.key
+            ),
+        }
+        let expected_spacing = if spec.key == "monaco" {
+            (5.0, 2.5)
+        } else {
+            (10.0, 4.0)
+        };
+        assert_eq!(
+            json_at(&doc, &["centerline", "control_spacing_m"]).as_f64(),
+            Some(expected_spacing.0),
+            "{}: unexpected control_spacing_m",
+            spec.key
+        );
+        assert_eq!(
+            json_at(&doc, &["centerline", "spacing_m"]).as_f64(),
+            Some(expected_spacing.1),
+            "{}: unexpected spacing_m",
+            spec.key
+        );
+        let excluded_ids: Vec<f64> = json_at(&doc, &["osm_elements", "ways_excluded"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Json::as_f64)
+            .collect();
+        let start_finish_source = json_at(&doc, &["start_finish", "source"])
+            .as_str()
+            .unwrap_or("");
+        match spec.key {
+            "monaco" => {
+                assert!(
+                    excluded_ids.contains(&850261588.0),
+                    "Monaco pit lane excluded"
+                );
+                assert!(
+                    excluded_ids.contains(&1388331347.0),
+                    "Monaco pit-exit duplicate excluded"
+                );
+                assert!(
+                    start_finish_source.contains("4937755860"),
+                    "Monaco start/finish should name relation node 4937755860"
+                );
+            }
+            "buddh" => {
+                assert!(
+                    excluded_ids.contains(&188019426.0),
+                    "Buddh pit lane excluded"
+                );
+                for excluded in [
+                    188030781.0,
+                    188030782.0,
+                    188030783.0,
+                    188030784.0,
+                    188030785.0,
+                    188030786.0,
+                ] {
+                    assert!(
+                        excluded_ids.contains(&excluded),
+                        "Buddh alternate link {excluded} should be excluded"
+                    );
+                }
+                assert!(
+                    start_finish_source.contains("1986414860"),
+                    "Buddh start/finish should name relation node 1986414860"
+                );
+            }
+            _ => {}
+        }
         let pending = json_at(&doc, &["pending_production_fields"])
             .as_array()
             .unwrap();
@@ -921,5 +1282,47 @@ fn committed_report_lists_elements_and_licence_notes() {
         "## COTA",
     ] {
         assert!(report.contains(needle), "report is missing {needle:?}");
+    }
+}
+
+#[test]
+fn committed_spike_3b_report_lists_repairs_and_licence_notes() {
+    let path = repo_path("docs/spikes/03b-track-import-report.md");
+    let report = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    for needle in [
+        "OpenStreetMap",
+        "ODbL 1.0",
+        "© OpenStreetMap contributors",
+        "Official Formula 1 / FIA maps and satellite imagery were not used",
+        "Automatic steps vs authored repairs",
+        "relation `148194`",
+        "relation `2532569`",
+        "`2261609`", // sports-centre polygon, not the track
+        // Monaco: pit lane, pit-exit duplicate, authored bridge and node-mismatch trim.
+        "`850261588`",
+        "`1388331347`",
+        "Sortie des stands",
+        "`1081401616`",
+        "`918118157`",
+        "`12571844664`",
+        "`14109303023`",
+        "`14109303022`",
+        "Authored — straight bridge",
+        "node-mismatch trim",
+        // Buddh: pit lane, six alternate links and relation start node.
+        "`188019426`",
+        "`188030781`",
+        "`188030782`",
+        "`188030783`",
+        "`188030784`",
+        "`188030785`",
+        "`188030786`",
+        "`1986414860`",
+        "Authored geometry: none (0 m)",
+        "## Monaco",
+        "## Buddh",
+    ] {
+        assert!(report.contains(needle), "03b report is missing {needle:?}");
     }
 }

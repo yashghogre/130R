@@ -17,12 +17,14 @@ Usage:
   one30r-track-import [OPTIONS]
 
 Reads Overpass responses (from the cache or a fresh pull), writes draft track
-packs for Monza, Suzuka and COTA and a Markdown validation report.
+packs for Monza, Suzuka, COTA, Monaco and Buddh, and two Markdown validation
+reports: 03a (Monza, Suzuka, COTA) and 03b (Monaco, Buddh).
 
 Options:
   --cache-dir <DIR>   Overpass response cache (default: .cache/overpass)
   --out-dir <DIR>     Draft pack output directory (default: data/tracks/drafts)
-  --report <FILE>     Markdown report output (default: docs/spikes/03a-track-import-report.md)
+  --report <FILE>     Markdown report for Spike 3a (default: docs/spikes/03a-track-import-report.md)
+  --report-3b <FILE>  Markdown report for Spike 3b (default: docs/spikes/03b-track-import-report.md)
   --refresh           Ignore cached responses and fetch fresh from Overpass
   -h, --help          Print this help
 ";
@@ -32,6 +34,7 @@ struct Options {
     cache_dir: PathBuf,
     out_dir: PathBuf,
     report: PathBuf,
+    report_3b: PathBuf,
     refresh: bool,
 }
 
@@ -40,6 +43,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
         cache_dir: PathBuf::from(".cache/overpass"),
         out_dir: PathBuf::from("data/tracks/drafts"),
         report: PathBuf::from("docs/spikes/03a-track-import-report.md"),
+        report_3b: PathBuf::from("docs/spikes/03b-track-import-report.md"),
         refresh: false,
     };
     while let Some(arg) = args.next() {
@@ -61,6 +65,10 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
             "--report" => {
                 options.report =
                     PathBuf::from(args.next().ok_or("--report requires a file argument")?);
+            }
+            "--report-3b" => {
+                options.report_3b =
+                    PathBuf::from(args.next().ok_or("--report-3b requires a file argument")?);
             }
             other => return Err(format!("unknown argument '{other}'")),
         }
@@ -120,12 +128,23 @@ fn run(options: &Options) -> Result<bool, String> {
         imported.push(pack);
     }
 
-    write_file(&options.report, &output::render_report(&imported))?;
+    let mut spike_3a: Vec<ImportedCircuit> = Vec::new();
+    let mut spike_3b: Vec<ImportedCircuit> = Vec::new();
+    for pack in &imported {
+        if matches!(pack.spec.key, "monaco" | "buddh") {
+            spike_3b.push(pack.clone());
+        } else {
+            spike_3a.push(pack.clone());
+        }
+    }
+    write_file(&options.report, &output::render_report(&spike_3a))?;
+    write_file(&options.report_3b, &output::render_hard_report(&spike_3b))?;
     let all_passed = imported.iter().all(|pack| pack.validation.passed);
     if !all_passed {
         eprintln!(
-            "one30r-track-import: validation failed; see {}",
-            options.report.display()
+            "one30r-track-import: validation failed; see {} and {}",
+            options.report.display(),
+            options.report_3b.display()
         );
     }
     Ok(all_passed)
