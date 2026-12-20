@@ -19386,9 +19386,9 @@
       "kind": "grandstand",
       "label": "t3_grandstand",
       "s_m": 700.0,
-      "lateral_m": -28.0,
-      "x": 102.224,
-      "z": 537.057
+      "lateral_m": 28.0,
+      "x": 135.123,
+      "z": 582.375
     },
     {
       "kind": "grandstand",
@@ -19458,9 +19458,9 @@
       "kind": "grandstand",
       "label": "t8_grandstand",
       "s_m": 2950.0,
-      "lateral_m": -28.0,
-      "x": -212.812,
-      "z": -733.603
+      "lateral_m": -24.0,
+      "x": -209.285,
+      "z": -735.491
     },
     {
       "kind": "grandstand",

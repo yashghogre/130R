@@ -697,6 +697,63 @@ pub struct SceneryAnchor {
     pub z: f64,
 }
 
+/// Grandstand seating block width across the track, metres. Shared by the 3D
+/// view mesh (`push_grandstand`) and the footprint validator.
+pub const GRANDSTAND_WIDTH_M: f64 = 30.0;
+/// Grandstand depth from the anchor line to the back wall, metres.
+pub const GRANDSTAND_DEPTH_M: f64 = 13.0;
+/// Cantilever roof half-width across the track, metres: the widest part of
+/// the building (`GRANDSTAND_WIDTH_M + 2.0` m wide).
+pub const GRANDSTAND_ROOF_HALF_WIDTH_M: f64 = 0.5 * (GRANDSTAND_WIDTH_M + 2.0);
+/// Cantilever roof centre offset away from the anchor, metres.
+pub const GRANDSTAND_ROOF_CENTRE_Z_M: f64 = 0.5 * GRANDSTAND_DEPTH_M + 0.5;
+/// Cantilever roof depth away from the track, metres.
+pub const GRANDSTAND_ROOF_DEPTH_M: f64 = GRANDSTAND_DEPTH_M + 2.5;
+/// Nearest grandstand footprint edge: the roof front overhang toward the
+/// track, metres from the anchor along +z (negative: 0.75 m toward the track).
+pub const GRANDSTAND_ROOF_FRONT_Z_M: f64 =
+    GRANDSTAND_ROOF_CENTRE_Z_M - 0.5 * GRANDSTAND_ROOF_DEPTH_M;
+/// Farthest grandstand footprint edge: the roof back overhang away from the
+/// track, metres from the anchor along +z (1.75 m past the back wall).
+pub const GRANDSTAND_ROOF_BACK_Z_M: f64 =
+    GRANDSTAND_ROOF_CENTRE_Z_M + 0.5 * GRANDSTAND_ROOF_DEPTH_M;
+/// Minimum plan-view clearance between a grandstand footprint (walls and
+/// cantilever roof overhang) and the tarmac edge, metres. Two metres keeps
+/// every stand clear of the road and its kerbs; the tightest shipped stand
+/// (Monaco Tabac) clears by 2.27 m with the roof overhang included.
+pub const GRANDSTAND_TRACK_CLEARANCE_M: f64 = 2.0;
+
+/// World `(x, z)` plan-view corners of a grandstand footprint at `s_m` and
+/// signed `lateral_m`, metres, covering the walls and the cantilever roof
+/// overhang. Uses the 3D view anchor frame: origin at the anchor, `+x` along
+/// the track (flipped on the right side) and `+z` away from the track.
+pub fn grandstand_footprint(
+    samples: &CenterlineSamples,
+    s_m: f64,
+    lateral_m: f64,
+) -> [[f64; 2]; 4] {
+    let frame = samples.at_s(s_m);
+    let sign = if lateral_m >= 0.0 { 1.0 } else { -1.0 };
+    let origin = [
+        frame.x + frame.left_x * lateral_m,
+        frame.z + frame.left_z * lateral_m,
+    ];
+    let along = [frame.tangent_x * sign, frame.tangent_z * sign];
+    let away = [frame.left_x * sign, frame.left_z * sign];
+    let local = [
+        [-GRANDSTAND_ROOF_HALF_WIDTH_M, GRANDSTAND_ROOF_FRONT_Z_M],
+        [GRANDSTAND_ROOF_HALF_WIDTH_M, GRANDSTAND_ROOF_FRONT_Z_M],
+        [GRANDSTAND_ROOF_HALF_WIDTH_M, GRANDSTAND_ROOF_BACK_Z_M],
+        [-GRANDSTAND_ROOF_HALF_WIDTH_M, GRANDSTAND_ROOF_BACK_Z_M],
+    ];
+    let mut corners = [[0.0; 2]; 4];
+    for (corner, [x, z]) in corners.iter_mut().zip(local) {
+        corner[0] = origin[0] + along[0] * x + away[0] * z;
+        corner[1] = origin[1] + along[1] * x + away[1] * z;
+    }
+    corners
+}
+
 /// Bridge and tunnel spans; Monza has none, Suzuka and Monaco use these.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Features {
@@ -3109,6 +3166,100 @@ impl TrackPack {
                     ));
                 }
             }
+            if anchor.kind == SceneryKind::Grandstand {
+                self.validate_grandstand_footprint(samples, anchor, problems);
+            }
+        }
+    }
+
+    /// Checks the full grandstand footprint (walls and cantilever roof
+    /// overhang) against the road ribbon of every centreline segment: rejects
+    /// overlap and any gap below [`GRANDSTAND_TRACK_CLEARANCE_M`]. The ribbon
+    /// is the same strip the 3D view draws: per centreline frame, the left and
+    /// right tarmac edges from `width_profile`, split into two triangles.
+    fn validate_grandstand_footprint(
+        &self,
+        samples: &CenterlineSamples,
+        anchor: &SceneryAnchor,
+        problems: &mut Vec<String>,
+    ) {
+        let frames = samples.frames();
+        let count = frames.len();
+        if count == 0 {
+            return;
+        }
+        let length_m = samples.length_m();
+        let footprint = grandstand_footprint(samples, anchor.s_m, anchor.lateral_m);
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_z = f64::INFINITY;
+        let mut max_z = f64::NEG_INFINITY;
+        for [x, z] in footprint {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_z = min_z.min(z);
+            max_z = max_z.max(z);
+        }
+        let clearance = GRANDSTAND_TRACK_CLEARANCE_M;
+        let mut closest = f64::INFINITY;
+        let mut overlap_range: Option<(f64, f64)> = None;
+        let mut close_range: Option<(f64, f64)> = None;
+        for index in 0..count {
+            let a = frames[index];
+            let b = frames[(index + 1) % count];
+            let sa = a.s_m;
+            let sb = if index + 1 == count {
+                b.s_m + length_m
+            } else {
+                b.s_m
+            };
+            let (left_a, right_a) = self.width_profile.sample(sa, length_m);
+            let (left_b, right_b) = self.width_profile.sample(sb, length_m);
+            let left_a_corner = [a.x + a.left_x * left_a, a.z + a.left_z * left_a];
+            let right_a_corner = [a.x - a.left_x * right_a, a.z - a.left_z * right_a];
+            let left_b_corner = [b.x + b.left_x * left_b, b.z + b.left_z * left_b];
+            let right_b_corner = [b.x - b.left_x * right_b, b.z - b.left_z * right_b];
+            let triangles = [
+                [left_a_corner, left_b_corner, right_b_corner],
+                [left_a_corner, right_b_corner, right_a_corner],
+            ];
+            for triangle in &triangles {
+                // Bounding-box gap: a separated box pair is at least this far
+                // apart, so far segments cannot fail the clearance rule.
+                let tri_min_x = triangle[0][0].min(triangle[1][0]).min(triangle[2][0]);
+                let tri_max_x = triangle[0][0].max(triangle[1][0]).max(triangle[2][0]);
+                let tri_min_z = triangle[0][1].min(triangle[1][1]).min(triangle[2][1]);
+                let tri_max_z = triangle[0][1].max(triangle[1][1]).max(triangle[2][1]);
+                let gap_x = (min_x - tri_max_x).max(tri_min_x - max_x);
+                let gap_z = (min_z - tri_max_z).max(tri_min_z - max_z);
+                if gap_x.max(gap_z) > clearance {
+                    continue;
+                }
+                let distance = polygon_triangle_distance(&footprint, triangle);
+                closest = closest.min(distance);
+                if distance <= 1e-9 {
+                    overlap_range = Some(match overlap_range {
+                        Some((start, end)) => (start.min(sa), end.max(sb)),
+                        None => (sa, sb),
+                    });
+                } else if distance < clearance {
+                    close_range = Some(match close_range {
+                        Some((start, end)) => (start.min(sa), end.max(sb)),
+                        None => (sa, sb),
+                    });
+                }
+            }
+        }
+        if let Some((start, end)) = overlap_range {
+            problems.push(format!(
+                "grandstand `{}` footprint overlaps the track ribbon over s = {start:.2}–{end:.2} m (needs {clearance:.1} m clearance from the tarmac edge)",
+                anchor.label
+            ));
+        } else if let Some((start, end)) = close_range {
+            problems.push(format!(
+                "grandstand `{}` footprint comes within {closest:.2} m of the track ribbon near s = {start:.2}–{end:.2} m (needs {clearance:.1} m clearance from the tarmac edge)",
+                anchor.label
+            ));
         }
     }
 
@@ -3172,6 +3323,106 @@ fn overlap_on_lap(a: &Zone, b: &Zone, length_m: f64) -> Option<(f64, f64)> {
         }
     }
     None
+}
+
+/// Plan-view distance from a convex quad to a triangle, metres: zero when they
+/// overlap or touch, otherwise the closest edge-to-edge distance.
+fn polygon_triangle_distance(quad: &[[f64; 2]; 4], triangle: &[[f64; 2]; 3]) -> f64 {
+    if convex_polygons_overlap(quad, triangle) {
+        return 0.0;
+    }
+    let mut best = f64::INFINITY;
+    for corner in 0..quad.len() {
+        let a = quad[corner];
+        let b = quad[(corner + 1) % quad.len()];
+        for side in 0..triangle.len() {
+            let c = triangle[side];
+            let d = triangle[(side + 1) % triangle.len()];
+            best = best.min(segment_segment_distance(a, b, c, d));
+        }
+    }
+    best
+}
+
+/// Separating-axis test for two convex plan-view polygons; touching counts as
+/// overlapping.
+fn convex_polygons_overlap(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
+    for polygon in [a, b] {
+        let count = polygon.len();
+        for index in 0..count {
+            let p = polygon[index];
+            let q = polygon[(index + 1) % count];
+            let normal = [-(q[1] - p[1]), q[0] - p[0]];
+            let mut a_min = f64::INFINITY;
+            let mut a_max = f64::NEG_INFINITY;
+            for point in a {
+                let projection = point[0] * normal[0] + point[1] * normal[1];
+                a_min = a_min.min(projection);
+                a_max = a_max.max(projection);
+            }
+            let mut b_min = f64::INFINITY;
+            let mut b_max = f64::NEG_INFINITY;
+            for point in b {
+                let projection = point[0] * normal[0] + point[1] * normal[1];
+                b_min = b_min.min(projection);
+                b_max = b_max.max(projection);
+            }
+            if a_max < b_min || b_max < a_min {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn cross_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn on_segment_bounds(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
+    let slack = 1e-9;
+    point[0] >= a[0].min(b[0]) - slack
+        && point[0] <= a[0].max(b[0]) + slack
+        && point[1] >= a[1].min(b[1]) - slack
+        && point[1] <= a[1].max(b[1]) + slack
+}
+
+fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let o1 = cross_2d(a, b, c);
+    let o2 = cross_2d(a, b, d);
+    let o3 = cross_2d(c, d, a);
+    let o4 = cross_2d(c, d, b);
+    if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0))
+        && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))
+    {
+        return true;
+    }
+    let slack = 1e-9;
+    (o1.abs() <= slack && on_segment_bounds(c, a, b))
+        || (o2.abs() <= slack && on_segment_bounds(d, a, b))
+        || (o3.abs() <= slack && on_segment_bounds(a, c, d))
+        || (o4.abs() <= slack && on_segment_bounds(b, c, d))
+}
+
+fn point_segment_distance(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dz = b[1] - a[1];
+    let length_squared = dx * dx + dz * dz;
+    if length_squared <= 0.0 {
+        return (point[0] - a[0]).hypot(point[1] - a[1]);
+    }
+    let t = (((point[0] - a[0]) * dx + (point[1] - a[1]) * dz) / length_squared).clamp(0.0, 1.0);
+    (point[0] - (a[0] + dx * t)).hypot(point[1] - (a[1] + dz * t))
+}
+
+fn segment_segment_distance(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
+    if segments_intersect(a, b, c, d) {
+        return 0.0;
+    }
+    point_segment_distance(a, c, d)
+        .min(point_segment_distance(b, c, d))
+        .min(point_segment_distance(c, a, b))
+        .min(point_segment_distance(d, a, b))
 }
 
 fn zone_intervals(start_s_m: f64, end_s_m: f64, length_m: f64) -> Vec<(f64, f64)> {

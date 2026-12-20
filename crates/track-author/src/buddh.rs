@@ -378,7 +378,7 @@ const SCENERY: &[(SceneryKind, &str, f64, f64)] = &[
     ),
     (SceneryKind::Grandstand, "t1_grandstand", 305.0, 24.0),
     (SceneryKind::Grandstand, "t2_grandstand", 470.0, -28.0),
-    (SceneryKind::Grandstand, "t3_grandstand", 700.0, -28.0),
+    (SceneryKind::Grandstand, "t3_grandstand", 700.0, 28.0),
     (
         SceneryKind::Grandstand,
         "back_straight_grandstand",
@@ -407,7 +407,7 @@ const SCENERY: &[(SceneryKind, &str, f64, f64)] = &[
     (SceneryKind::Grandstand, "t4_grandstand", 1950.0, 30.0),
     (SceneryKind::TreeCluster, "t5_park_1", 2540.0, -32.0),
     (SceneryKind::TreeCluster, "t6_park_1", 2690.0, 30.0),
-    (SceneryKind::Grandstand, "t8_grandstand", 2950.0, -28.0),
+    (SceneryKind::Grandstand, "t8_grandstand", 2950.0, -24.0),
     (
         SceneryKind::Grandstand,
         "banked_grandstand_1",
