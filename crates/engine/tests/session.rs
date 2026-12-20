@@ -693,3 +693,87 @@ fn advanced_session_shifts_eight_gears_and_reverses_with_throttle() {
     session.tick(up);
     assert_eq!(session.snapshot().gear, 1, "second upshift selects first");
 }
+
+fn monaco() -> TrackGeometry {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/tracks/monaco.json");
+    let pack = TrackPack::load(&path).expect("the shipped Monaco pack loads and validates");
+    TrackGeometry::new(pack)
+}
+
+#[test]
+fn monaco_straight_mode_zones_are_empty_so_active_aero_never_opens() {
+    let track = monaco();
+    assert!(
+        track.pack().straight_mode_zones.is_empty(),
+        "Monaco ships with Straight Mode disabled"
+    );
+    for step in 0..=100 {
+        let s_m = track.length_m() * step as f64 / 100.0;
+        assert!(!track.in_straight_zone(s_m), "s = {s_m:.1} m");
+    }
+
+    for preset in [Preset::Beginner, Preset::Advanced] {
+        let mut session = Session::new(
+            track.clone(),
+            SessionConfig {
+                preset,
+                calibration: SteeringCalibration::X,
+                substeps: 4,
+                seed: SEED,
+            },
+        );
+        let throttle = ActionState::default().with(ActionState::THROTTLE, true);
+        for tick in 0..2000u32 {
+            // Hammer the Active Aero toggle while on full throttle down the
+            // start/finish straight; the mode must stay Corner throughout.
+            let actions = if tick % 40 == 5 {
+                throttle.with(ActionState::AERO_TOGGLE, true)
+            } else {
+                throttle
+            };
+            session.tick(actions);
+            let snapshot = session.snapshot();
+            assert_eq!(
+                snapshot.aero_mode,
+                AeroMode::Corner,
+                "{preset:?} opened Active Aero at tick {tick} (s = {:.1} m)",
+                snapshot.s_m
+            );
+        }
+        assert!(
+            session.snapshot().speed_kmh > 50.0,
+            "the car should be moving"
+        );
+    }
+}
+
+#[test]
+fn monaco_input_logs_round_trip_through_the_canonical_format() {
+    let log = InputLog {
+        preset: Preset::Advanced,
+        calibration: SteeringCalibration::X,
+        substeps: 4,
+        seed: SEED,
+        track: TrackId::Monaco,
+        actions: vec![
+            ActionState::default().with(ActionState::THROTTLE, true),
+            ActionState::default().with(ActionState::AERO_TOGGLE, true),
+        ],
+    };
+    let bytes = log.to_bytes();
+    let decoded = InputLog::from_bytes(&bytes).expect("Monaco log decodes");
+    assert_eq!(decoded, log);
+    assert_eq!(decoded.track, TrackId::Monaco);
+    assert_eq!(TrackId::Monaco.as_u8(), 2);
+    assert_eq!(TrackId::from_u8(2), Some(TrackId::Monaco));
+    assert_eq!(TrackId::Monaco.label(), "monaco");
+    assert_eq!(TrackId::Monaco.display_name(), "Monaco");
+    assert_eq!(TrackId::Monaco.pack_file(), Some("monaco.json"));
+
+    // A Monaco session replays to the same state hash and stays on Corner Mode.
+    let track = monaco();
+    let first = replay_session(&track, &log);
+    let second = replay_session(&track, &log);
+    assert_eq!(first, second);
+    assert_eq!(first.ticks, log.actions.len() as u64);
+}

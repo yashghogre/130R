@@ -1,10 +1,11 @@
-# 3D view: renderer, Kitty presenter, Monza scene, cameras and doctor
+# 3D view: renderer, Kitty presenter, circuit scenes, cameras and doctor
 
-The 3D view streams GPU-rendered frames of Monza into Ghostty 1.4+ or kitty.
-The same code runs everywhere else in **Textmode**. Both paths drive the same
-fixed 500 Hz simulation and produce the same session input log. Decision
-record: [ADR 0001](adr/0001-kitty-graphics-3d-primary.md); transport and
-resolution evidence: [Spike 1](spikes/spike-01-frame-pipeline.md).
+The 3D view streams GPU-rendered frames of the selected circuit (Monza or
+Monaco) into Ghostty 1.4+ or kitty. The same code runs everywhere else in
+**Textmode**. Both paths drive the same fixed 500 Hz simulation and produce
+the same session input log. Decision record:
+[ADR 0001](adr/0001-kitty-graphics-3d-primary.md); transport and resolution
+evidence: [Spike 1](spikes/spike-01-frame-pipeline.md).
 
 ## Display selection
 
@@ -78,16 +79,35 @@ session starts (inside the menu's raw-mode terminal guard):
   marker colour. Flap angle eases between Corner Mode and Straight Mode.
   Roughly 2.5k triangles per car. Team liveries come from 10 fictional colour
   sets; the player's car carries a bright yellow marker.
-- **Monza scenery from the track pack** (`scenery.rs`): road ribbon with
-  elevation, white edge lines, checkered start/finish band, sector lines,
-  grid marks, red/white kerbs, run-off (asphalt, gravel, grass), pit wall,
-  concrete walls, guardrails and tyre barriers with sponsor bands, pit lane
-  ribbon with edge lines and 20 painted pit boxes, start gantry with five red
-  lamps, 8 grandstands (stepped tiers, spectator blocks, cantilever roof),
-  pit building with 20 garage bays facing the pit lane, tree clusters, park
-  trees scattered away from the circuit, marshal posts with flags, two big
-  screens, fictional trackside boards and a 96×96-cell terrain skirt with
-  rolling hills and distant ridges.
+- **Circuit scenery from any track pack** (`scenery.rs`): the mesh is built
+  from the loaded pack, not per circuit: road ribbon with elevation, white
+  edge lines, checkered start/finish band, sector lines, grid marks, red/white
+  kerbs, run-off (asphalt, gravel, grass), pit walls, concrete walls,
+  guardrails and tyre barriers with sponsor bands, pit lane ribbon with edge
+  lines and 20 painted pit boxes (drawn as an open path from entry to exit),
+  start gantry with five red lamps, grandstands (stepped tiers, spectator
+  blocks, cantilever roof), pit building with 20 garage bays facing the pit
+  lane, tree clusters, park trees scattered away from the circuit, marshal
+  posts with flags, big screens, fictional trackside boards (kept off the
+  harbour side), and a terrain skirt with rolling hills and distant ridges.
+  - **Tunnels** (`features.tunnels`): enclosed side walls, a ceiling with
+    warm strip lights, a covered deck above and portal frames at both mouths.
+    Monaco's `portier_gallery` and `monaco_tunnel` use this path.
+  - **Harbour** (`scenery_anchors` kind `harbour`): a blue water basin with
+    rippled bands, stone quay walls and caps, moored white yachts with
+    coloured waterline stripes, two-deck superstructures and tall masts, a
+    lowered seabed and stone-and-garden ground around it.
+  - **Landmarks** (`scenery_anchors` kind `landmark`): an ornate multi-storey
+    building with a stone plaza, window rows on front and side walls, a
+    columned portico, cornice and mansard roof (Monaco's Casino Square).
+  - **Terrain**: large parkland circuits get the 1400 m, 96×96-cell rolling
+    hills; compact street circuits (packs with a harbour) get a tighter,
+    finer 480 m, 192×192-cell skirt with gentler ground undulation and muted
+    stone-and-garden colour so hillsides do not bury quays or landmarks.
+  - **Handedness**: x is east, y up and z north, so facing north (+z) puts
+    east (+x) on the right. `look_at` and the camera pose compute screen right
+    as `up × forward` (a previous `forward × up` mirrored the scene
+    left-to-right; the Monza gallery samples were regenerated after the fix).
 - **Shading** (`render/mod.rs` WGSL): sky gradient with sun glow and cloud
   bands, directional sunlight + hemispheric ambient, 3×3 PCF shadow map,
   a specular/fresnel highlight on car paint, distance fog, and wet mode
@@ -127,12 +147,22 @@ cargo run --release -p cli -- gallery --out docs/screenshots/3d-view
 # optional: --width 960 --height 540 (default 960×540)
 ```
 
-Writes 10 scripted 960×540 PNG frames with no terminal: Monza main straight
-(Chase, T-cam, Cockpit), Variante del Rettifilo, Curva Grande in Straight Mode,
-Parabolica, car close-up in Corner and Straight Mode, a 20-car grid pack with
-the player's car marked, and a Heavy rain variant. Committed samples live in
-[`docs/screenshots/3d-view/`](screenshots/3d-view/). They are visual review
-aids, not pass/fail tests.
+Writes 22 scripted 960×540 PNG frames with no terminal. Monza (01–10): main
+straight (Chase, T-cam, Cockpit), Variante del Rettifilo, Curva Grande in
+Straight Mode, Parabolica, car close-up in Corner and Straight Mode, a 20-car
+grid pack with the player's car marked, and a Heavy rain variant. Monaco
+(11–22): the harbour straight in Chase, T-cam and Cockpit (harbour basin,
+yachts, pit wall), Casino Square, the Grand Hotel hairpin, tunnel entry,
+tunnel interior in Cockpit, tunnel exit in T-cam, the Nouvelle Chicane, the
+Swimming Pool section, La Rascasse and a Heavy rain uphill variant. Committed
+samples live in [`docs/screenshots/3d-view/`](screenshots/3d-view/). They are
+visual review aids, not pass/fail tests.
+
+The Time Trial circuit picker (Monza or Monaco) chooses which pack the
+session and the 3D view use; both circuits are also covered by the gallery
+and by the PTY 3D view tests. Textmode draws the same packs generically: the
+map is the centreline ribbon from the pack, with the start/finish gate, the
+two sector gates and tunnel spans recoloured blue-grey.
 
 ## Frame measurements in real terminals
 
@@ -190,15 +220,17 @@ is frames presented ÷ wall seconds.
   end to end; only the framing has unit tests. They are best effort.
 - Linux/Vulkan and Windows were not run. Windows starts on Textmode because
   local-media and probe code paths are Unix-gated.
-- Heavy rain, the 20-car pack in motion, and the other four circuits are
-  represented only in the gallery/offscreen renders; the live session is the
-  Monza Dry Time Trial.
+- Heavy rain, the 20-car pack in motion, and circuits other than Monza are
+  represented only in the gallery/offscreen renders or short PTY framing
+  tests; the long live measurement runs are the Monza Dry Time Trial. Monaco
+  was rendered and tested at 960×540 in the gallery and in a PTY 3D view test,
+  but its live frame timing in a real terminal was not benchmarked.
 
 ## Diagnostic environment variables
 
 | Variable | Purpose |
 | --- | --- |
-| `130R_AUTOSTART=1` | Skip the menu and Player profile and start the Monza Time Trial directly (used for real-terminal measurements). |
+| `130R_AUTOSTART=1` | Skip the menu and Player profile and start the Monza Time Trial directly (used for real-terminal measurements); add `130R_CIRCUIT=monaco` to start Monaco instead. |
 | `130R_BENCH_FRAMES=<n>` | Leave the 3D view cleanly after presenting `n` frames. |
 | `130R_FRAME_STATS=<file>` | On exit, write adapter, transport, frame count, work p50/p95/max, start/end tier and tier changes. |
 | `130R_TRANSPORT=shm\|tmpfile\|inline` | Force one frame medium instead of the preference ladder. |

@@ -1,10 +1,13 @@
 //! Screenshot gallery: renders scripted 3D scenes offscreen to PNG files with
 //! no terminal and no GPU window, so the player and the agent can review the
-//! real 3D graphics and catch visual regressions.
+//! real 3D graphics and catch visual regressions. Scenes cover every shipped
+//! circuit (Monza and Monaco), each camera, Dry and Heavy rain, car close-ups,
+//! pack racing, Active Aero states and Monaco's tunnel, harbour and landmarks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use engine::TrackId;
 use engine::profile::Camera;
 use engine::track::TrackGeometry;
 
@@ -12,9 +15,9 @@ use crate::render::camera::{CameraPose, CameraRig, CarPose};
 use crate::render::car::{CarMesh, CarVisual, INSTANCES_PER_CAR, push_car_instances, team_palette};
 use crate::render::math::Vec3;
 use crate::render::png::encode_png;
-use crate::render::scenery::{build_monza, elevation_at};
+use crate::render::scenery::{build_scenery, elevation_at};
 use crate::render::{FrameParams, Instance, Renderer};
-use crate::session_ui::load_monza;
+use crate::session_ui::load_track;
 
 /// Default gallery frame size: the default 3D view resolution tier.
 pub const DEFAULT_WIDTH: u32 = 960;
@@ -34,6 +37,7 @@ const WET_FOG_DENSITY: f32 = 0.0022;
 /// One scripted scene in the gallery.
 struct Scene<'a> {
     file: &'a str,
+    circuit: TrackId,
     s_m: f64,
     lateral_m: f64,
     camera: Camera,
@@ -44,108 +48,253 @@ struct Scene<'a> {
     grid_player: Option<usize>,
 }
 
+// One literal constructor per scene keeps the scene table readable; a
+// builder struct would only add noise for ten entries.
+#[allow(clippy::too_many_arguments)]
+fn monza_scene(
+    file: &'static str,
+    s_m: f64,
+    lateral_m: f64,
+    camera: Camera,
+    straight_mode: bool,
+    wet: bool,
+    speed_kmh: f64,
+    grid_player: Option<usize>,
+) -> Scene<'static> {
+    Scene {
+        file,
+        circuit: TrackId::Monza,
+        s_m,
+        lateral_m,
+        camera,
+        straight_mode,
+        wet,
+        speed_kmh,
+        grid_player,
+    }
+}
+
+fn monaco_scene(
+    file: &'static str,
+    s_m: f64,
+    lateral_m: f64,
+    camera: Camera,
+    wet: bool,
+    speed_kmh: f64,
+) -> Scene<'static> {
+    Scene {
+        file,
+        circuit: TrackId::Monaco,
+        s_m,
+        lateral_m,
+        camera,
+        straight_mode: false,
+        wet,
+        speed_kmh,
+        grid_player: None,
+    }
+}
+
 fn scenes() -> Vec<Scene<'static>> {
     vec![
-        Scene {
-            file: "01-monza-main-straight-chase.png",
-            s_m: 300.0,
-            lateral_m: -1.6,
-            camera: Camera::Chase,
-            straight_mode: false,
-            wet: false,
-            speed_kmh: 232.0,
-            grid_player: None,
-        },
-        Scene {
-            file: "02-monza-main-straight-tcam.png",
-            s_m: 300.0,
-            lateral_m: -1.6,
-            camera: Camera::Tcam,
-            straight_mode: false,
-            wet: false,
-            speed_kmh: 232.0,
-            grid_player: None,
-        },
-        Scene {
-            file: "03-monza-main-straight-cockpit.png",
-            s_m: 300.0,
-            lateral_m: -1.6,
-            camera: Camera::Cockpit,
-            straight_mode: false,
-            wet: false,
-            speed_kmh: 232.0,
-            grid_player: None,
-        },
-        Scene {
-            file: "04-monza-chicane-chase.png",
-            s_m: 628.0,
-            lateral_m: 2.2,
-            camera: Camera::Chase,
-            straight_mode: false,
-            wet: false,
-            speed_kmh: 92.0,
-            grid_player: None,
-        },
-        Scene {
-            file: "05-monza-curva-grande-chase.png",
-            s_m: 1120.0,
-            lateral_m: -1.0,
-            camera: Camera::Chase,
-            straight_mode: true,
-            wet: false,
-            speed_kmh: 190.0,
-            grid_player: None,
-        },
-        Scene {
-            file: "06-monza-parabolica-chase.png",
-            s_m: 4890.0,
-            lateral_m: 2.5,
-            camera: Camera::Chase,
-            straight_mode: false,
-            wet: false,
-            speed_kmh: 118.0,
-            grid_player: None,
-        },
-        Scene {
-            file: "07-car-close-up.png",
-            s_m: 60.0,
-            lateral_m: -2.0,
-            camera: Camera::Chase,
-            straight_mode: false,
-            wet: false,
-            speed_kmh: 0.0,
-            grid_player: None,
-        },
-        Scene {
-            file: "08-car-close-up-straight-mode.png",
-            s_m: 60.0,
-            lateral_m: -2.0,
-            camera: Camera::Chase,
-            straight_mode: true,
-            wet: false,
-            speed_kmh: 0.0,
-            grid_player: None,
-        },
-        Scene {
-            file: "09-pack-grid-chase.png",
-            s_m: 0.0,
-            lateral_m: 0.0,
-            camera: Camera::Chase,
-            straight_mode: false,
-            wet: false,
-            speed_kmh: 0.0,
-            grid_player: Some(11),
-        },
-        Scene {
-            file: "10-monza-heavy-rain-chase.png",
-            s_m: 300.0,
-            lateral_m: -1.6,
-            camera: Camera::Chase,
-            straight_mode: false,
-            wet: true,
-            speed_kmh: 182.0,
-            grid_player: None,
-        },
+        monza_scene(
+            "01-monza-main-straight-chase.png",
+            300.0,
+            -1.6,
+            Camera::Chase,
+            false,
+            false,
+            232.0,
+            None,
+        ),
+        monza_scene(
+            "02-monza-main-straight-tcam.png",
+            300.0,
+            -1.6,
+            Camera::Tcam,
+            false,
+            false,
+            232.0,
+            None,
+        ),
+        monza_scene(
+            "03-monza-main-straight-cockpit.png",
+            300.0,
+            -1.6,
+            Camera::Cockpit,
+            false,
+            false,
+            232.0,
+            None,
+        ),
+        monza_scene(
+            "04-monza-chicane-chase.png",
+            628.0,
+            2.2,
+            Camera::Chase,
+            false,
+            false,
+            92.0,
+            None,
+        ),
+        monza_scene(
+            "05-monza-curva-grande-chase.png",
+            1120.0,
+            -1.0,
+            Camera::Chase,
+            true,
+            false,
+            190.0,
+            None,
+        ),
+        monza_scene(
+            "06-monza-parabolica-chase.png",
+            4890.0,
+            2.5,
+            Camera::Chase,
+            false,
+            false,
+            118.0,
+            None,
+        ),
+        monza_scene(
+            "07-car-close-up.png",
+            60.0,
+            -2.0,
+            Camera::Chase,
+            false,
+            false,
+            0.0,
+            None,
+        ),
+        monza_scene(
+            "08-car-close-up-straight-mode.png",
+            60.0,
+            -2.0,
+            Camera::Chase,
+            true,
+            false,
+            0.0,
+            None,
+        ),
+        monza_scene(
+            "09-pack-grid-chase.png",
+            0.0,
+            0.0,
+            Camera::Chase,
+            false,
+            false,
+            0.0,
+            Some(11),
+        ),
+        monza_scene(
+            "10-monza-heavy-rain-chase.png",
+            300.0,
+            -1.6,
+            Camera::Chase,
+            false,
+            true,
+            182.0,
+            None,
+        ),
+        // Monaco: each camera along the harbour straight, then the signature
+        // sections (Casino Square, hairpin, tunnel, chicane, pool, Rascasse).
+        monaco_scene(
+            "11-monaco-harbour-chase.png",
+            105.0,
+            -1.8,
+            Camera::Chase,
+            false,
+            185.0,
+        ),
+        monaco_scene(
+            "12-monaco-harbour-tcam.png",
+            105.0,
+            -1.8,
+            Camera::Tcam,
+            false,
+            185.0,
+        ),
+        monaco_scene(
+            "13-monaco-harbour-cockpit.png",
+            105.0,
+            -1.8,
+            Camera::Cockpit,
+            false,
+            185.0,
+        ),
+        monaco_scene(
+            "14-monaco-casino-square-chase.png",
+            835.0,
+            1.0,
+            Camera::Chase,
+            false,
+            95.0,
+        ),
+        monaco_scene(
+            "15-monaco-hairpin-chase.png",
+            1225.0,
+            -1.0,
+            Camera::Chase,
+            false,
+            55.0,
+        ),
+        monaco_scene(
+            "16-monaco-tunnel-entry-chase.png",
+            1545.0,
+            0.0,
+            Camera::Chase,
+            false,
+            225.0,
+        ),
+        monaco_scene(
+            "17-monaco-tunnel-cockpit.png",
+            1700.0,
+            0.5,
+            Camera::Cockpit,
+            false,
+            240.0,
+        ),
+        monaco_scene(
+            "18-monaco-tunnel-exit-tcam.png",
+            1870.0,
+            0.0,
+            Camera::Tcam,
+            false,
+            250.0,
+        ),
+        monaco_scene(
+            "19-monaco-nouvelle-chicane-chase.png",
+            2075.0,
+            1.5,
+            Camera::Chase,
+            false,
+            100.0,
+        ),
+        monaco_scene(
+            "20-monaco-piscine-chase.png",
+            2545.0,
+            -1.0,
+            Camera::Chase,
+            false,
+            110.0,
+        ),
+        monaco_scene(
+            "21-monaco-rascasse-chase.png",
+            2880.0,
+            1.0,
+            Camera::Chase,
+            false,
+            75.0,
+        ),
+        monaco_scene(
+            "22-monaco-heavy-rain-chase.png",
+            300.0,
+            1.0,
+            Camera::Chase,
+            true,
+            140.0,
+        ),
     ]
 }
 
@@ -221,10 +370,7 @@ fn close_up_camera(pose: &CarPose, aspect: f32) -> CameraPose {
 
 /// Renders every gallery scene into `out_dir` at `width`×`height`.
 pub fn render_gallery(out_dir: &Path, width: u32, height: u32) -> Result<Vec<PathBuf>, String> {
-    let track = load_monza()?;
-    let world = build_monza(&track);
     let car_mesh = CarMesh::build();
-    let mut renderer = Renderer::new(width, height, &world, &car_mesh)?;
     fs::create_dir_all(out_dir).map_err(|err| {
         format!(
             "could not create gallery directory {}: {err}",
@@ -233,52 +379,66 @@ pub fn render_gallery(out_dir: &Path, width: u32, height: u32) -> Result<Vec<Pat
     })?;
 
     let aspect = width as f32 / height as f32;
+    let all_scenes = scenes();
     let mut written = Vec::new();
     let mut pixels: Vec<u8> = Vec::new();
-    for (index, scene) in scenes().into_iter().enumerate() {
-        let (instances, camera, focus) = match scene.grid_player {
-            Some(player_slot) => {
-                let pack = grid_pack(&track, player_slot);
-                let pose = pack_player_pose(&track, player_slot);
-                let rig = CameraRig::new(Camera::Chase);
-                let camera = rig.pose_now(&pose, 0.0, aspect);
-                let mut instances = vec![Instance::default()];
-                for (_, visual, _) in &pack {
-                    push_car_instances(&mut instances, &car_mesh, visual);
+    for circuit in [TrackId::Monza, TrackId::Monaco] {
+        let circuit_scenes: Vec<(usize, &Scene<'_>)> = all_scenes
+            .iter()
+            .enumerate()
+            .filter(|(_, scene)| scene.circuit == circuit)
+            .collect();
+        if circuit_scenes.is_empty() {
+            continue;
+        }
+        let track = load_track(circuit)?;
+        let world = build_scenery(&track);
+        let mut renderer = Renderer::new(width, height, &world, &car_mesh)?;
+        for (index, scene) in circuit_scenes {
+            let (instances, camera, focus) = match scene.grid_player {
+                Some(player_slot) => {
+                    let pack = grid_pack(&track, player_slot);
+                    let pose = pack_player_pose(&track, player_slot);
+                    let rig = CameraRig::new(Camera::Chase);
+                    let camera = rig.pose_now(&pose, 0.0, aspect);
+                    let mut instances = vec![Instance::default()];
+                    for (_, visual, _) in &pack {
+                        push_car_instances(&mut instances, &car_mesh, visual);
+                    }
+                    debug_assert_eq!(instances.len(), 1 + pack.len() * INSTANCES_PER_CAR);
+                    (instances, camera, pose.position)
                 }
-                debug_assert_eq!(instances.len(), 1 + pack.len() * INSTANCES_PER_CAR);
-                (instances, camera, pose.position)
-            }
-            None => {
-                let pose = pose_on_track(&track, scene.s_m, scene.lateral_m);
-                let palette = team_palette(0, true);
-                let visual = visual_from_pose(&pose, palette, scene.straight_mode, 1.15);
-                let mut instances = vec![Instance::default()];
-                push_car_instances(&mut instances, &car_mesh, &visual);
-                let speed_mps = (scene.speed_kmh / 3.6) as f32;
-                let camera = if scene.file.contains("close-up") {
-                    close_up_camera(&pose, aspect)
-                } else {
-                    let rig = CameraRig::new(scene.camera);
-                    rig.pose_now(&pose, speed_mps, aspect)
-                };
-                (instances, camera, pose.position)
-            }
-        };
-        let params = scene_params(
-            &camera,
-            &instances,
-            (instances.len() - 1) / INSTANCES_PER_CAR,
-            focus,
-            scene.wet,
-            index as f32 * 0.5,
-        );
-        renderer.render_sync(&params, &mut pixels)?;
-        let png = encode_png(width, height, &pixels)?;
-        let path = out_dir.join(scene.file);
-        fs::write(&path, png)
-            .map_err(|err| format!("could not write {}: {err}", path.display()))?;
-        written.push(path);
+                None => {
+                    let pose = pose_on_track(&track, scene.s_m, scene.lateral_m);
+                    let palette = team_palette(0, true);
+                    let visual = visual_from_pose(&pose, palette, scene.straight_mode, 1.15);
+                    let mut instances = vec![Instance::default()];
+                    push_car_instances(&mut instances, &car_mesh, &visual);
+                    let speed_mps = (scene.speed_kmh / 3.6) as f32;
+                    let camera = if scene.file.contains("close-up") {
+                        close_up_camera(&pose, aspect)
+                    } else {
+                        let rig = CameraRig::new(scene.camera);
+                        rig.pose_now(&pose, speed_mps, aspect)
+                    };
+                    (instances, camera, pose.position)
+                }
+            };
+            let params = scene_params(
+                &camera,
+                &instances,
+                (instances.len() - 1) / INSTANCES_PER_CAR,
+                focus,
+                scene.wet,
+                index as f32 * 0.5,
+            );
+            renderer.render_sync(&params, &mut pixels)?;
+            let png = encode_png(width, height, &pixels)?;
+            let path = out_dir.join(scene.file);
+            fs::write(&path, png)
+                .map_err(|err| format!("could not write {}: {err}", path.display()))?;
+            written.push(path);
+        }
     }
     Ok(written)
 }
@@ -289,7 +449,7 @@ fn pack_player_pose(track: &TrackGeometry, player_slot: usize) -> CarPose {
     pose_on_track(track, slot.s_m, slot.lateral_m)
 }
 
-/// Places all 20 cars on the Monza grid; the player's car uses team 0 and the
+/// Places all 20 cars on the track grid; the player's car uses team 0 and the
 /// bright marker colour, the other 19 use the other fictional team liveries.
 fn grid_pack(track: &TrackGeometry, player_slot: usize) -> Vec<(CarPose, CarVisual, usize)> {
     let pack = track.pack();
@@ -309,14 +469,26 @@ fn grid_pack(track: &TrackGeometry, player_slot: usize) -> Vec<(CarPose, CarVisu
 
 #[cfg(test)]
 mod tests {
-    use super::{close_up_camera, pose_on_track, render_gallery};
+    use super::{close_up_camera, pose_on_track, render_gallery, scenes};
     use crate::render::camera::CameraRig;
+    use engine::TrackId;
     use engine::profile::Camera;
     use engine::track::{TrackGeometry, TrackPack};
 
+    fn load(circuit: &str) -> TrackGeometry {
+        let path = format!(
+            "{}/../../data/tracks/{circuit}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        TrackGeometry::new(TrackPack::load(std::path::Path::new(&path)).expect("pack"))
+    }
+
     fn monza() -> TrackGeometry {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/tracks/monza.json");
-        TrackGeometry::new(TrackPack::load(std::path::Path::new(path)).expect("Monza pack"))
+        load("monza")
+    }
+
+    fn monaco() -> TrackGeometry {
+        load("monaco")
     }
 
     #[test]
@@ -333,6 +505,57 @@ mod tests {
         let forward = pose.forward();
         assert!((forward.x - frame.tangent_x as f32).abs() < 1e-3);
         assert!((forward.z - frame.tangent_z as f32).abs() < 1e-3);
+    }
+
+    #[test]
+    fn monaco_gallery_poses_follow_elevation_and_tunnel() {
+        let track = monaco();
+        let low = pose_on_track(&track, 60.0, -1.5);
+        let high = pose_on_track(&track, 897.0, 0.0);
+        let tunnel = pose_on_track(&track, 1700.0, 0.5);
+        assert!(low.position.y < 2.0, "harbour elevation {}", low.position.y);
+        assert!(
+            (high.position.y - 42.0).abs() < 3.0,
+            "Casino Square elevation {}",
+            high.position.y
+        );
+        assert!(tunnel.position.y > 5.0 && tunnel.position.y < 14.0);
+        let frame = track.frame(1700.0);
+        let expected_x = frame.x + frame.left_x * 0.5;
+        assert!((tunnel.position.x - expected_x as f32).abs() < 1e-3);
+        let tunnel_span = &track.pack().features.tunnels[1];
+        assert!(1700.0 > tunnel_span.start_s_m && 1700.0 < tunnel_span.end_s_m);
+    }
+
+    #[test]
+    fn gallery_scenes_cover_both_circuits_and_every_camera() {
+        let list = scenes();
+        let mut files = std::collections::BTreeSet::new();
+        for scene in &list {
+            assert!(
+                files.insert(scene.file),
+                "duplicate gallery file {}",
+                scene.file
+            );
+            assert!(!scene.file.contains("monaco") || !scene.straight_mode);
+        }
+        for circuit in [TrackId::Monza, TrackId::Monaco] {
+            for camera in Camera::ALL {
+                assert!(
+                    list.iter()
+                        .any(|scene| scene.circuit == circuit && scene.camera == camera),
+                    "{circuit:?} gallery is missing {camera:?}"
+                );
+            }
+        }
+        let monaco_files: Vec<&str> = list
+            .iter()
+            .filter(|scene| scene.circuit == TrackId::Monaco)
+            .map(|scene| scene.file)
+            .collect();
+        assert!(monaco_files.iter().any(|file| file.contains("tunnel")));
+        assert!(monaco_files.iter().any(|file| file.contains("harbour")));
+        assert!(monaco_files.iter().any(|file| file.contains("casino")));
     }
 
     #[test]

@@ -37,11 +37,23 @@ fn round_to(value: f64, decimals: i32) -> f64 {
     if rounded == 0.0 { 0.0 } else { rounded }
 }
 
-/// Computes the racing line offsets and speed profile for `centerline`.
+/// Computes the racing line offsets and speed profile for `centerline` with
+/// the default top-speed cap (the longest straight at Monza).
 pub fn compute(
     centerline: &Centerline,
     samples: &CenterlineSamples,
     width: &WidthProfile,
+) -> RacingLine {
+    compute_with_top_speed(centerline, samples, width, TOP_SPEED_KMH)
+}
+
+/// Computes the racing line offsets and speed profile with an explicit
+/// top-speed cap in km/h (for example a lower cap at street circuits).
+pub fn compute_with_top_speed(
+    centerline: &Centerline,
+    samples: &CenterlineSamples,
+    width: &WidthProfile,
+    top_speed_kmh: f64,
 ) -> RacingLine {
     let points = &centerline.points;
     let frames = samples.frames();
@@ -126,7 +138,7 @@ pub fn compute(
         smoothed_curvature.push(sum / window as f64);
     }
 
-    let top_speed_mps = TOP_SPEED_KMH / 3.6;
+    let top_speed_mps = top_speed_kmh / 3.6;
     let mut speed_mps: Vec<f64> = smoothed_curvature
         .iter()
         .map(|&value| {
@@ -182,7 +194,7 @@ pub fn compute(
             max_lateral_accel_mps2: MAX_LATERAL_ACCEL_MPS2,
             max_braking_decel_mps2: MAX_BRAKING_DECEL_MPS2,
             max_accel_mps2: MAX_ACCEL_MPS2,
-            top_speed_kmh: TOP_SPEED_KMH,
+            top_speed_kmh,
             estimated_lap_time_s: round_to(lap_time_s, 2),
         },
     }

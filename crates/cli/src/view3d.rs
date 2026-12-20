@@ -29,7 +29,7 @@ use crate::render::car::{
     CarMesh, CarVisual, INSTANCES_PER_CAR, WHEEL_RADIUS_M, push_car_instances, team_palette,
 };
 use crate::render::math::Vec3;
-use crate::render::scenery::{build_monza, elevation_at};
+use crate::render::scenery::{build_scenery, elevation_at};
 use crate::render::{FrameParams, Instance, Renderer};
 use crate::session_ui::{self, PauseState, SessionOutcome, View};
 use crate::textmode::{INK_ACCENT, INK_DIM};
@@ -156,19 +156,21 @@ pub fn presenter_config(capability: &Capability) -> PresenterConfig {
 /// Runs the 3D view session. Any setup failure or refused transport becomes
 /// `FallbackToTextmode`; terminal I/O errors surface through Textmode.
 pub fn run(
+    track_id: TrackId,
     track: &TrackGeometry,
     config: SessionConfig,
     bindings: &Bindings,
     capability: &Capability,
     settings: &Settings,
 ) -> View3dOutcome {
-    match run_inner(track, config, bindings, capability, settings) {
+    match run_inner(track_id, track, config, bindings, capability, settings) {
         Ok(Some((outcome, log))) => View3dOutcome::Finished(outcome, log),
         Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
     }
 }
 
 fn run_inner(
+    track_id: TrackId,
     track: &TrackGeometry,
     config: SessionConfig,
     bindings: &Bindings,
@@ -188,7 +190,7 @@ fn run_inner(
     }
 
     crate::debug_log::log("3D view: building scenery mesh");
-    let world = build_monza(track);
+    let world = build_scenery(track);
     let car_mesh = CarMesh::build();
     crate::debug_log::log("3D view: scenery built; creating renderer");
     let initial_dims = tier::dims(settings.resolution_tier);
@@ -201,6 +203,7 @@ fn run_inner(
 
     let keyboard = crate::keyboard::KeyboardEnhancement::enable();
     let result = run_loop(
+        track_id,
         track,
         config,
         bindings,
@@ -231,6 +234,7 @@ fn wait_for_layout(timeout: Duration) -> Option<Layout> {
 
 #[allow(clippy::too_many_arguments)]
 fn run_loop(
+    track_id: TrackId,
     track: &TrackGeometry,
     config: SessionConfig,
     bindings: &Bindings,
@@ -626,7 +630,7 @@ fn run_loop(
         calibration: config.calibration,
         substeps: config.substeps,
         seed: config.seed,
-        track: TrackId::Monza,
+        track: track_id,
         actions: actions_log,
     };
     Ok(Some((outcome, log)))

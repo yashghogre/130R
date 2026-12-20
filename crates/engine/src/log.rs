@@ -21,6 +21,7 @@ pub enum TrackId {
     #[default]
     TestTrack,
     Monza,
+    Monaco,
 }
 
 impl TrackId {
@@ -28,6 +29,25 @@ impl TrackId {
         match self {
             TrackId::TestTrack => "test track",
             TrackId::Monza => "monza",
+            TrackId::Monaco => "monaco",
+        }
+    }
+
+    /// Display name used in the HUD and circuit pickers.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            TrackId::TestTrack => "Test track",
+            TrackId::Monza => "Monza",
+            TrackId::Monaco => "Monaco",
+        }
+    }
+
+    /// Shipped track pack file name for this circuit, when it has one.
+    pub fn pack_file(self) -> Option<&'static str> {
+        match self {
+            TrackId::TestTrack => None,
+            TrackId::Monza => Some("monza.json"),
+            TrackId::Monaco => Some("monaco.json"),
         }
     }
 
@@ -35,6 +55,7 @@ impl TrackId {
         match self {
             TrackId::TestTrack => 0,
             TrackId::Monza => 1,
+            TrackId::Monaco => 2,
         }
     }
 
@@ -42,6 +63,7 @@ impl TrackId {
         match value {
             0 => Some(TrackId::TestTrack),
             1 => Some(TrackId::Monza),
+            2 => Some(TrackId::Monaco),
             _ => None,
         }
     }

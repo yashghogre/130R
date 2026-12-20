@@ -72,8 +72,9 @@ pub struct CameraPose {
 impl CameraPose {
     pub fn look_at(eye: Vec3, target: Vec3, fov_y_rad: f32, aspect: f32) -> Self {
         let forward = (target - eye).normalized();
-        let right = forward.cross(Vec3::UP).normalized();
-        let up = right.cross(forward);
+        // x east, y up, z north: facing north (+z), east (+x) is screen right.
+        let right = Vec3::UP.cross(forward).normalized();
+        let up = forward.cross(right);
         let tan_half_y = (fov_y_rad * 0.5).tan();
         let tan_half_x = tan_half_y * aspect;
         let proj = Mat4::perspective(fov_y_rad, aspect, NEAR_M, FAR_M);

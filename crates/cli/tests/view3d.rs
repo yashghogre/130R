@@ -359,6 +359,8 @@ fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
 fn enter_time_trial(session: &mut PtyTerminal) {
     session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
     session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "Monza", "Monaco", "> Monza"]);
+    session.send(b"\r");
 }
 
 #[test]
@@ -830,4 +832,43 @@ fn doctor_in_a_pipe_is_read_only_and_reports_no_probe() {
     );
     assert!(stdout.contains("changed nothing"), "{stdout}");
     assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn monaco_can_be_selected_from_the_circuit_picker_and_renders_in_the_3d_view() {
+    let dir = TempDir::new("3d-view-monaco");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "Monza", "Monaco", "> Monza"]);
+    session.send(b"\x1b[B");
+    session.wait_for_screen(&["> Monaco"]);
+    session.send(b"\r");
+    session.wait_for_raw("first Monaco 3D view frame", |raw| {
+        String::from_utf8_lossy(raw).contains("\x1b_Ga=T")
+    });
+    session.wait_for_screen(&[
+        "130R | Monaco | Time Trial | Advanced",
+        "SPEED",
+        "Chase camera",
+        "C cycles camera",
+    ]);
+    let header = first_frame_header(&session.raw).expect("a full frame header was sent");
+    for key in ["a=T", "f=32", "s=960", "v=540", "i=1"] {
+        assert!(
+            header.contains(key),
+            "missing {key} in frame header {header}"
+        );
+    }
+    session.send(b"c");
+    session.wait_for_screen(&["Camera: T-cam"]);
+    session.send(b"c");
+    session.wait_for_screen(&["Camera: Cockpit camera"]);
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
 }

@@ -76,6 +76,9 @@ const MAIN_ITEMS: &[&str] = &[
     "Quit",
 ];
 
+/// Circuits offered by every circuit picker, in menu order.
+const CIRCUITS: [TrackId; 2] = [TrackId::Monza, TrackId::Monaco];
+
 const SETTINGS_ITEMS: usize = 6;
 const NAME_ERROR: &str = "Name must be 1-16 printable characters.";
 
@@ -125,7 +128,8 @@ fn main() -> ExitCode {
 fn run_game() -> ExitCode {
     // Diagnostic hook used to measure the 3D view inside a real terminal:
     // skips the menu and the Player profile and starts the Monza Time Trial
-    // directly. Pair it with 130R_BENCH_FRAMES and 130R_FRAME_STATS.
+    // directly (set 130R_CIRCUIT=monaco for Monaco). Pair it with
+    // 130R_BENCH_FRAMES and 130R_FRAME_STATS.
     if std::env::var_os("130R_AUTOSTART").is_some() {
         let _guard = match TerminalGuard::enter() {
             Ok(guard) => guard,
@@ -135,7 +139,11 @@ fn run_game() -> ExitCode {
             }
         };
         let settings = engine::profile::Settings::default();
-        return match session_ui::run(&settings.bindings, &settings) {
+        let track_id = match std::env::var("130R_CIRCUIT").as_deref() {
+            Ok(value) if value.eq_ignore_ascii_case("monaco") => TrackId::Monaco,
+            _ => TrackId::Monza,
+        };
+        return match session_ui::run(track_id, &settings.bindings, &settings) {
             Ok(_) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("130r: {err}");
@@ -189,6 +197,9 @@ enum Screen {
         action: usize,
         capturing: bool,
         message: Option<String>,
+    },
+    CircuitPicker {
+        selected: usize,
     },
 }
 
@@ -267,21 +278,6 @@ impl App {
             return Ok(Flow::Quit);
         }
 
-        // Time Trial is the first playable session: Monza in Textmode.
-        if key.code == KeyCode::Enter && matches!(self.screen, Screen::MainMenu { selected: 0, .. })
-        {
-            let settings = self.profile().settings.clone();
-            let outcome = session_ui::run(&settings.bindings, &settings)?;
-            self.screen = Screen::MainMenu {
-                selected: 0,
-                message: None,
-            };
-            return Ok(match outcome {
-                session_ui::SessionOutcome::QuitToMenu => Flow::Continue,
-                session_ui::SessionOutcome::QuitApp => Flow::Quit,
-            });
-        }
-
         match &mut self.screen {
             Screen::FirstRun { input, error } => match key.code {
                 KeyCode::Enter => match Profile::new(input) {
@@ -311,6 +307,9 @@ impl App {
                 KeyCode::Up => *selected = selected.saturating_sub(1),
                 KeyCode::Down => *selected = (*selected + 1).min(MAIN_ITEMS.len() - 1),
                 KeyCode::Enter => match *selected {
+                    0 => {
+                        self.screen = Screen::CircuitPicker { selected: 0 };
+                    }
                     4 => {
                         self.screen = Screen::Settings {
                             selected: 0,
@@ -500,6 +499,30 @@ impl App {
                     }
                 }
             }
+            Screen::CircuitPicker { selected } => match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => *selected = (*selected + 1).min(CIRCUITS.len() - 1),
+                KeyCode::Esc => {
+                    self.screen = Screen::MainMenu {
+                        selected: 0,
+                        message: None,
+                    };
+                }
+                KeyCode::Enter => {
+                    let track_id = CIRCUITS[(*selected).min(CIRCUITS.len() - 1)];
+                    let settings = self.profile().settings.clone();
+                    let outcome = session_ui::run(track_id, &settings.bindings, &settings)?;
+                    self.screen = Screen::MainMenu {
+                        selected: 0,
+                        message: None,
+                    };
+                    return Ok(match outcome {
+                        session_ui::SessionOutcome::QuitToMenu => Flow::Continue,
+                        session_ui::SessionOutcome::QuitApp => Flow::Quit,
+                    });
+                }
+                _ => {}
+            },
         }
         Ok(Flow::Continue)
     }
@@ -520,6 +543,7 @@ impl App {
                 capturing,
                 message,
             } => self.key_bindings_lines(*layout, *action, *capturing, message.as_deref()),
+            Screen::CircuitPicker { selected } => self.circuit_picker_lines(*selected),
         };
         draw_lines(&lines)
     }
@@ -528,6 +552,21 @@ impl App {
         self.profile
             .as_ref()
             .expect("the Player profile exists on this screen")
+    }
+
+    fn circuit_picker_lines(&self, selected: usize) -> Vec<String> {
+        let mut lines = vec![
+            "  130R - Time Trial - Select circuit".to_string(),
+            format!("  Player profile: {}", self.profile().name),
+            String::new(),
+        ];
+        for (index, track) in CIRCUITS.iter().enumerate() {
+            let marker = if index == selected { ">" } else { " " };
+            lines.push(format!("  {marker} {}", track.display_name()));
+        }
+        lines.push(String::new());
+        lines.push("  Up/Down move   Enter start   Esc back".to_string());
+        lines
     }
 
     fn first_run_lines(&self, input: &str, error: Option<&str>) -> Vec<String> {
@@ -838,8 +877,8 @@ fn run_replay(args: &[String]) -> ExitCode {
             };
             let result = match log.track {
                 TrackId::TestTrack => engine::sim::replay_log(&log),
-                TrackId::Monza => {
-                    let track = match session_ui::load_monza() {
+                TrackId::Monza | TrackId::Monaco => {
+                    let track = match session_ui::load_track(log.track) {
                         Ok(track) => track,
                         Err(err) => {
                             eprintln!("130r: {err}");

@@ -771,6 +771,8 @@ fn contains_heading_arrow(screen: &str) -> bool {
 fn enter_monza_session(session: &mut TerminalSession) {
     session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
     session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "Monza", "Monaco", "> Monza"]);
+    session.send(b"\r");
     session.wait_for_screen(&[
         "130R | Monza | Time Trial | Advanced",
         "SPEED",
@@ -783,6 +785,27 @@ fn enter_monza_session(session: &mut TerminalSession) {
         "S2 --.---",
         "S3 --.---",
         "DELTA --.---",
+        "Esc pause",
+        "R reset to track",
+    ]);
+}
+
+fn enter_monaco_session(session: &mut TerminalSession) {
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "Monza", "Monaco", "> Monza"]);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Monaco"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R | Monaco | Time Trial | Advanced",
+        "SPEED",
+        "GEAR",
+        "LAP 1",
+        "CURRENT 0:00.000",
+        "S1 --.---",
+        "S2 --.---",
+        "S3 --.---",
         "Esc pause",
         "R reset to track",
     ]);
@@ -1005,6 +1028,114 @@ fn a_menu_session_records_a_log_that_replays_headlessly_on_monza() {
     );
     let stdout = String::from_utf8(first.stdout).expect("utf-8 replay output");
     assert!(stdout.contains("track: monza"), "stdout: {stdout}");
+    assert!(
+        stdout.contains(&format!("ticks: {}", saved.tick_count())),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("history_hash: 0x"), "stdout: {stdout}");
+}
+
+#[test]
+fn menu_circuit_picker_selects_monaco_and_logs_a_replayable_monaco_track() {
+    let dir = TempDir::new("monaco-log");
+    seed_profile(dir.path(), "Yash");
+    let path = std::env::temp_dir().join(format!("130r-monaco-pty-{}.bin", std::process::id()));
+    let _ = fs::remove_file(&path);
+    let path_text = path.to_str().expect("temp path is UTF-8").to_string();
+    let config_dir = dir.path().to_str().expect("utf-8 temp config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config_dir),
+        ("130R_SESSION_LOG", &path_text),
+    ]);
+
+    // The Time Trial circuit picker lists both shipped circuits, defaults to
+    // Monza and lets Esc go back to the main menu.
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "Monza", "Monaco", "> Monza"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    assert!(
+        !session
+            .parser
+            .screen()
+            .contents()
+            .contains("Select circuit")
+    );
+
+    enter_monaco_session(&mut session);
+    let screen = session.parser.screen().contents();
+    assert!(
+        screen.contains('█') && screen.contains('▓'),
+        "the Textmode map should draw Monaco's circuit and gate lines; screen:\n{screen}"
+    );
+    assert!(
+        session
+            .parser
+            .screen()
+            .contents()
+            .chars()
+            .any(|ch| "→↗↑↖←↙↓↘".contains(ch)),
+        "the Monaco map should show the car heading arrow"
+    );
+    assert_eq!(hud_speed_kmh(&screen), Some(0.0));
+    assert_eq!(hud_gear(&screen).as_deref(), Some("1"));
+    assert!(
+        screen.contains("AERO") && screen.contains("Corner"),
+        "Monaco runs with Active Aero locked in Corner Mode; screen:\n{screen}"
+    );
+
+    // Drive a little and toggle Active Aero: the HUD must stay in Corner Mode.
+    session.send(&[b'w'; 12]);
+    session.wait_until("speed above zero", |screen| {
+        hud_speed_kmh(screen).is_some_and(|speed| speed > 0.0)
+    });
+    session.send(b"x");
+    session.pump_for(Duration::from_millis(120));
+    assert!(
+        session.parser.screen().contents().contains("Corner"),
+        "Active Aero must never open on Monaco"
+    );
+
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    assert!(
+        path.exists(),
+        "the Monaco session should save its input log"
+    );
+    let saved = engine::InputLog::load(&path).expect("load the Monaco session log");
+    assert_eq!(saved.track, engine::TrackId::Monaco);
+    assert!(saved.tick_count() > 0);
+
+    let first = Command::new(env!("CARGO_BIN_EXE_130r"))
+        .args(["replay", &path_text])
+        .output()
+        .expect("run 130r replay on the Monaco log");
+    let second = Command::new(env!("CARGO_BIN_EXE_130r"))
+        .args(["replay", &path_text])
+        .output()
+        .expect("run 130r replay again on the Monaco log");
+    let _ = fs::remove_file(&path);
+    assert!(
+        first.status.success(),
+        "Monaco replay failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        first.stdout, second.stdout,
+        "Monaco replay must be deterministic"
+    );
+    let stdout = String::from_utf8(first.stdout).expect("utf-8 replay output");
+    assert!(stdout.contains("track: monaco"), "stdout: {stdout}");
     assert!(
         stdout.contains(&format!("ticks: {}", saved.tick_count())),
         "stdout: {stdout}"
