@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use one30r_core::input::{Action, BindingConflict, Bindings, Key, Layout};
-use one30r_core::profile::{
+use engine::input::{Action, BindingConflict, Bindings, Key, Layout};
+use engine::profile::{
     Camera, DisplayOverride, PROFILE_FILE_NAME, PROFILE_SCHEMA_VERSION, Profile, ProfileError,
     ResolutionTier, Settings, profile_path, validate_name,
 };
@@ -17,10 +17,8 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let number = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "one30r-core-{}-{label}-{number}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("engine-{}-{label}-{number}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp config dir");
         Self(path)

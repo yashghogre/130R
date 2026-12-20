@@ -17,7 +17,7 @@ licence and attribution in its `provenance` block.
 
 `drafts/{monza,suzuka,cota}.json` are draft centreline packs
 (`130r.track-draft/1`) written by the developer-only importer
-`crates/one30r-track-import`. They hold the closed centreline in local metres,
+`crates/track-import`. They hold the closed centreline in local metres,
 projection, start/finish point, provenance and OSM element IDs. Widths,
 elevation, sectors, grid, pit lane, zones, kerbs, racing line and scenery are
 still hand-authored before production; see
@@ -26,23 +26,23 @@ still hand-authored before production; see
 Regenerate from the repository root:
 
 ```sh
-cargo run -p one30r-track-import
+cargo run -p track-import
 ```
 
 ## Production packs
 
 `*.json` directly in this folder (currently `monza.json`) are shipped track
 packs (`130r.track-pack/1`). They are loaded and validated through the public
-library API (`one30r_core::track::TrackPack::load`), and the CI test
+library API (`engine::track::TrackPack::load`), and the CI test
 `every_shipped_track_pack_passes_validation` in
-`crates/one30r-core/tests/track.rs` validates every shipped pack.
+`crates/engine/tests/track.rs` validates every shipped pack.
 
 `monza.json` is generated from the reviewed draft plus curated Monza metadata
 by the developer-only authoring tool. The tool validates the pack with the
 public validator before writing it:
 
 ```sh
-cargo run -p one30r-track-author
+cargo run -p track-author
 ```
 
 The command reads `data/tracks/drafts/monza.json` and overwrites
@@ -166,7 +166,7 @@ Sourced values are marked `sourced` or `OpenStreetMap` in
   Mode placement (detection just before Turn 11 entry, activation on Turn 11
   exit) from 2026 Italian Grand Prix track-map reporting; the 80 km/h
   pit-lane limit from the 2026 pit-lane rule.
-- **Estimated (hand-authored in `crates/one30r-track-author/src/monza.rs`)**:
+- **Estimated (hand-authored in `crates/track-author/src/monza.rs`)**:
   track widths, elevation anchors (spanning the published ~12.8 m change, not
   surveyed), sector boundaries, corner stations, 20 grid slots, pit entry,
   exit, lane path and 20 boxes, kerb and run-off placement and widths,

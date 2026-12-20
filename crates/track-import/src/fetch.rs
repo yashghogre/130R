@@ -85,7 +85,7 @@ pub fn curl_overpass(query: &str) -> Result<HttpReply, String> {
             "--max-time",
             &timeout,
             "-A",
-            concat!("one30r-track-import/", env!("CARGO_PKG_VERSION")),
+            concat!("track-import/", env!("CARGO_PKG_VERSION")),
             "-H",
             "Accept: application/json",
             "-w",

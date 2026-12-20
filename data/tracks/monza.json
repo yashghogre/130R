@@ -13,12 +13,12 @@
     "attribution": "© OpenStreetMap contributors",
     "official_f1_fia_maps_or_satellite_imagery_used": false,
     "tum_racetrack_database_used": false,
-    "importer": "one30r-track-import 0.1.0",
-    "authoring_tool": "one30r-track-author 0.1.0",
+    "importer": "track-import 0.1.0",
+    "authoring_tool": "track-author 0.1.0",
     "draft": "data/tracks/drafts/monza.json",
     "field_sources": {
       "barriers": "estimated: lap-covering barrier offsets and kinds",
-      "centerline": "OpenStreetMap relation 284565 via Overpass API, spline resampled by one30r-track-import (ODbL 1.0)",
+      "centerline": "OpenStreetMap relation 284565 via Overpass API, spline resampled by track-import (ODbL 1.0)",
       "corners": "estimated: entry/apex/exit stations placed by hand from the OpenStreetMap centreline shape; corner names are public circuit names",
       "elevation_profile": "estimated: hand-tuned curve spanning the published ~12.8 m elevation change; not surveyed",
       "features": "none: the Monza layout has no bridge or tunnel",
@@ -26,7 +26,7 @@
       "kerbs": "estimated: hand-authored kerb placement and widths",
       "overtake": "sourced placement from 2026 Italian Grand Prix track-map reporting (detection before Turn 11, activation on Turn 11 exit); exact stations estimated",
       "pit_lane": "estimated: hand-authored pit entry, exit, lane path and 20 boxes; 80 km/h limit follows the 2026 pit-lane rule",
-      "racing_line": "estimated: computed by one30r-track-author as a minimum-curvature elastic band within the track width minus 0.6 m",
+      "racing_line": "estimated: computed by track-author as a minimum-curvature elastic band within the track width minus 0.6 m",
       "racing_line_speed_profile": "estimated: computed from the racing line curvature with assumed acceleration limits; not telemetry",
       "run_off": "estimated: hand-authored run-off surfaces, placement and widths",
       "scenery_anchors": "estimated: hand-placed scenery anchors for the 3D view",
@@ -18649,7 +18649,7 @@
   },
   "racing_line": {
     "method": "minimum-curvature elastic band (Laplacian smoothing clamped to the track width minus lateral_margin_m)",
-    "source": "estimated: computed by one30r-track-author from the OpenStreetMap centreline and estimated widths; not telemetry",
+    "source": "estimated: computed by track-author from the OpenStreetMap centreline and estimated widths; not telemetry",
     "lateral_margin_m": 0.6,
     "offset_m": [
       -0.142,

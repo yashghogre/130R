@@ -16,10 +16,8 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let number = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "one30r-cli-unit-{}-{label}-{number}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("cli-unit-{}-{label}-{number}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp config dir");
         Self(path)
@@ -120,14 +118,13 @@ fn replay_rejects_a_missing_log_file() {
 
 #[test]
 fn replay_of_the_same_log_is_identical_across_processes() {
-    let log = one30r_core::InputLog {
-        preset: one30r_core::Preset::Advanced,
-        calibration: one30r_core::SteeringCalibration::X,
-        substeps: one30r_core::DEFAULT_SUBSTEPS,
+    let log = engine::InputLog {
+        preset: engine::Preset::Advanced,
+        calibration: engine::SteeringCalibration::X,
+        substeps: engine::DEFAULT_SUBSTEPS,
         seed: 130,
         actions: vec![
-            one30r_core::ActionState::default()
-                .with(one30r_core::ActionState::THROTTLE, true);
+            engine::ActionState::default().with(engine::ActionState::THROTTLE, true);
             400
         ],
     };

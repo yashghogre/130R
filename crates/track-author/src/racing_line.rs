@@ -6,11 +6,11 @@
 //! line's curvature plus forward acceleration and backward braking passes
 //! around the closed loop. Both are estimates, not measured telemetry.
 
-use one30r_core::track::Centerline;
-use one30r_core::track::CenterlineSamples;
-use one30r_core::track::RacingLine;
-use one30r_core::track::SpeedModel;
-use one30r_core::track::WidthProfile;
+use engine::track::Centerline;
+use engine::track::CenterlineSamples;
+use engine::track::RacingLine;
+use engine::track::SpeedModel;
+use engine::track::WidthProfile;
 
 /// Clearance kept between the racing line and the track edge.
 pub const LATERAL_MARGIN_M: f64 = 0.6;
@@ -174,7 +174,7 @@ pub fn compute(
 
     RacingLine {
         method: "minimum-curvature elastic band (Laplacian smoothing clamped to the track width minus lateral_margin_m)".to_string(),
-        source: "estimated: computed by one30r-track-author from the OpenStreetMap centreline and estimated widths; not telemetry".to_string(),
+        source: "estimated: computed by track-author from the OpenStreetMap centreline and estimated widths; not telemetry".to_string(),
         lateral_margin_m: LATERAL_MARGIN_M,
         offset_m,
         speed_kmh,

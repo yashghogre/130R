@@ -4,17 +4,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use one30r_track_import::fetch;
-use one30r_track_import::json;
-use one30r_track_import::osm;
-use one30r_track_import::output;
-use one30r_track_import::pipeline::{self, ImportedCircuit};
+use track_import::fetch;
+use track_import::json;
+use track_import::osm;
+use track_import::output;
+use track_import::pipeline::{self, ImportedCircuit};
 
 const USAGE: &str = "\
-one30r-track-import - developer-only OpenStreetMap track importer for 130R
+track-import - developer-only OpenStreetMap track importer for 130R
 
 Usage:
-  one30r-track-import [OPTIONS]
+  track-import [OPTIONS]
 
 Reads Overpass responses (from the cache or a fresh pull), writes draft track
 packs for Monza, Suzuka and COTA and a Markdown validation report.
@@ -124,7 +124,7 @@ fn run(options: &Options) -> Result<bool, String> {
     let all_passed = imported.iter().all(|pack| pack.validation.passed);
     if !all_passed {
         eprintln!(
-            "one30r-track-import: validation failed; see {}",
+            "track-import: validation failed; see {}",
             options.report.display()
         );
     }
@@ -139,7 +139,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(message) => {
-            eprintln!("one30r-track-import: {message}");
+            eprintln!("track-import: {message}");
             eprint!("{USAGE}");
             return ExitCode::from(2);
         }
@@ -148,7 +148,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(message) => {
-            eprintln!("one30r-track-import: {message}");
+            eprintln!("track-import: {message}");
             ExitCode::FAILURE
         }
     }

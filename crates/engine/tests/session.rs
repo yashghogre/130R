@@ -1,4 +1,4 @@
-use one30r_core::{Session, SessionConfig, Snapshot, TICK_MS};
+use engine::{Session, SessionConfig, Snapshot, TICK_MS};
 
 #[test]
 fn a_new_session_starts_at_zero() {

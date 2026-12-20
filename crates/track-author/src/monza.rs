@@ -13,36 +13,36 @@
 
 use std::collections::BTreeMap;
 
-use one30r_core::track::Barrier;
-use one30r_core::track::BarrierKind;
-use one30r_core::track::Centerline;
-use one30r_core::track::CenterlineSamples;
-use one30r_core::track::Corner;
-use one30r_core::track::Direction;
-use one30r_core::track::ElevationAnchor;
-use one30r_core::track::ElevationProfile;
-use one30r_core::track::FeatureSpan;
-use one30r_core::track::Features;
-use one30r_core::track::Geometry;
-use one30r_core::track::GridSlot;
-use one30r_core::track::Kerb;
-use one30r_core::track::Overtake;
-use one30r_core::track::PitBox;
-use one30r_core::track::PitLane;
-use one30r_core::track::Provenance;
-use one30r_core::track::RunOff;
-use one30r_core::track::RunOffSurface;
-use one30r_core::track::SceneryAnchor;
-use one30r_core::track::SceneryKind;
-use one30r_core::track::Sector;
-use one30r_core::track::Side;
-use one30r_core::track::StartFinish;
-use one30r_core::track::TRACK_PACK_FORMAT;
-use one30r_core::track::TrackLimitBoundary;
-use one30r_core::track::TrackPack;
-use one30r_core::track::WidthAnchor;
-use one30r_core::track::WidthProfile;
-use one30r_core::track::Zone;
+use engine::track::Barrier;
+use engine::track::BarrierKind;
+use engine::track::Centerline;
+use engine::track::CenterlineSamples;
+use engine::track::Corner;
+use engine::track::Direction;
+use engine::track::ElevationAnchor;
+use engine::track::ElevationProfile;
+use engine::track::FeatureSpan;
+use engine::track::Features;
+use engine::track::Geometry;
+use engine::track::GridSlot;
+use engine::track::Kerb;
+use engine::track::Overtake;
+use engine::track::PitBox;
+use engine::track::PitLane;
+use engine::track::Provenance;
+use engine::track::RunOff;
+use engine::track::RunOffSurface;
+use engine::track::SceneryAnchor;
+use engine::track::SceneryKind;
+use engine::track::Sector;
+use engine::track::Side;
+use engine::track::StartFinish;
+use engine::track::TRACK_PACK_FORMAT;
+use engine::track::TrackLimitBoundary;
+use engine::track::TrackPack;
+use engine::track::WidthAnchor;
+use engine::track::WidthProfile;
+use engine::track::Zone;
 
 use crate::Draft;
 use crate::racing_line;
@@ -478,7 +478,7 @@ const SCENERY: &[(SceneryKind, &str, f64, f64)] = &[
 const FIELD_SOURCES: &[(&str, &str)] = &[
     (
         "centerline",
-        "OpenStreetMap relation 284565 via Overpass API, spline resampled by one30r-track-import (ODbL 1.0)",
+        "OpenStreetMap relation 284565 via Overpass API, spline resampled by track-import (ODbL 1.0)",
     ),
     (
         "start_finish",
@@ -534,7 +534,7 @@ const FIELD_SOURCES: &[(&str, &str)] = &[
     ),
     (
         "racing_line",
-        "estimated: computed by one30r-track-author as a minimum-curvature elastic band within the track width minus 0.6 m",
+        "estimated: computed by track-author as a minimum-curvature elastic band within the track width minus 0.6 m",
     ),
     (
         "racing_line_speed_profile",
@@ -778,7 +778,7 @@ pub fn build(draft: &Draft) -> TrackPack {
         tum_license: None,
         tum_attribution: None,
         importer: draft.provenance.importer.clone(),
-        authoring_tool: format!("one30r-track-author {}", env!("CARGO_PKG_VERSION")),
+        authoring_tool: format!("track-author {}", env!("CARGO_PKG_VERSION")),
         draft: "data/tracks/drafts/monza.json".to_string(),
         field_sources,
     };

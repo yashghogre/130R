@@ -95,7 +95,7 @@ fn run() -> Result<String, String> {
             }
             other => {
                 return Err(format!(
-                    "unknown argument `{other}`; usage: one30r-track-author [--draft <path>] [--out <path>]"
+                    "unknown argument `{other}`; usage: track-author [--draft <path>] [--out <path>]"
                 ));
             }
         }
@@ -128,7 +128,7 @@ fn write_file(path: &Path, contents: &str) -> Result<(), String> {
     fs::write(path, contents).map_err(|err| format!("could not write {}: {err}", path.display()))
 }
 
-fn summary(pack: &one30r_core::track::TrackPack, out_path: &Path) -> String {
+fn summary(pack: &engine::track::TrackPack, out_path: &Path) -> String {
     let length = pack.centerline.length_m;
     let delta = (length - pack.official_length_m) / pack.official_length_m * 100.0;
     let model = &pack.racing_line.speed_model;

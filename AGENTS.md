@@ -1,6 +1,6 @@
 # 130R project instructions
 
-This repository builds **130R**, a terminal formula racing game (Rust workspace: core library plus the `130r` binary). These rules add to the global agent instructions; follow the stricter rule when they differ.
+This repository builds **130R**, a terminal formula racing game. Its Rust workspace has four crates: `engine` (core library: simulation, rules, input, profile, tracks), `cli` (the `130r` terminal app), and the dev-only tools `track-import` and `track-author` (never shipped in the binary). These rules add to the global agent instructions; follow the stricter rule when they differ.
 
 ## Must-follow documents
 

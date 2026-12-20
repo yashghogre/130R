@@ -12,8 +12,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use one30r_core::input::{Action, Key, Layout};
-use one30r_core::profile::{Camera, DisplayOverride, Profile, ResolutionTier, profile_path};
+use engine::input::{Action, Key, Layout};
+use engine::profile::{Camera, DisplayOverride, Profile, ResolutionTier, profile_path};
 use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
 use vt100::Parser;
 
@@ -35,10 +35,8 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let number = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "one30r-cli-{}-{label}-{number}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("cli-{}-{label}-{number}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp config dir");
         Self(path)
@@ -689,7 +687,7 @@ fn drive_records_a_log_that_replays_headlessly() {
     session.drain_output();
     session.assert_terminal_restored();
     assert!(path.exists(), "drive --log should write the input log");
-    let saved = one30r_core::InputLog::load(&path).expect("load the recorded log");
+    let saved = engine::InputLog::load(&path).expect("load the recorded log");
     assert!(
         saved.actions.iter().any(|action| action.throttle()),
         "the held throttle key should be recorded in the log"

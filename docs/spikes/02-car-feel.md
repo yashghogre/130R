@@ -3,11 +3,11 @@
 Status: prototype complete; automated evidence complete; **human playtest notes PENDING**.
 Scope: ticket 03. Feeds tickets 08 (first full lap) and 10 (Advanced 2026 controls and MFD).
 
-Everything labelled **measured** comes from `cargo run --release -p one30r-cli -- spike2`
+Everything labelled **measured** comes from `cargo run --release -p cli -- spike2`
 on the Spike 2 branch. **Research** means the design research report
 (`.devlocal/research/terminal-f1-game-design.md`, sections 3.2–3.5 and 4.1) or the
 spec. **Tuned** means a value chosen in this spike against measured anchors, with the
-reason in the constant's doc comment in `crates/one30r-core/src/car.rs` or
+reason in the constant's doc comment in `crates/engine/src/car.rs` or
 `input.rs`. **Suggestion** is a recommendation, not a measurement.
 
 ---
@@ -16,16 +16,16 @@ reason in the constant's doc comment in `crates/one30r-core/src/car.rs` or
 
 | Part | Location | Fate |
 |---|---|---|
-| Spec car physics: four wheels, slip angle and ratio, simplified Magic Formula, load-sensitive peak, friction ellipse, load transfer, drag and downforce (Corner/Straight Mode), 8-speed gearbox and reverse, brakes with bias, shift cut, engine braking, basic battery/Boost/harvest | `crates/one30r-core/src/car.rs` | **Promoted**: production-ready core |
-| Canonical per-tick actions, keyboard layer (ramps, speed-sensitive steer-in, grip-based lock curve, half pedals), Beginner and Advanced presets, steering calibrations X and Y | `crates/one30r-core/src/input.rs` | **Promoted**: production-ready core |
-| Canonical input log (`130RLOG1`, 14 action bits per tick, two bytes per tick) and headless replay | `crates/one30r-core/src/log.rs` | **Promoted** (prototype encoding; compress for production) |
-| Drive session: car + track + keyboard layer + lap timing + 500 Hz tick, integer-nanosecond `TickAccumulator`, state hash chain, replay | `crates/one30r-core/src/sim.rs` | **Promoted** |
-| Flat stadium test track (two 500 m straights, two 120 m left corners, 12 m wide, arc-length/lateral coordinates, two Straight Mode zones) | `crates/one30r-core/src/track.rs` | **Throwaway**; replaced by the Track pack in tickets 04/07 |
-| Scripted keyboard lap driver, determinism/frame-rate harness, convergence study, step responses and anchors | `crates/one30r-core/src/eval.rs` | **Throwaway measurement tooling**; keep tests, drop or replace the report generator when the spike closes |
-| Interactive terminal view (`130r drive`) with text HUD and map | `crates/one30r-cli/src/drive.rs` | **Throwaway**; replaced by Textmode in ticket 08 |
-| `130r replay <log>`, `130r spike2` | `crates/one30r-cli/src/main.rs` | Prototype commands |
+| Spec car physics: four wheels, slip angle and ratio, simplified Magic Formula, load-sensitive peak, friction ellipse, load transfer, drag and downforce (Corner/Straight Mode), 8-speed gearbox and reverse, brakes with bias, shift cut, engine braking, basic battery/Boost/harvest | `crates/engine/src/car.rs` | **Promoted**: production-ready core |
+| Canonical per-tick actions, keyboard layer (ramps, speed-sensitive steer-in, grip-based lock curve, half pedals), Beginner and Advanced presets, steering calibrations X and Y | `crates/engine/src/input.rs` | **Promoted**: production-ready core |
+| Canonical input log (`130RLOG1`, 14 action bits per tick, two bytes per tick) and headless replay | `crates/engine/src/log.rs` | **Promoted** (prototype encoding; compress for production) |
+| Drive session: car + track + keyboard layer + lap timing + 500 Hz tick, integer-nanosecond `TickAccumulator`, state hash chain, replay | `crates/engine/src/sim.rs` | **Promoted** |
+| Flat stadium test track (two 500 m straights, two 120 m left corners, 12 m wide, arc-length/lateral coordinates, two Straight Mode zones) | `crates/engine/src/track.rs` | **Throwaway**; replaced by the Track pack in tickets 04/07 |
+| Scripted keyboard lap driver, determinism/frame-rate harness, convergence study, step responses and anchors | `crates/engine/src/eval.rs` | **Throwaway measurement tooling**; keep tests, drop or replace the report generator when the spike closes |
+| Interactive terminal view (`130r drive`) with text HUD and map | `crates/cli/src/drive.rs` | **Throwaway**; replaced by Textmode in ticket 08 |
+| `130r replay <log>`, `130r spike2` | `crates/cli/src/main.rs` | Prototype commands |
 
-The 500 Hz step in `crates/one30r-core` does no heap allocation, formats no strings
+The 500 Hz step in `crates/engine` does no heap allocation, formats no strings
 and reads no wall clock, terminal, renderer or randomness. Simulation maths is `f64`,
 state advances in whole 2 ms ticks, and the app loop is the only place that converts
 real time to tick counts.
@@ -34,17 +34,17 @@ real time to tick counts.
 
 ```sh
 # Advanced, steering profile X, save the input log on exit:
-cargo run --release -p one30r-cli -- drive --preset advanced --steer x --log /tmp/adv-x.bin
+cargo run --release -p cli -- drive --preset advanced --steer x --log /tmp/adv-x.bin
 
 # Same session with steering profile Y, then replay the log headlessly:
-cargo run --release -p one30r-cli -- drive --preset advanced --steer y --log /tmp/adv-y.bin
-cargo run --release -p one30r-cli -- replay /tmp/adv-y.bin
+cargo run --release -p cli -- drive --preset advanced --steer y --log /tmp/adv-y.bin
+cargo run --release -p cli -- replay /tmp/adv-y.bin
 
 # Beginner:
-cargo run --release -p one30r-cli -- drive --preset beginner --steer x
+cargo run --release -p cli -- drive --preset beginner --steer x
 
 # All automated evidence tables in this report:
-cargo run --release -p one30r-cli -- spike2
+cargo run --release -p cli -- spike2
 ```
 
 Default keys (agreed spec layout, subset used by the prototype):
@@ -59,7 +59,7 @@ Default keys (agreed spec layout, subset used by the prototype):
 
 ### 2.1 Replay determinism — measured
 
-Recorded with the scripted keyboard driver: Advanced, calibration X, 4 substeps, seed 130, two laps, 36,003 ticks (72,006 ms). The state hash chain covers every tick's full car and session state. `130r spike2` and `crates/one30r-core/tests/car_feel.rs` both check this.
+Recorded with the scripted keyboard driver: Advanced, calibration X, 4 substeps, seed 130, two laps, 36,003 ticks (72,006 ms). The state hash chain covers every tick's full car and session state. `130r spike2` and `crates/engine/tests/car_feel.rs` both check this.
 
 | Run | State history hash | Final state hash | Launch lap | Flying lap |
 |---|---|---|---|---|
@@ -268,7 +268,7 @@ Setup:
 
 1. Use Ghostty 1.4+ or kitty so key releases are reported; use a terminal at least
    100 columns by 24 rows.
-2. Advanced: run `cargo run --release -p one30r-cli -- drive --preset advanced --steer x`,
+2. Advanced: run `cargo run --release -p cli -- drive --preset advanced --steer x`,
    then repeat with `--steer y` (or press `1` to toggle profiles during the session;
    the HUD shows only "steering profile X" or "Y").
 3. Beginner: same two runs with `--preset beginner`.
@@ -311,7 +311,7 @@ Notes:
 
 ### 3.2 Recommended physics constants (tickets 08 and 10)
 
-All are named constants with sources in `crates/one30r-core/src/car.rs` and reproduced in `CarParams::spec_2026()`.
+All are named constants with sources in `crates/engine/src/car.rs` and reproduced in `CarParams::spec_2026()`.
 
 | Group | Constant | Value | Source |
 |---|---|---|---|
@@ -454,7 +454,7 @@ tuning option.
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run --release -p one30r-cli -- spike2
+cargo run --release -p cli -- spike2
 ```
 
 The first three are the CI commands; the last regenerates every measured number in

@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/one30r-core",
-    "crates/one30r-cli",
-    "crates/one30r-track-import",
-    "crates/one30r-track-author",
+    "crates/engine",
+    "crates/cli",
+    "crates/track-import",
+    "crates/track-author",
 ]
 
 [workspace.package]

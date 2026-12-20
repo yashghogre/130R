@@ -39,6 +39,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd16c4719339c4530435d38e511904438d07cce7950afa3718a84ac36c10e89e"
 
 [[package]]
+name = "cli"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "engine",
+ "portable-pty",
+ "vt100",
+]
+
+[[package]]
 name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -110,6 +120,14 @@ name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
+
+[[package]]
+name = "engine"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "errno"
@@ -206,37 +224,6 @@ dependencies = [
  "cfg_aliases",
  "libc",
 ]
-
-[[package]]
-name = "one30r-cli"
-version = "0.1.0"
-dependencies = [
- "crossterm",
- "one30r-core",
- "portable-pty",
- "vt100",
-]
-
-[[package]]
-name = "one30r-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "one30r-track-author"
-version = "0.1.0"
-dependencies = [
- "one30r-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "one30r-track-import"
-version = "0.1.0"
 
 [[package]]
 name = "parking_lot"
@@ -491,6 +478,19 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "track-author"
+version = "0.1.0"
+dependencies = [
+ "engine",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "track-import"
+version = "0.1.0"
 
 [[package]]
 name = "unicode-ident"

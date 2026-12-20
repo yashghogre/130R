@@ -6,10 +6,10 @@ use crossterm::cursor;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::queue;
 use crossterm::terminal::{Clear, ClearType};
-use one30r_core::InputLog;
-use one30r_core::input::{Action, Key, Layout, Preset, SteeringCalibration};
-use one30r_core::profile::{Profile, default_config_dir, validate_name};
-use one30r_core::sim::DEFAULT_SUBSTEPS;
+use engine::InputLog;
+use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
+use engine::profile::{Profile, default_config_dir, validate_name};
+use engine::sim::DEFAULT_SUBSTEPS;
 
 mod drive;
 mod terminal;
@@ -82,7 +82,7 @@ fn main() -> ExitCode {
         Some("drive") => run_drive(&args[1..]),
         Some("replay") => run_replay(&args[1..]),
         Some("spike2") if args.len() == 1 => {
-            print!("{}", one30r_core::eval::spike2_evidence());
+            print!("{}", engine::eval::spike2_evidence());
             ExitCode::SUCCESS
         }
         Some(arg) if arg.starts_with('-') => {
@@ -720,7 +720,7 @@ fn run_replay(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let result = one30r_core::sim::replay_log(&log);
+            let result = engine::sim::replay_log(&log);
             println!("ticks: {}", result.ticks);
             println!("history_hash: 0x{:016x}", result.history_hash);
             println!("final_state_hash: 0x{:016x}", result.final_state_hash);

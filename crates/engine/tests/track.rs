@@ -7,21 +7,21 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use one30r_core::track::BarrierKind;
-use one30r_core::track::CenterlineSamples;
-use one30r_core::track::Direction;
-use one30r_core::track::FeatureSpan;
-use one30r_core::track::GRID_SLOT_COUNT;
-use one30r_core::track::LENGTH_TARGET_PCT;
-use one30r_core::track::LENGTH_TOLERANCE_PCT;
-use one30r_core::track::PIT_BOX_COUNT;
-use one30r_core::track::SECTOR_COUNT;
-use one30r_core::track::SceneryKind;
-use one30r_core::track::Side;
-use one30r_core::track::TRACK_PACK_FORMAT;
-use one30r_core::track::TrackError;
-use one30r_core::track::TrackPack;
-use one30r_core::track::Zone;
+use engine::track::BarrierKind;
+use engine::track::CenterlineSamples;
+use engine::track::Direction;
+use engine::track::FeatureSpan;
+use engine::track::GRID_SLOT_COUNT;
+use engine::track::LENGTH_TARGET_PCT;
+use engine::track::LENGTH_TOLERANCE_PCT;
+use engine::track::PIT_BOX_COUNT;
+use engine::track::SECTOR_COUNT;
+use engine::track::SceneryKind;
+use engine::track::Side;
+use engine::track::TRACK_PACK_FORMAT;
+use engine::track::TrackError;
+use engine::track::TrackPack;
+use engine::track::Zone;
 
 struct TempDir(PathBuf);
 
@@ -30,7 +30,7 @@ impl TempDir {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let number = COUNTER.fetch_add(1, Ordering::SeqCst);
         let path = std::env::temp_dir().join(format!(
-            "one30r-core-track-{}-{label}-{number}",
+            "engine-track-{}-{label}-{number}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&path);
@@ -279,12 +279,12 @@ fn monza_metadata_covers_every_feature_the_game_needs() {
     assert!(
         pack.run_off
             .iter()
-            .any(|area| area.surface == one30r_core::track::RunOffSurface::Gravel)
+            .any(|area| area.surface == engine::track::RunOffSurface::Gravel)
     );
     assert!(
         pack.run_off
             .iter()
-            .any(|area| area.surface == one30r_core::track::RunOffSurface::Asphalt)
+            .any(|area| area.surface == engine::track::RunOffSurface::Asphalt)
     );
     for side in [Side::Left, Side::Right] {
         let mut covered_to = 0.0;
@@ -493,8 +493,8 @@ fn monza_provenance_records_odbl_and_no_official_sources() {
     assert!(!provenance.tum_racetrack_database_used);
     assert!(provenance.tum_license.is_none());
     assert!(provenance.tum_attribution.is_none());
-    assert!(provenance.importer.starts_with("one30r-track-import"));
-    assert!(provenance.authoring_tool.starts_with("one30r-track-author"));
+    assert!(provenance.importer.starts_with("track-import"));
+    assert!(provenance.authoring_tool.starts_with("track-author"));
     assert_eq!(provenance.draft, "data/tracks/drafts/monza.json");
 
     let sources = &provenance.field_sources;
