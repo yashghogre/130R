@@ -1331,3 +1331,178 @@ fn autostart_with_light_rain_selects_the_light_rain_scene_and_shows_wet_hud() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Quick Race in the 3D view (fake Kitty terminal): grid, lights, race HUD,
+// all six cars rendered, and the results screen.
+// ---------------------------------------------------------------------------
+
+impl PtyTerminal {
+    /// Repeats key presses until every needle is on the screen model, pumping
+    /// terminal output between presses (held keys expire after 250 ms without
+    /// a repeat on a legacy keyboard, and the start sequence is timed).
+    fn hold_keys_until(&mut self, keys: &[u8], duration: Duration, needles: &[&str]) {
+        let deadline = Instant::now() + duration;
+        loop {
+            let screen = self.parser.screen().contents();
+            if needles.iter().all(|needle| screen.contains(needle)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out holding {keys:?} for {needles:?}; screen was:\n{screen}"
+            );
+            for &key in keys {
+                self.send(&[key]);
+            }
+            let slice = Instant::now() + Duration::from_millis(70);
+            while Instant::now() < slice {
+                let wait = (slice - Instant::now()).min(Duration::from_millis(15));
+                if let Pumped::Closed = self.pump(wait) {
+                    panic!(
+                        "130r exited while holding {keys:?}; screen was:\n{}",
+                        self.parser.screen().contents()
+                    );
+                }
+                let screen = self.parser.screen().contents();
+                if needles.iter().all(|needle| screen.contains(needle)) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results() {
+    let dir = TempDir::new("3d-race");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config);
+    env.push(("130R_RACE_FINAL_LAP", "1"));
+    env.push(("130R_RACE_SEED", "130"));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+
+    // Main menu -> Quick Race setup -> start (Advanced scheme by default).
+    session.wait_for_screen(&[
+        "Player profile: Yash",
+        "Time Trial",
+        "Quick Race",
+        "Settings",
+    ]);
+    session.send(b"\x1b[B");
+    session.wait_until("Quick Race highlighted", |session| {
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Quick Race"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Quick Race - Setup",
+        "Player profile: Yash",
+        "Grid slot",
+        "6 of 6 (last)",
+        "Enter start race",
+    ]);
+    session.send(b"\r");
+
+    session.wait_for_raw("first race 3D view frame", |raw| {
+        first_frame_header(raw).is_some()
+    });
+    // Top HUD rows around the image show the Quick Race title and the start
+    // sequence: pre-start window, five lights one per second, launch guidance.
+    session.wait_for_screen(&[
+        "130R | Monza | Quick Race | Advanced | Pro",
+        "PRE-START",
+        "START",
+        "LIGHTS",
+        "○ ○ ○ ○ ○",
+        "Hold S clutch",
+        "release S at lights out",
+        "REVS  4000 rpm",
+    ]);
+    // Hold the brake (clutch) and half throttle through the red lights until
+    // lights out: the revs climb into the optimal launch window.
+    session.hold_keys_until(b"sf", Duration::from_secs(14), &["RED LIGHTS 3 OF 5"]);
+    session.hold_keys_until(b"sf", Duration::from_secs(8), &["RED LIGHTS 5 OF 5"]);
+    let lit_screen = session.screen();
+    assert!(
+        lit_screen.contains("OPTIMAL"),
+        "half throttle should show optimal launch revs; screen:\n{lit_screen}"
+    );
+    // Keep holding the clutch until lights out: the race HUD appears with
+    // position, lap counter, final-lap notice and the lights out flash.
+    session.hold_keys_until(
+        b"sf",
+        Duration::from_secs(8),
+        &["POS", "LAP 3/3", "FINAL LAP", "LIGHTS OUT"],
+    );
+    let race_screen = session.screen();
+    for needle in [
+        "POS 6/6",
+        "LAP 3/3",
+        "TIME ",
+        "GAP ",
+        "TYRE Medium",
+        "FINAL LAP",
+        "LIGHTS OUT",
+    ] {
+        assert!(
+            race_screen.contains(needle),
+            "3D view race HUD is missing {needle:?}; screen:\n{race_screen}"
+        );
+    }
+    assert!(
+        race_screen.contains("130R | Monza | Quick Race | Advanced | Pro"),
+        "race title stays on the top row; screen:\n{race_screen}"
+    );
+    // Release the clutch (the brake key times out) and hold throttle until
+    // the player crosses the line on the final lap: the results screen lists
+    // the classification and times.
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(12),
+        &[
+            "130R - Quick Race - Results",
+            "Press Enter to return to the main menu.",
+        ],
+    );
+    let results = session.screen();
+    for needle in [
+        "Player: Yash",
+        "Circuit: Monza",
+        "Race distance: Short (3 laps)",
+        "AI difficulty: Pro",
+        "Weather: Dry",
+        "POS",
+        "DRIVER",
+        "TIME / GAP",
+        "BEST LAP",
+        "Yash",
+        "K. Vale",
+        "R. Mendez",
+        "T. Okafor",
+        "L. Brandt",
+        "N. Castell",
+        "Fastest lap:",
+    ] {
+        assert!(
+            results.contains(needle),
+            "3D view results screen is missing {needle:?}; screen:\n{results}"
+        );
+    }
+    assert!(
+        session.raw_text().contains("\x1b_Ga=d,d=A"),
+        "leaving the 3D view for the results screen must delete its terminal image"
+    );
+
+    // Enter returns to the main menu; q quits cleanly with the terminal restored.
+    session.send(b"\r");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}

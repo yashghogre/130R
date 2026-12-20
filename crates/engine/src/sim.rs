@@ -646,6 +646,8 @@ impl<T: TrackModel> DriveSim<T> {
         fnv.write_u64(u64::from(self.car.aero_damage.front_wing));
         fnv.write_u64(u64::from(self.car.aero_damage.floor));
         fnv.write_f64(self.limiter_kmh.unwrap_or(-1.0));
+        fnv.write_f64(self.car.launch_bog_s);
+        fnv.write_f64(self.car.launch_wheelspin_s);
         fnv.finish()
     }
 }

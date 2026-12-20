@@ -13,10 +13,12 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use crossterm::terminal;
 use engine::AeroMode;
+use engine::RACE_CAR_COUNT;
 use engine::car::WeatherPreset;
 use engine::input::{ActionState, Bindings};
 use engine::log::{InputLog, TrackId};
 use engine::profile::Settings;
+use engine::race::{RaceConfig, RaceSession, RaceSnapshot};
 use engine::session::{PitPhase, Session, SessionConfig, SessionSnapshot, interpolate_pose};
 use engine::sim::TickAccumulator;
 use engine::track::TrackGeometry;
@@ -26,6 +28,7 @@ use crate::caps::Capability;
 use crate::keyboard::HeldKeys;
 use crate::kitty::{self, FrameSize, Medium};
 use crate::presenter::{self, Presenter, PresenterConfig};
+use crate::race_ui;
 use crate::render::camera::{CameraPose, CameraRig, CarPose};
 use crate::render::car::{
     CarMesh, CarVisual, INSTANCES_PER_CAR, WHEEL_RADIUS_M, push_car_instances, team_palette,
@@ -60,10 +63,89 @@ const SPIN_MARGIN: Duration = Duration::from_micros(1500);
 
 /// How the 3D view attempt ended.
 pub enum View3dOutcome {
-    /// Session finished normally and produced its canonical input log.
+    /// Time Trial session finished normally and produced its canonical input log.
     Finished(SessionOutcome, InputLog),
+    /// Quick Race ended or was quit, with the final race snapshot when the
+    /// race ended naturally at the player's final-lap crossing.
+    RaceFinished(SessionOutcome, Option<Box<RaceSnapshot>>),
     /// Terminal too small, no GPU or no accepted transport: run Textmode.
     FallbackToTextmode,
+}
+
+/// What a 3D view run produced.
+struct ViewRun {
+    outcome: SessionOutcome,
+    log: Option<InputLog>,
+    race_snapshot: Option<RaceSnapshot>,
+}
+
+/// The simulation behind the 3D view: a Time Trial `Session` or a Quick Race.
+#[derive(Debug, Clone, Copy)]
+enum ViewMode {
+    Solo {
+        track_id: TrackId,
+        config: SessionConfig,
+    },
+    Race {
+        config: RaceConfig,
+    },
+}
+
+impl ViewMode {
+    fn preset(self) -> engine::Preset {
+        match self {
+            ViewMode::Solo { config, .. } => config.preset,
+            ViewMode::Race { config } => config.preset,
+        }
+    }
+
+    fn weather(self) -> WeatherPreset {
+        match self {
+            ViewMode::Solo { config, .. } => config.weather,
+            ViewMode::Race { config } => config.weather,
+        }
+    }
+}
+
+/// The running simulation inside the 3D view loop.
+enum Drive {
+    Solo(Box<Session>),
+    Race(Box<RaceSession>),
+}
+
+impl Drive {
+    fn tick(&mut self, actions: ActionState) {
+        match self {
+            Drive::Solo(session) => session.tick(actions),
+            Drive::Race(race) => race.tick(actions),
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        if let Drive::Solo(session) = self {
+            session.set_paused(paused);
+        }
+    }
+
+    fn player_snapshot(&self) -> SessionSnapshot {
+        match self {
+            Drive::Solo(session) => session.snapshot(),
+            Drive::Race(race) => race.snapshot().player,
+        }
+    }
+
+    fn race_snapshot(&self) -> Option<RaceSnapshot> {
+        match self {
+            Drive::Solo(_) => None,
+            Drive::Race(race) => Some(race.snapshot()),
+        }
+    }
+}
+
+/// How the 3D view loop ended.
+enum LoopEnd {
+    Quit(SessionOutcome),
+    RaceFinished(Box<RaceSnapshot>),
 }
 
 /// Cell rectangle of the image inside the terminal grid.
@@ -163,20 +245,39 @@ pub fn run(
     capability: &Capability,
     settings: &Settings,
 ) -> View3dOutcome {
-    match run_inner(track, track_id, config, bindings, capability, settings) {
-        Ok(Some((outcome, log))) => View3dOutcome::Finished(outcome, log),
+    let mode = ViewMode::Solo { track_id, config };
+    match run_inner(track, mode, bindings, capability, settings) {
+        Ok(Some(run)) => View3dOutcome::Finished(
+            run.outcome,
+            run.log.expect("a Time Trial run produces an input log"),
+        ),
+        Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
+    }
+}
+
+/// Runs a Quick Race in the 3D view. Falls back to Textmode when the terminal
+/// or GPU cannot show the 3D view.
+pub fn run_race(
+    track: &TrackGeometry,
+    config: RaceConfig,
+    bindings: &Bindings,
+    capability: &Capability,
+    settings: &Settings,
+) -> View3dOutcome {
+    let mode = ViewMode::Race { config };
+    match run_inner(track, mode, bindings, capability, settings) {
+        Ok(Some(run)) => View3dOutcome::RaceFinished(run.outcome, run.race_snapshot.map(Box::new)),
         Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
     }
 }
 
 fn run_inner(
     track: &TrackGeometry,
-    track_id: TrackId,
-    config: SessionConfig,
+    mode: ViewMode,
     bindings: &Bindings,
     capability: &Capability,
     settings: &Settings,
-) -> Result<Option<(SessionOutcome, InputLog)>, String> {
+) -> Result<Option<ViewRun>, String> {
     // A freshly opened terminal window can report a zero size for a few
     // milliseconds; wait briefly for a usable size before giving up.
     let Some(mut layout) = wait_for_layout(Duration::from_millis(600)) else {
@@ -192,7 +293,7 @@ fn run_inner(
     crate::debug_log::log("3D view: building scenery mesh");
     let mut world = build_scenery(track);
     // The full racing line is part of the static world only in Beginner.
-    if config.preset.assists().racing_line {
+    if mode.preset().assists().racing_line {
         world.append_transformed(&build_racing_line(track), &Mat4::IDENTITY);
     }
     let car_mesh = CarMesh::build();
@@ -208,8 +309,7 @@ fn run_inner(
     let keyboard = crate::keyboard::KeyboardEnhancement::enable();
     let result = run_loop(
         track,
-        track_id,
-        config,
+        mode,
         bindings,
         settings,
         &car_mesh,
@@ -238,41 +338,62 @@ fn wait_for_layout(timeout: Duration) -> Option<Layout> {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "the session loop needs the track, config, bindings, view and terminal state together"
+    reason = "the session loop needs the track, mode, bindings, view and terminal state together"
 )]
 fn run_loop(
     track: &TrackGeometry,
-    track_id: TrackId,
-    config: SessionConfig,
+    mode: ViewMode,
     bindings: &Bindings,
     settings: &Settings,
     car_mesh: &CarMesh,
     renderer: &mut Renderer,
     presenter: &mut Presenter,
     layout: &mut Layout,
-) -> Result<Option<(SessionOutcome, InputLog)>, String> {
-    let mut session = Session::new(track.clone(), config);
-    session_ui::apply_test_start(&mut session);
+) -> Result<Option<ViewRun>, String> {
+    let mut drive = match mode {
+        ViewMode::Solo { config, .. } => {
+            let mut session = Box::new(Session::new(track.clone(), config));
+            session_ui::apply_test_start(&mut session);
+            Drive::Solo(session)
+        }
+        ViewMode::Race { config } => {
+            let mut race = Box::new(RaceSession::new(track.clone(), config));
+            race_ui::apply_test_start(&mut race);
+            Drive::Race(race)
+        }
+    };
+    let is_race = matches!(mode, ViewMode::Race { .. });
+    let car_count = if is_race { RACE_CAR_COUNT } else { 1 };
     let mut state = PauseState::Running;
     let mut held = HeldKeys::new();
     let mut actions_pending = ActionState::default();
     let mut actions_log: Vec<ActionState> = Vec::with_capacity(120_000);
     let mut accumulator = TickAccumulator::new();
-    let mut prev = session.snapshot();
+    let mut prev = drive.player_snapshot();
     let mut current = prev;
+    let mut current_race = drive.race_snapshot();
+    let mut prev_race = current_race;
     let audio = AudioSession::start(settings);
     audio.publish(current);
 
-    let weather = config.weather;
+    let weather = mode.weather();
     let mut view = View::new(
         track,
         layout.cols,
         layout.rows,
         bindings,
-        config.preset,
+        mode.preset(),
         weather,
     );
-    let input_layout = session_ui::layout_for(config.preset);
+    if let ViewMode::Race { config } = mode {
+        view.set_title(format!(
+            "130R | {} | Quick Race | {} | {}",
+            session_ui::circuit_title(track),
+            config.preset.name(),
+            config.difficulty.label()
+        ));
+    }
+    let input_layout = session_ui::layout_for(mode.preset());
     let hints = view.hints.clone();
     let mut top_rows = layout.top_rows();
     let mut bottom_rows = layout.bottom_rows();
@@ -290,9 +411,11 @@ fn run_loop(
     let mut rig = CameraRig::new(settings.camera);
     let mut spin_rad = 0.0f32;
     let mut flap_fraction = 0.0f32;
+    let mut race_spin = [0.0f32; RACE_CAR_COUNT];
+    let mut race_flap = [0.0f32; RACE_CAR_COUNT];
     let mut scene_time = 0.0f32;
 
-    let mut instances: Vec<Instance> = Vec::with_capacity(1 + INSTANCES_PER_CAR);
+    let mut instances: Vec<Instance> = Vec::with_capacity(1 + car_count * INSTANCES_PER_CAR);
     instances.push(Instance::default());
     let mut pixels: Vec<u8> = Vec::with_capacity((dims.0 * dims.1 * 4) as usize);
     let mut pending: Option<Pending> = None;
@@ -301,16 +424,30 @@ fn run_loop(
     let mut work_samples: Vec<f64> = Vec::new();
     let mut presented: u64;
 
-    // Initial car at rest on the start/finish line, then the first frame is
-    // used to establish the frame transport with the terminal.
+    // Initial cars at rest on the start/finish line or the race grid, then the
+    // first frame is used to establish the frame transport with the terminal.
     let rest_pose = car_pose(track, &current);
     let mut camera = rig.pose_now(&rest_pose, 0.0, aspect);
     let mut focus = rest_pose.position;
     let mut established = false;
     while !established {
-        let car = build_car(&rest_pose, &current, 0.0, 0.0, &mut instances, car_mesh);
-        let _ = car;
-        let params = frame_params(&camera, &instances, focus, scene_time, weather, None);
+        if let (Some(prev_snap), Some(cur_snap)) = (prev_race.as_ref(), current_race.as_ref()) {
+            build_race_instances(
+                track,
+                prev_snap,
+                cur_snap,
+                0.0,
+                &race_spin,
+                &race_flap,
+                &mut instances,
+                car_mesh,
+            );
+        } else {
+            let _ = build_car(&rest_pose, &current, 0.0, 0.0, &mut instances, car_mesh);
+        }
+        let params = frame_params(
+            &camera, &instances, car_count, focus, scene_time, weather, None,
+        );
         renderer.submit(0, &params)?;
         renderer.readback(0, &mut pixels)?;
         let wire = presenter
@@ -327,6 +464,7 @@ fn run_loop(
         compose_hud(
             &mut view,
             &current,
+            current_race.as_ref(),
             PauseState::Running,
             rig.mode(),
             bindings,
@@ -368,7 +506,7 @@ fn run_loop(
     let mut next_deadline = loop_started + period;
     let mut last_tick_time = loop_started;
     let mut last_camera_time = loop_started;
-    let outcome = loop {
+    let end = loop {
         let iter_start = Instant::now();
         let mut quit: Option<SessionOutcome> = None;
         let mut resized_to: Option<Layout> = None;
@@ -407,13 +545,13 @@ fn run_loop(
             }
         }
         if let Some(result) = quit {
-            break result;
+            break LoopEnd::Quit(result);
         }
 
         // Fixed 500 Hz simulation ticks behind the render loop.
         let mut camera_dt = 0.0f32;
         if state == PauseState::Running {
-            session.set_paused(false);
+            drive.set_paused(false);
             let now = Instant::now();
             let elapsed_ns = now
                 .saturating_duration_since(last_tick_time)
@@ -425,18 +563,27 @@ fn run_loop(
             for _ in 0..due {
                 let actions = held.apply(Instant::now(), actions_pending);
                 actions_pending = ActionState::default();
-                session.tick(actions);
-                actions_log.push(actions);
+                drive.tick(actions);
+                if !is_race {
+                    actions_log.push(actions);
+                }
             }
             if due > 0 {
                 prev = current;
-                current = session.snapshot();
+                current = drive.player_snapshot();
+                prev_race = current_race;
+                current_race = drive.race_snapshot();
+            }
+            if let Some(race) = current_race.as_ref()
+                && race.phase.is_finished()
+            {
+                break LoopEnd::RaceFinished(Box::new(*race));
             }
             audio.publish(current);
         } else {
             last_tick_time = Instant::now();
-            session.set_paused(true);
-            audio.publish(session.snapshot());
+            drive.set_paused(true);
+            audio.publish(drive.player_snapshot());
         }
         last_camera_time = Instant::now();
         let alpha = if state == PauseState::Running {
@@ -492,13 +639,28 @@ fn run_loop(
         // Render-only animation: aero flaps, wheel spin, chase smoothing.
         let speed_mps = (current.speed_kmh / 3.6) as f32;
         if state == PauseState::Running {
-            let target = if current.aero_mode == AeroMode::Straight {
-                1.0
+            if let Some(race) = current_race.as_ref() {
+                for (index, car) in race.cars.iter().enumerate() {
+                    let car_speed = (car.speed_kmh / 3.6) as f32;
+                    race_spin[index] = (race_spin[index] + car_speed * camera_dt / WHEEL_RADIUS_M)
+                        % std::f32::consts::TAU;
+                    let target = if car.aero_mode == AeroMode::Straight {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    race_flap[index] = ease_flaps(race_flap[index], target, camera_dt);
+                }
             } else {
-                0.0
-            };
-            flap_fraction = ease_flaps(flap_fraction, target, camera_dt);
-            spin_rad = (spin_rad + speed_mps * camera_dt / WHEEL_RADIUS_M) % std::f32::consts::TAU;
+                let target = if current.aero_mode == AeroMode::Straight {
+                    1.0
+                } else {
+                    0.0
+                };
+                flap_fraction = ease_flaps(flap_fraction, target, camera_dt);
+                spin_rad =
+                    (spin_rad + speed_mps * camera_dt / WHEEL_RADIUS_M) % std::f32::consts::TAU;
+            }
             scene_time += camera_dt;
         }
         let pose = car_pose(track, &current);
@@ -523,19 +685,33 @@ fn run_loop(
             aspect,
         );
         focus = pose.position;
-        build_car(
-            &pose,
-            &current,
-            spin_rad,
-            flap_fraction,
-            &mut instances,
-            car_mesh,
-        );
+        if let (Some(prev_snap), Some(cur_snap)) = (prev_race.as_ref(), current_race.as_ref()) {
+            build_race_instances(
+                track,
+                prev_snap,
+                cur_snap,
+                alpha,
+                &race_spin,
+                &race_flap,
+                &mut instances,
+                car_mesh,
+            );
+        } else {
+            build_car(
+                &pose,
+                &current,
+                spin_rad,
+                flap_fraction,
+                &mut instances,
+                car_mesh,
+            );
+        }
 
         // HUD text in the rows above and below the image.
         compose_hud(
             &mut view,
             &current,
+            current_race.as_ref(),
             state,
             rig.mode(),
             bindings,
@@ -555,6 +731,7 @@ fn run_loop(
         let params = frame_params(
             &camera,
             &instances,
+            car_count,
             focus,
             scene_time,
             weather,
@@ -612,7 +789,7 @@ fn run_loop(
             resize_to = Some(new_tier);
         }
         if bench_frames.is_some_and(|limit| presented >= limit) {
-            break SessionOutcome::QuitToMenu;
+            break LoopEnd::Quit(SessionOutcome::QuitToMenu);
         }
         // Test seam: lets the PTY test check that a panic inside the 3D view
         // removes terminal images and restores the terminal. Debug builds only.
@@ -659,17 +836,28 @@ fn run_loop(
         let _ = std::fs::write(&path, stats);
     }
 
-    let log = InputLog {
-        preset: config.preset,
-        calibration: config.calibration,
-        substeps: config.substeps,
-        seed: config.seed,
-        track: track_id,
-        weather: config.weather,
-        compound: config.weather.starting_compound(config.compound),
-        actions: actions_log,
+    let (outcome, race_snapshot) = match end {
+        LoopEnd::Quit(outcome) => (outcome, None),
+        LoopEnd::RaceFinished(snapshot) => (SessionOutcome::QuitToMenu, Some(*snapshot)),
     };
-    Ok(Some((outcome, log)))
+    let log = match mode {
+        ViewMode::Solo { track_id, config } => Some(InputLog {
+            preset: config.preset,
+            calibration: config.calibration,
+            substeps: config.substeps,
+            seed: config.seed,
+            track: track_id,
+            weather: config.weather,
+            compound: config.weather.starting_compound(config.compound),
+            actions: actions_log,
+        }),
+        ViewMode::Race { .. } => None,
+    };
+    Ok(Some(ViewRun {
+        outcome,
+        log,
+        race_snapshot,
+    }))
 }
 
 /// Render-only easing of the wing flap animation: `0.0` is Corner Mode and
@@ -678,9 +866,14 @@ pub(crate) fn ease_flaps(current: f32, target: f32, dt: f32) -> f32 {
     current + (target - current) * (dt * 7.0).clamp(0.0, 1.0)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one frame needs the camera, car instances, car count, shadow focus, look and time"
+)]
 fn frame_params<'a>(
     camera: &'a CameraPose,
     instances: &'a [Instance],
+    car_count: usize,
     focus: Vec3,
     time: f32,
     weather: WeatherPreset,
@@ -690,7 +883,7 @@ fn frame_params<'a>(
     FrameParams {
         camera,
         instances,
-        car_count: 1,
+        car_count,
         shadow_focus: focus,
         sun_dir: SUN_DIRECTION.normalized(),
         fog_colour: look.fog_colour,
@@ -777,6 +970,63 @@ fn build_car(
     car
 }
 
+/// Builds the seven instances of each of the six race cars from two race
+/// snapshots, interpolated by `alpha`: the player's car carries the bright
+/// player marker and each AI car its team livery.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "every race car needs the snapshots, animation state, instance buffer and shared mesh"
+)]
+fn build_race_instances(
+    track: &TrackGeometry,
+    prev_race: &RaceSnapshot,
+    current_race: &RaceSnapshot,
+    alpha: f64,
+    car_spin: &[f32; RACE_CAR_COUNT],
+    car_flap: &[f32; RACE_CAR_COUNT],
+    instances: &mut Vec<Instance>,
+    car_mesh: &CarMesh,
+) {
+    instances.clear();
+    instances.push(Instance::default());
+    let a = alpha.clamp(0.0, 1.0);
+    let (front_corner, rear_corner) = CarVisual::flap_angles(false);
+    let (front_straight, rear_straight) = CarVisual::flap_angles(true);
+    for index in 0..RACE_CAR_COUNT {
+        let prev = &prev_race.cars[index];
+        let cur = &current_race.cars[index];
+        let mut delta_yaw = cur.yaw - prev.yaw;
+        while delta_yaw > std::f64::consts::PI {
+            delta_yaw -= std::f64::consts::TAU;
+        }
+        while delta_yaw < -std::f64::consts::PI {
+            delta_yaw += std::f64::consts::TAU;
+        }
+        let x = (prev.x + (cur.x - prev.x) * a) as f32;
+        let z = (prev.z + (cur.z - prev.z) * a) as f32;
+        let yaw = (prev.yaw + delta_yaw * a) as f32;
+        let y = elevation_at(track, cur.s_m) + bank_rise(track, cur.s_m, cur.d_m);
+        let palette = if cur.is_player {
+            team_palette(0, true)
+        } else {
+            team_palette(usize::from(cur.team), false)
+        };
+        let flap = car_flap[index];
+        let car = CarVisual {
+            x,
+            y,
+            z,
+            yaw,
+            steer_rad: (cur.steer_angle as f32).clamp(-0.42, 0.42),
+            wheel_spin_rad: car_spin[index],
+            front_flap_rad: front_corner + (front_straight - front_corner) * flap,
+            rear_flap_rad: rear_corner + (rear_straight - rear_corner) * flap,
+            palette,
+        };
+        push_car_instances(instances, car_mesh, &car);
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the HUD composer takes the view and current session state in one call"
@@ -784,6 +1034,7 @@ fn build_car(
 fn compose_hud(
     view: &mut View,
     snapshot: &SessionSnapshot,
+    race: Option<&RaceSnapshot>,
     state: PauseState,
     camera: engine::profile::Camera,
     bindings: &Bindings,
@@ -795,7 +1046,11 @@ fn compose_hud(
     bottom_out: &mut String,
 ) {
     view.grid.clear();
-    view.draw_hud(snapshot);
+    match race {
+        Some(race) if race.phase.is_racing() => view.draw_race_hud(race),
+        Some(race) => view.draw_start_hud(race),
+        None => view.draw_hud(snapshot),
+    }
     if snapshot.mfd.open && state == PauseState::Running {
         view.draw_mfd_status(snapshot, layout.rows - 2, layout.rows - 1);
     } else {

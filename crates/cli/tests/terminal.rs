@@ -2340,3 +2340,320 @@ fn audio_thread_does_not_block_the_session_or_quit() {
     session.drain_output();
     session.assert_terminal_restored();
 }
+
+// ---------------------------------------------------------------------------
+// Quick Race (Textmode): setup screen, start lights, race HUD and results.
+// ---------------------------------------------------------------------------
+
+impl TerminalSession {
+    /// Like `wait_for_screen` but with a custom deadline (the Quick Race start
+    /// sequence takes 9.5-11.5 s before lights out).
+    fn wait_for_screen_within(&mut self, duration: Duration, needles: &[&str]) {
+        let deadline = Instant::now() + duration;
+        loop {
+            let screen = self.parser.screen().contents();
+            if needles.iter().all(|needle| screen.contains(needle)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {needles:?}; screen was:\n{screen}"
+            );
+            let wait = (deadline - Instant::now()).min(Duration::from_millis(20));
+            if let Pumped::Closed = self.pump(wait) {
+                panic!(
+                    "130r exited before {needles:?}; screen was:\n{}",
+                    self.parser.screen().contents()
+                );
+            }
+        }
+    }
+
+    /// Repeats key presses (legacy terminals report no key releases, so a key
+    /// stays held for 250 ms after its last press) until every needle shows.
+    fn hold_keys_until(&mut self, keys: &[u8], duration: Duration, needles: &[&str]) {
+        let deadline = Instant::now() + duration;
+        loop {
+            let screen = self.parser.screen().contents();
+            if needles.iter().all(|needle| screen.contains(needle)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out holding {keys:?} for {needles:?}; screen was:\n{screen}"
+            );
+            for &key in keys {
+                self.send(&[key]);
+            }
+            let slice = Instant::now() + Duration::from_millis(70);
+            while Instant::now() < slice {
+                let wait = (slice - Instant::now()).min(Duration::from_millis(15));
+                if let Pumped::Closed = self.pump(wait) {
+                    panic!(
+                        "130r exited while holding {keys:?}; screen was:\n{}",
+                        self.parser.screen().contents()
+                    );
+                }
+                let screen = self.parser.screen().contents();
+                if needles.iter().all(|needle| screen.contains(needle)) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn open_quick_race_setup(session: &mut TerminalSession) {
+    session.wait_for_screen(&[
+        "Player profile: Yash",
+        "Time Trial",
+        "Quick Race",
+        "Settings",
+    ]);
+    session.send(DOWN);
+    session.wait_until("Quick Race highlighted on the main menu", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Quick Race"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Quick Race - Setup",
+        "Player profile: Yash",
+        "Grid slot",
+        "Enter start race",
+    ]);
+}
+
+#[test]
+fn quick_race_setup_lists_and_changes_every_option() {
+    let dir = TempDir::new("quick-setup");
+    seed_profile(dir.path(), "Yash");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    open_quick_race_setup(&mut session);
+    let screen = session.parser.screen().contents();
+    for needle in [
+        "Circuit",
+        "Monza",
+        "Scheme",
+        "Advanced",
+        "Race distance",
+        "Short",
+        "3 laps",
+        "AI difficulty",
+        "Pro",
+        "Weather preset",
+        "Dry",
+        "Starting Compound",
+        "Medium",
+        "Grid slot",
+        "6 of 6 (last)",
+        "Enter start race",
+    ] {
+        assert!(
+            screen.contains(needle),
+            "Quick Race setup is missing {needle:?}; screen:\n{screen}"
+        );
+    }
+    assert!(
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Circuit")),
+        "the first row is highlighted; screen:\n{screen}"
+    );
+
+    // Circuit: Right cycles Monza -> Buddh; with Buddh selected, Full shows
+    // the official Buddh lap count (60).
+    session.send(RIGHT);
+    session.wait_for_screen(&["Buddh"]);
+    session.send(DOWN); // Scheme
+    session.send(DOWN); // Race distance
+    session.send(RIGHT); // Standard
+    session.wait_for_screen(&["Standard", "5 laps"]);
+    session.send(RIGHT); // Full
+    session.wait_for_screen_within(Duration::from_secs(3), &["Full", "60 laps (official)"]);
+
+    // AI difficulty cycles Rookie <-> Pro <-> Expert <-> Legend.
+    session.send(DOWN);
+    session.send(LEFT);
+    session.wait_for_screen(&["Rookie"]);
+    // Weather: Dry -> Light rain forces intermediates.
+    session.send(DOWN);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Light rain", "Intermediate", "forced by Light rain"]);
+    // Starting Compound is forced in the wet: Left/Right changes nothing.
+    session.send(DOWN);
+    session.send(LEFT);
+    session.wait_for_screen(&["Intermediate", "forced by Light rain"]);
+    // Heavy rain forces wets.
+    session.send(UP);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Heavy rain", "Wet", "forced by Heavy rain"]);
+    // Grid slot: default last, Left moves it forward.
+    session.send(DOWN);
+    session.send(DOWN);
+    session.send(LEFT);
+    session.wait_for_screen(&["5 of 6 (grid)"]);
+    // Scheme: Advanced -> Beginner (move from row 6 Grid slot to row 1).
+    for _ in 0..5 {
+        session.send(UP);
+    }
+    session.send(LEFT);
+    session.wait_for_screen(&["Beginner", "aids on, full racing line, WASD plus Boost"]);
+
+    // Back to Dry (Heavy rain -> Dry wraps around) brings the dry Compound
+    // picker back; Soft can be chosen.
+    for _ in 0..3 {
+        session.send(DOWN);
+    }
+    session.send(RIGHT);
+    session.wait_for_screen(&["Dry", "Medium"]);
+    session.send(DOWN);
+    session.send(LEFT);
+    session.wait_for_screen(&["Soft", "most grip, fastest Tyre wear"]);
+
+    // Esc returns to the main menu with Quick Race still highlighted.
+    session.send(ESC);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn quick_race_beginner_textmode_shows_lights_race_hud_and_results() {
+    let dir = TempDir::new("quick-textmode");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_RACE_FINAL_LAP", "1"),
+        ("130R_RACE_SEED", "130"),
+    ]);
+    open_quick_race_setup(&mut session);
+    // Scheme row: Advanced -> Beginner so the assisted launch works with W.
+    session.send(DOWN);
+    session.send(LEFT);
+    session.wait_for_screen(&["Beginner"]);
+    // Enter starts the race from any row.
+    session.send(b"\r");
+
+    // Pre-start window: banner, guidance and the five unlit lights.
+    session.wait_for_screen_within(
+        Duration::from_secs(5),
+        &[
+            "130R | Monza | Quick Race | Beginner",
+            "PRE-START",
+            "START",
+            "LIGHTS",
+            "○ ○ ○ ○ ○",
+            "Hold W throttle",
+            "launch assist holds the car",
+        ],
+    );
+    // Esc pauses the race clock during the start sequence and resumes it.
+    session.send(ESC);
+    session.wait_for_screen(&["PAUSED", "Race clock frozen.", "Q    Quit session"]);
+    assert!(session.parser.screen().contents().contains("PRE-START"));
+    session.send(ESC);
+    session.wait_until("resumed from pause", |screen| {
+        screen.contains("PRE-START") && !screen.contains("PAUSED")
+    });
+
+    // Hold W through the five red lights one per second and the seeded hold:
+    // the race HUD appears once the race is under way.
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(14),
+        &["POS", "LAP", "TIME", "GAP", "LIGHTS OUT"],
+    );
+    let screen = session.parser.screen().contents();
+    assert!(
+        screen.contains("POS 6/6") || screen.contains("POS 5/6") || screen.contains("POS"),
+        "race HUD shows the position; screen:\n{screen}"
+    );
+    assert!(
+        screen.contains("LAP 3/3"),
+        "final-lap diagnostic start shows the final lap; screen:\n{screen}"
+    );
+    assert!(
+        screen.contains("FINAL LAP"),
+        "final-lap notice; screen:\n{screen}"
+    );
+    assert!(
+        screen.contains("TYRE Medium"),
+        "tyre Compound on the race HUD; screen:\n{screen}"
+    );
+    assert!(
+        screen.contains('→')
+            || screen.contains('↑')
+            || screen.contains('↗')
+            || screen.contains('↖')
+            || screen.contains('↓')
+            || screen.contains('←')
+            || screen.contains('↙')
+            || screen.contains('↘'),
+        "the Textmode map draws the cars; screen:\n{screen}"
+    );
+
+    // Keep W held: the player crosses the line on the final lap and the
+    // results screen lists the finishing order and times.
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(10),
+        &[
+            "130R - Quick Race - Results",
+            "Press Enter to return to the main menu.",
+        ],
+    );
+    let results = session.parser.screen().contents();
+    for needle in [
+        "Player: Yash",
+        "Circuit: Monza",
+        "Race distance: Short (3 laps)",
+        "AI difficulty: Pro",
+        "Weather: Dry",
+        "POS",
+        "DRIVER",
+        "TIME / GAP",
+        "BEST LAP",
+        "Yash",
+        "K. Vale",
+        "R. Mendez",
+        "T. Okafor",
+        "L. Brandt",
+        "N. Castell",
+        "Fastest lap:",
+    ] {
+        assert!(
+            results.contains(needle),
+            "results screen is missing {needle:?}; screen:\n{results}"
+        );
+    }
+    // The player's row is marked with `>`; unfinished AI cars show a lap gap.
+    assert!(
+        results
+            .lines()
+            .any(|line| line.trim_start().starts_with('>') && line.contains("Yash")),
+        "the player's results row carries a marker; screen:\n{results}"
+    );
+    assert!(
+        results.contains("+1 lap") || results.contains("+2 laps"),
+        "unfinished AI cars show a lap gap; screen:\n{results}"
+    );
+    assert!(
+        results.contains(" s ") || results.contains("0:0"),
+        "finished cars show times or gaps; screen:\n{results}"
+    );
+
+    // Enter returns to the main menu; q quits and restores the terminal.
+    session.send(b"\r");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}

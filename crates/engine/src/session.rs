@@ -66,6 +66,19 @@ const PIT_ASSIST_LOOKAHEAD_MIN_M: f64 = 7.0;
 const PIT_ASSIST_LOOKAHEAD_MAX_M: f64 = 24.0;
 const PIT_ASSIST_STEER_DEADBAND: f64 = 0.03;
 
+/// How a standing start went, decided by the engine revs when the clutch is
+/// released at (or before) lights out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LaunchOutcome {
+    /// Revs inside the optimal launch window: a clean getaway.
+    #[default]
+    Clean,
+    /// Revs too low: the engine bogs down briefly with reduced torque.
+    Bog,
+    /// Revs too high: the rear tyres spin briefly on clutch release.
+    OverRev,
+}
+
 /// Where the car is in a pit visit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PitPhase {
@@ -195,6 +208,10 @@ pub struct SessionSnapshot {
     pub paused: bool,
     pub preset: Preset,
     pub calibration: SteeringCalibration,
+    /// A low-revs launch bogged the engine down this tick.
+    pub launch_bog: bool,
+    /// An over-rev launch is spinning the rear tyres this tick.
+    pub launch_wheelspin: bool,
 }
 
 /// Interpolated render pose between two snapshots.
@@ -253,6 +270,11 @@ pub struct Session {
     pit_compound: Compound,
     pit_box_slot: u8,
     pit_stop_ticks: u32,
+    /// True when the car starts on a race grid behind the line: the first
+    /// crossing is the roll-off and does not complete a lap.
+    grid_start: bool,
+    grid_roll_off_done: bool,
+    grid_start_tick: u64,
 }
 
 impl Session {
@@ -286,7 +308,20 @@ impl Session {
             pit_compound: config.weather.starting_compound(config.compound),
             pit_box_slot: DEFAULT_PIT_BOX_SLOT,
             pit_stop_ticks: 0,
+            grid_start: false,
+            grid_roll_off_done: true,
+            grid_start_tick: 0,
         }
+    }
+
+    /// Marks the session as starting from a race grid behind the start line:
+    /// the first crossing after the start is the roll-off and does not
+    /// complete a lap, so lap 1 is timed from the start tick to the first full
+    /// lap and the grid-to-line roll does not count as a lap time.
+    pub fn set_grid_start(&mut self, grid_start: bool) {
+        self.grid_start = grid_start;
+        self.grid_roll_off_done = !grid_start;
+        self.grid_start_tick = self.sim.lap_start_tick;
     }
 
     /// Sets the scripted gap in seconds to the car ahead as measured when the
@@ -318,13 +353,89 @@ impl Session {
         self.sim.car.apply_impact(closing_speed_ms)
     }
 
+    /// Applies a car-to-car contact impulse: a world-frame velocity change
+    /// `(dvx, dvz)` m/s, a position shift `(dx, dz)` m and Aero damage from
+    /// `closing_speed_ms`. Called by the race session; a solo Time Trial never
+    /// calls it.
+    pub fn apply_contact(
+        &mut self,
+        closing_speed_ms: f64,
+        dvx: f64,
+        dvz: f64,
+        dx: f64,
+        dz: f64,
+    ) -> Option<ImpactSeverity> {
+        self.sim.car.apply_world_impulse(dvx, dvz, dx, dz);
+        self.sim.car.apply_impact(closing_speed_ms)
+    }
+
+    /// Applies the launch effect decided at clutch release: a clean launch
+    /// does nothing, a bog cuts engine torque briefly and an over-rev spins
+    /// the rear tyres briefly.
+    pub fn begin_launch(&mut self, outcome: LaunchOutcome) {
+        use crate::car::{LAUNCH_BOG_TIME_S, LAUNCH_WHEELSPIN_TIME_S};
+        let car = &mut self.sim.car;
+        match outcome {
+            LaunchOutcome::Clean => {
+                car.launch_bog_s = 0.0;
+                car.launch_wheelspin_s = 0.0;
+            }
+            LaunchOutcome::Bog => {
+                car.launch_bog_s = LAUNCH_BOG_TIME_S;
+                car.launch_wheelspin_s = 0.0;
+            }
+            LaunchOutcome::OverRev => {
+                car.launch_bog_s = 0.0;
+                car.launch_wheelspin_s = LAUNCH_WHEELSPIN_TIME_S;
+            }
+        }
+    }
+
+    /// Sets the number of completed laps for scenario setup (for example the
+    /// final-lap diagnostic start) and restarts the lap clock at the current
+    /// tick.
+    pub fn set_laps_completed(&mut self, laps: u32) {
+        self.sim.laps_completed = laps;
+        self.sim.lap_start_tick = self.sim.tick;
+        self.grid_roll_off_done = true;
+        self.grid_start_tick = self.sim.tick;
+        self.sim.last_lap_ms = None;
+        self.sim.best_lap_ms = None;
+        self.sector_times = [None; SECTOR_COUNT];
+        self.sector_start_ms = 0;
+    }
+
+    /// Restarts the lap and sector clock at the current tick and clears lap
+    /// counts, last/best laps and the live-delta trace. Race sessions call
+    /// this at lights out so that any movement before the start does not count
+    /// as a lap and lap 1 is timed from lights out.
+    pub fn reset_lap_timing(&mut self) {
+        self.sim.laps_completed = 0;
+        self.sim.lap_start_tick = self.sim.tick;
+        self.grid_start_tick = self.sim.tick;
+        self.grid_roll_off_done = !self.grid_start;
+        self.sim.last_lap_ms = None;
+        self.sim.best_lap_ms = None;
+        self.sim.penalty_ms = 0;
+        self.sector_times = [None; SECTOR_COUNT];
+        self.sector_start_ms = 0;
+        self.last_sector_times = None;
+        self.best_sector_times = [None; SECTOR_COUNT];
+        self.lap_trace.clear();
+        self.lap_trace.push(TraceSample {
+            s_m: self.sim.track_point.s,
+            time_ms: 0.0,
+        });
+        self.best_trace.clear();
+    }
+
     /// Places the car at world `(x, z)` heading `yaw`, at `speed_ms` in
     /// `gear`, restarting the lap clock and sector splits. Used for scenario
     /// setup (such as starting in the pit lane for the diagnostic hook); the
     /// session config, tyres and Aero damage are kept.
     pub fn place_car(&mut self, x: f64, z: f64, yaw: f64, speed_ms: f64, gear: i8) {
         self.sim.car.place_at_speed(x, z, yaw, speed_ms, gear);
-        let point = self.sim.track.project_near(x, z, 0.0);
+        let point = self.sim.track.project(x, z);
         self.sim.track_point = point;
         self.sim.prev_s = point.s;
         self.sim.off_track = false;
@@ -449,6 +560,25 @@ impl Session {
         }
 
         if self.sim.laps_completed > prev_laps {
+            // Grid start: the first line crossing is the roll-off from the grid
+            // to the start line, not a completed lap. Undo the lap counter and
+            // keep the lap clock running from the start so lap 1 is timed from
+            // lights out and completes at the next crossing.
+            if self.grid_start && !self.grid_roll_off_done {
+                self.grid_roll_off_done = true;
+                self.sim.laps_completed = 0;
+                self.sim.last_lap_ms = None;
+                self.sim.best_lap_ms = None;
+                self.sim.lap_start_tick = self.grid_start_tick;
+                self.sector_times = [None; SECTOR_COUNT];
+                self.sector_start_ms = 0;
+                self.lap_trace.clear();
+                self.lap_trace.push(TraceSample {
+                    s_m: after_s,
+                    time_ms: self.sim.current_lap_ms() as f64,
+                });
+                return;
+            }
             self.finish_lap(old_best, after_s);
             return;
         }
@@ -895,6 +1025,8 @@ impl Session {
             paused: self.paused,
             preset: base.preset,
             calibration: base.calibration,
+            launch_bog: self.sim.car.launch_bog_s > 0.0,
+            launch_wheelspin: self.sim.car.launch_wheelspin_s > 0.0,
         }
     }
 

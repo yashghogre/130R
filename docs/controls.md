@@ -5,14 +5,18 @@ Display (MFD), the HUD signals that show them, and the Beginner scheme with its
 automatic aids and racing line. Time Trial setup asks for the circuit, the
 scheme (Beginner or Advanced), the Weather preset (Dry, Light rain or Heavy
 rain) and, in Dry only, the starting Compound (Soft, Medium or Hard; default
-Medium). The choices fix the key layout, the assist flags, the tyres and what
-the 3D view and Textmode draw for that session. Every default key is rebindable
-in **Settings → Key bindings**; the Arrow layout keeps the same non-driving
-keys. The simulation stays deterministic: all of these controls are canonical
+Medium). Quick Race uses the same two schemes and asks for the circuit, scheme,
+Race distance (Short, Standard or Full), AI difficulty (Rookie, Pro, Expert,
+Legend), Weather preset, starting Compound in Dry and grid slot (default last).
+The choices fix the key layout, the assist flags, the tyres and what the 3D
+view and Textmode draw for that session. Every default key is rebindable in
+**Settings → Key bindings**; the Arrow layout keeps the same non-driving keys.
+The simulation stays deterministic: all of these controls are canonical
 `ActionState` bits logged per tick (`130RLOG4`, four bytes per tick, plus the
 Weather preset and starting Compound in the header). Compounds, Tyre wear and
 Weather presets are documented with their numbers in
-[tyres-weather.md](tyres-weather.md).
+[tyres-weather.md](tyres-weather.md); Quick Race, the race start and the five
+AI drivers are documented in [race.md](race.md).
 
 Sources for the rules: the 2026 regulations summary in the design research report
 (`.devlocal/research/terminal-f1-game-design.md`, §1.1, §1.2, §3.2, §5.7 and
@@ -50,8 +54,11 @@ Beginner drives with `W` throttle, `S` brake, `A`/`D` steer, `Space` Boost
 (hold), `Esc` pause and `C` camera cycle — nothing else is bound. Every aid is
 an independent boolean flag in `Assists` (`crates/engine/src/car.rs`); the
 Beginner preset sets all of them and Advanced (`Assists::default()`) leaves all
-of them off. Launch assist is still a reserved flag (it arrives with the race
-start). Pit Assist now drives the pit lane: once the car enters the pit lane
+of them off. Launch assist runs the standing start: it holds the car on the
+grid at optimal launch revs (10,500 rpm) through the pre-start window and the
+five red lights and releases the clutch automatically at lights out, so a
+Beginner player only holds throttle and can never jump start. Pit Assist now
+drives the pit lane: once the car enters the pit lane
 (steering onto the entry path or leaving the track ribbon into the lane
 corridor) it takes over steering, engages the 80 km/h limiter, brakes for the
 player's box, holds the 2 s stationary stop, fits the chosen Compound, repairs
@@ -59,6 +66,7 @@ Aero damage and releases the car back onto the circuit.
 
 | Aid | Source / tuning | What Beginner does | Measured (headless Monza or test track) |
 | --- | --- | --- | --- |
+| Assisted launch | research §1.3 pre-start window and start procedure; tuned in `race.rs` | On the Quick Race grid, holds the car at optimal launch revs (10,500 rpm, inside the 8,500–11,800 rpm clean window) and the clutch through the pre-start window and red lights, then releases cleanly at lights out; Brake is ignored and a Beginner cannot jump start | Speed 2 s after lights out 70.3 km/h and 3 s 108.8 km/h with zero bog or over-rev ticks; Advanced manual launch: a clean 9,500 rpm launch reaches 54.4 km/h at 2 s against 42.5 km/h after an over-rev launch (rear grip × 0.70 for 0.8 s) and 44.6 km/h after a bogged launch (torque × 0.55 for 0.7 s) |
 | Steering assist | research §7.1; tuned in Spike 2 | 0.30 s steer-in ramp (speed scaled), lock capped at 0.92× the grip-limited angle; self-centres on release | Rest ramp 116 ticks vs Advanced 85; at 200 km/h held steer the angle is 0.0374 vs 0.0512 rad (0.73×) and peak front slip 1.42° vs 3.21° |
 | Slow pedal ramps | research §7.1 | Throttle 0.25 s rise / 0.15 s fall, brake 0.18 s rise / 0.12 s fall | After 60 ms: throttle 0.24 vs 0.50, brake 0.33 vs 0.75 |
 | Slip-limited pedal help | research §4.1; thresholds in `car.rs` | Trims throttle above 0.12 rear slip (floor 0.48–0.72 by speed) and brake on lock-up slip (floor 0.15) at 28/s cut, 3/s recovery | Full-throttle launch help throttle falls to 0.54; full brake from 200 km/h brake help falls to 0.15; Advanced stays at 1.00 |
@@ -88,6 +96,29 @@ medium and hard dry Compounds stop from 200 km/h in 69.1, 71.1 and 73.2 m and
 wear 22.6%, 14.4% and 7.6% in one Beginner Monza lap; wet presets lengthen the
 same stop to 93.6 m (Light rain, intermediates) and 112.4 m (Heavy rain, wets).
 See [tyres-weather.md](tyres-weather.md) for the full tables.
+
+## Race start: Advanced manual launch, Beginner assisted launch, jump start
+
+Quick Race starts on the grid: a 5 s pre-start window, then five red lights one
+per second, then a seeded random hold (0.5–2.5 s), then lights out. The HUD
+rows show the start panel (and Textmode a centred banner with five light
+glyphs) with the scheme's guidance and the live launch revs.
+
+| Scheme | Keys during the start | What happens |
+| --- | --- | --- |
+| Advanced | Hold `S` (Brake, the clutch) and `W` throttle or `F` half throttle during the pre-start window and the red lights. Release `S` at lights out and hold `W` | Revs rise freely towards 13,800 rpm on full throttle, 9,500 rpm on half throttle or fall back to idle 4,000 rpm (time constant 0.35 s). Releasing `S` releases the clutch and launches the car: 8,500–11,800 rpm is clean, above 11,800 rpm spins the rear tyres (grip × 0.70 for 0.8 s), below 8,500 rpm bogs the engine (torque × 0.55 for 0.7 s). If `S` is never pressed the clutch releases automatically at lights out with the revs reached so far |
+| Beginner | Hold `W` throttle (other keys are ignored during the start) | Launch assist holds the car and 10,500 rpm and releases the clutch at lights out |
+
+- **Jump start**: releasing the clutch (Advanced) so the car moves after the
+  third red light and before lights out is recorded in the race snapshot
+  (`jump_start`, `jump_start_tick`); the HUD shows `JUMP START`. Moving before
+  the third light is not flagged until the third light comes on. Race control
+  adds the time penalty in ticket 15; this version only records the offence and
+  resets the lap clock at lights out.
+- **Lap timing**: the first crossing of the start line from the grid is the
+  roll-off and is not a lap; lap 1 is timed from lights out to the first full
+  lap crossing.
+- Full numbers and the measured launch table are in [race.md](race.md).
 
 ## Active Aero
 
@@ -291,6 +322,27 @@ The session HUD (Textmode and the 3D view's five top text rows) shows:
 - `PIT ASSIST`, `STOP IN PIT BOX`, `PIT STOP 1.2s` (countdown while stationary)
   and `PIT RELEASE` — pit visit prompts in the flags row.
 
+In **Quick Race** the same five HUD rows carry race information instead of the
+Time Trial lap, sector and delta rows:
+
+- Start panel before lights out: `START PRE-START 4.2s` or `RED LIGHTS 3 OF 5`,
+  the five light glyphs (`●` red and bold for lit, `○` dim for unlit), the
+  guidance line for the scheme and `REVS 9500 rpm OPTIMAL` (or `OVER-REV` /
+  `LOW REVS`). Textmode also draws the centred start banner over the map.
+- Race row: `POS 3/6`, `LAP 1/3` (or `LAP 53/53` in Full), `TIME 0:12.345`
+  race clock, `LAST -:--.---`, `BEST -:--.---`, `GAP +1.234` (seconds to the
+  car ahead; `LEADER` in P1, `+1 LAP` when lapped) and `TYRE Soft 22%`.
+- Second row: battery, brake bias, `AERO DMG`, weather, sector times `S1`–`S3`
+  and the live delta.
+- Flags row additions: `LIGHTS OUT` (first 2 s of the race), `FINAL LAP`,
+  `JUMP START`, `BOGGED DOWN`, `OVER-REV SPIN`, plus the usual off-track,
+  wheelspin, lock-up, high Tyre wear, Aero damage and pit prompts.
+- Textmode draws AI cars as heading arrows in their team colours (blue,
+  orange, green, purple, teal) around the player's yellow arrow; the 3D view
+  renders all six cars (the player's car has the yellow driver marker) and the
+  same top HUD rows. The results screen replaces the race view when the player
+  crosses the line on the final lap (see [race.md](race.md)).
+
 ## Tests
 
 - Headless session/car boundary: `crates/engine/tests/controls.rs` (15 tests
@@ -305,7 +357,9 @@ The session HUD (Textmode and the 3D view's five top text rows) shows:
   manual pit stop, the manual limiter toggle, the 20–25 s pit loss, wall and car
   impacts, Aero damage loads and repair, the MFD Pit page, log replay through a
   stop, and the pit entry trigger on every circuit; see
-  [pit-damage.md](pit-damage.md)).
+  [pit-damage.md](pit-damage.md)). Quick Race, launch, jump start and AI
+  behaviour are covered by 15 tests in `crates/engine/tests/race.rs`; see
+  [race.md](race.md).
 - Terminal boundary: `crates/cli/tests/terminal.rs`
   (`monza_hud_shows_2026_controls_and_mfd_adjusts_without_pausing`,
   `textmode_shows_pit_lane_box_stop_and_release_states_and_damage_repair`,
@@ -317,5 +371,8 @@ The session HUD (Textmode and the 3D view's five top text rows) shows:
   `three_d_view_shows_pit_box_stop_release_hud_and_damage_repair`,
   `three_d_view_heavy_rain_selection_shows_wet_hud_and_wet_scene_stats`,
   `autostart_with_light_rain_selects_the_light_rain_scene_and_shows_wet_hud`,
+  `three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results`,
   plus the existing flap-mesh test and the unit tests in `src/view3d.rs`,
-  `src/textmode.rs` and `src/session_ui.rs`).
+  `src/textmode.rs` and `src/session_ui.rs`; Textmode Quick Race terminal tests
+  `quick_race_setup_lists_and_changes_every_option` and
+  `quick_race_beginner_textmode_shows_lights_race_hud_and_results`).

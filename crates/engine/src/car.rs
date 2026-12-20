@@ -357,6 +357,18 @@ const REVERSE_FROM_NEUTRAL_MAX_SPEED_MS: f64 = 1.0;
 /// Speed below which body slip angle is reported as zero, m/s.
 const BODY_SLIP_MIN_SPEED_MS: f64 = 0.5;
 
+// Launch effects. The pre-start engine revs are simulated by the race start
+// logic; the revs at clutch release decide whether the launch is clean, bogs
+// down (too few revs) or spins the rear tyres (too many revs).
+/// Duration of a bogged-down launch, s (tuned so a bad start costs about a second).
+pub const LAUNCH_BOG_TIME_S: f64 = 0.7;
+/// Engine torque multiplier while a launch is bogged down (tuned).
+pub const LAUNCH_BOG_TORQUE_SCALE: f64 = 0.55;
+/// Duration of over-rev launch wheelspin, s (tuned against the launch spread).
+pub const LAUNCH_WHEELSPIN_TIME_S: f64 = 0.8;
+/// Rear-tyre grip multiplier while an over-rev launch spins the wheels (tuned).
+pub const LAUNCH_WHEELSPIN_REAR_GRIP_SCALE: f64 = 0.70;
+
 /// Active Aero wing state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AeroMode {
@@ -1089,6 +1101,10 @@ pub struct Car {
     pub tyre_wear: f64,
     /// Aero damage from wall or car impacts; repaired at any pit stop.
     pub aero_damage: AeroDamage,
+    /// Seconds left of a bogged-down launch (low launch revs), s.
+    pub launch_bog_s: f64,
+    /// Seconds left of over-rev launch wheelspin (high launch revs), s.
+    pub launch_wheelspin_s: f64,
 }
 
 impl Car {
@@ -1102,6 +1118,8 @@ impl Car {
             weather: WeatherPreset::Dry,
             tyre_wear: 0.0,
             aero_damage: AeroDamage::default(),
+            launch_bog_s: 0.0,
+            launch_wheelspin_s: 0.0,
         }
     }
 
@@ -1189,6 +1207,18 @@ impl Car {
         state.engine_rpm = self.rpm_for(state.gear, &state);
         self.state = state;
         self.grip_scale = 1.0;
+        self.launch_bog_s = 0.0;
+        self.launch_wheelspin_s = 0.0;
+    }
+
+    /// Applies a world-frame velocity change `(dvx, dvz)` m/s and a position
+    /// shift `(dx, dz)` m to the body, used by car-to-car contact impulses.
+    pub fn apply_world_impulse(&mut self, dvx: f64, dvz: f64, dx: f64, dz: f64) {
+        let (sin_yaw, cos_yaw) = self.state.yaw.sin_cos();
+        self.state.u += dvx * cos_yaw + dvz * sin_yaw;
+        self.state.v += -dvx * sin_yaw + dvz * cos_yaw;
+        self.state.x += dx;
+        self.state.y += dz;
     }
 
     /// Speed magnitude, m/s.
@@ -1234,6 +1264,8 @@ impl Car {
         for _ in 0..substeps {
             self.substep(controls, assists, h);
         }
+        self.launch_bog_s = (self.launch_bog_s - dt).max(0.0);
+        self.launch_wheelspin_s = (self.launch_wheelspin_s - dt).max(0.0);
         self.state.engine_rpm = self.current_rpm();
     }
 
@@ -1443,8 +1475,14 @@ impl Car {
             if eff_throttle > PEDAL_DRIVE_THRESHOLD && !over_rev {
                 let low_rpm_scale =
                     (rpm / LOW_RPM_TORQUE_FULL_RPM).clamp(LOW_RPM_TORQUE_FLOOR, 1.0);
+                let bog_scale = if self.launch_bog_s > 0.0 {
+                    LAUNCH_BOG_TORQUE_SCALE
+                } else {
+                    1.0
+                };
                 let torque = (drive_power_w / omega_e.max(MIN_ENGINE_OMEGA_RAD_S))
-                    .min(p.torque_cap * low_rpm_scale * eff_throttle);
+                    .min(p.torque_cap * low_rpm_scale * eff_throttle)
+                    * bog_scale;
                 let mut drive = torque * ratio * p.drive_efficiency * 0.5;
                 if assists.traction_control && eff_throttle > PEDAL_ACTIVE_THRESHOLD {
                     let rear_slip = s.slip_ratio[WHEEL_RL].max(s.slip_ratio[WHEEL_RR]);
@@ -1550,7 +1588,12 @@ impl Car {
             let mut fx = 0.0;
             let mut fy = 0.0;
             if fz > 0.0 {
-                let d = fz * p.peak_mu(fz) * p.grip_scale * tyre_grip * surface;
+                let launch_grip = if i >= WHEEL_RL && self.launch_wheelspin_s > 0.0 {
+                    LAUNCH_WHEELSPIN_REAR_GRIP_SCALE
+                } else {
+                    1.0
+                };
+                let d = fz * p.peak_mu(fz) * p.grip_scale * tyre_grip * surface * launch_grip;
                 let mut fx0 = d * magic_formula(kappa, p.b_long, p.c_long, p.e_long);
                 let mut fy0 = d * magic_formula(alpha, p.b_lat, p.c_lat, p.e_lat);
                 let combined = ((fx0 / d).powi(2) + (fy0 / d).powi(2)).sqrt();
