@@ -565,15 +565,28 @@ fn beginner_active_aero_switches_automatically_while_advanced_needs_the_toggle()
 
 #[test]
 fn off_track_recovery_returns_beginner_to_the_track_and_never_runs_in_advanced() {
-    let steer_off = ActionState::default()
-        .with(ActionState::THROTTLE, true)
-        .with(ActionState::STEER_RIGHT, true);
+    // Place the car on the tarmac run-off beside the Monza main straight,
+    // 1.2 m beyond the track-limit boundary (inside the 12 m barrier), so the
+    // whole car counts as off track without touching a wall.
+    let place_off_track = |preset: Preset| -> Session {
+        let track = monza();
+        let mut session = Session::new(track.clone(), sim_config(preset));
+        let station = 300.0;
+        let frame = track.frame(station);
+        let yaw = frame.tangent_z.atan2(frame.tangent_x);
+        let lateral = 8.7;
+        let x = frame.x + frame.left_x * lateral;
+        let z = frame.z + frame.left_z * lateral;
+        session.place_car(x, z, yaw, 20.0, 3);
+        session
+    };
+    let throttle = ActionState::default().with(ActionState::THROTTLE, true);
 
-    let mut beginner = session(Preset::Beginner);
+    let mut beginner = place_off_track(Preset::Beginner);
     let mut first_off_tick = None;
     let mut recovered = None;
     for _ in 0..2500 {
-        beginner.tick(steer_off);
+        beginner.tick(throttle);
         let snapshot = beginner.snapshot();
         if snapshot.off_track && first_off_tick.is_none() {
             first_off_tick = Some(snapshot.tick);
@@ -583,7 +596,7 @@ fn off_track_recovery_returns_beginner_to_the_track_and_never_runs_in_advanced()
             break;
         }
     }
-    let off_tick = first_off_tick.expect("the Beginner car should leave the track");
+    let off_tick = first_off_tick.expect("the Beginner car should start off the track");
     let recovered =
         recovered.expect("Beginner off-track recovery should return the car to the track");
     let delay_ms = (recovered.tick - off_tick) * engine::TICK_MS;
@@ -627,10 +640,10 @@ fn off_track_recovery_returns_beginner_to_the_track_and_never_runs_in_advanced()
     assert!(!beginner.snapshot().off_track);
 
     // Advanced never recovers automatically with the same inputs.
-    let mut advanced = session(Preset::Advanced);
+    let mut advanced = place_off_track(Preset::Advanced);
     let mut advanced_went_off = false;
     for _ in 0..2500 {
-        advanced.tick(steer_off);
+        advanced.tick(throttle);
         let snapshot = advanced.snapshot();
         if snapshot.off_track {
             advanced_went_off = true;
@@ -642,7 +655,7 @@ fn off_track_recovery_returns_beginner_to_the_track_and_never_runs_in_advanced()
     }
     assert!(
         advanced_went_off,
-        "the Advanced car should also leave the track"
+        "the Advanced car should also start off the track"
     );
     assert!(
         advanced.snapshot().off_track,

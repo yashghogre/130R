@@ -12,11 +12,15 @@ use engine::track::{
     BarrierKind, FeatureSpan, RunOffSurface, SceneryKind, Side, TrackGeometry, TrackPack,
 };
 
+use super::car::WHEEL_POSITIONS;
 use super::math::{Mat4, Vec3};
 use super::mesh::{LoftRing, Mesh, SLOT_STATIC};
 
 /// Static scenery vertices use slot 0 (vertex colour).
 const S: f32 = SLOT_STATIC;
+/// Height of the road mesh above the track-pack elevation profile and corner
+/// banking, metres. Car placements add the same lift so tyres touch the road.
+pub const ROAD_SURFACE_LIFT_M: f32 = 0.02;
 const UP_ONLY: Vec3 = Vec3 {
     x: 0.0,
     y: 1.0,
@@ -92,6 +96,53 @@ pub fn surface_point(track: &TrackGeometry, s_m: f64, d_m: f64, lift: f32) -> Ve
         (frame.x + frame.left_x * d_m) as f32,
         elevation_at(track, s_m) + lift + bank_rise(track, s_m, d_m),
         (frame.z + frame.left_z * d_m) as f32,
+    )
+}
+
+/// Height, pitch and roll of a car resting on the road surface under its four
+/// wheel contact patches at world `(x, z)` and heading `yaw` (radians),
+/// using `near_s` as the local centreline window. A least-squares plane fit
+/// `y = a + b·z + c·x` gives height `a + ROAD_SURFACE_LIFT_M` at the car
+/// origin, pitch `atan(b)` (positive raises the nose) and roll `atan(-c)`
+/// (positive raises the left side). Render-only; uses no simulation state.
+pub fn car_ground_pose(
+    track: &TrackGeometry,
+    x: f64,
+    z: f64,
+    yaw: f64,
+    near_s: f64,
+) -> (f32, f32, f32) {
+    let (sin_yaw, cos_yaw) = yaw.sin_cos();
+    let mut sum_y = 0.0_f64;
+    let mut sum_z = 0.0_f64;
+    let mut sum_zz = 0.0_f64;
+    let mut sum_x2 = 0.0_f64;
+    let mut sum_zy = 0.0_f64;
+    let mut sum_xy = 0.0_f64;
+    for wheel in WHEEL_POSITIONS {
+        let local_x = f64::from(wheel.x);
+        let local_z = f64::from(wheel.z);
+        let px = x + sin_yaw * local_x + cos_yaw * local_z;
+        let pz = z - cos_yaw * local_x + sin_yaw * local_z;
+        let point = track.project_local_near(px, pz, near_s);
+        let height =
+            f64::from(elevation_at(track, point.s)) + f64::from(bank_rise(track, point.s, point.d));
+        sum_y += height;
+        sum_z += local_z;
+        sum_zz += local_z * local_z;
+        sum_x2 += local_x * local_x;
+        sum_zy += local_z * height;
+        sum_xy += local_x * height;
+    }
+    let count = WHEEL_POSITIONS.len() as f64;
+    let det = count * sum_zz - sum_z * sum_z;
+    let a = (sum_y * sum_zz - sum_zy * sum_z) / det;
+    let b = (count * sum_zy - sum_z * sum_y) / det;
+    let c = if sum_x2 > 1e-12 { sum_xy / sum_x2 } else { 0.0 };
+    (
+        (a + f64::from(ROAD_SURFACE_LIFT_M)) as f32,
+        b.atan() as f32,
+        (-c).atan() as f32,
     )
 }
 
@@ -770,7 +821,7 @@ fn push_road(mesh: &mut Mesh, track: &TrackGeometry) {
             surface_point(track, s, d, lift)
         };
         let colour = if (i / 6) % 2 == 0 { road_a } else { road_b };
-        let lift = 0.02;
+        let lift = ROAD_SURFACE_LIFT_M;
         mesh.push_quad_facing(
             point(a, s0, lw0, lift),
             point(b, s1, lw1, lift),
@@ -933,6 +984,110 @@ fn push_runoff(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack, length:
     }
 }
 
+/// Chord-deviation target used when subdividing barrier spans, metres. The
+/// sampling below keeps every drawn chord within 2 cm of the true offset
+/// curve.
+const BARRIER_CHORD_TOLERANCE_M: f64 = 0.012;
+/// Coarsest station step along a barrier (straights), metres.
+const BARRIER_MAX_STEP_M: f64 = 3.0;
+/// Finest station step along a barrier (tighter corners), metres.
+const BARRIER_MIN_STEP_M: f64 = 0.125;
+
+/// Horizontal point on a barrier line at station `s_m`, metres.
+fn barrier_plan_point(track: &TrackGeometry, s_m: f64, offset_m: f64) -> (f64, f64) {
+    let frame = track.frame(s_m);
+    (
+        frame.x + frame.left_x * offset_m,
+        frame.z + frame.left_z * offset_m,
+    )
+}
+
+/// Largest distance between the true barrier offset curve and the straight
+/// chord from `sa` to `sb`, sampled at eighth points between the ends, metres.
+fn barrier_chord_deviation(track: &TrackGeometry, offset_m: f64, sa: f64, sb: f64) -> f64 {
+    let (ax, az) = barrier_plan_point(track, sa, offset_m);
+    let (bx, bz) = barrier_plan_point(track, sb, offset_m);
+    let dx = bx - ax;
+    let dz = bz - az;
+    let len = dx.hypot(dz);
+    let mut worst = 0.0_f64;
+    for step in 1..8 {
+        let t = step as f64 / 8.0;
+        let (mx, mz) = barrier_plan_point(track, sa + (sb - sa) * t, offset_m);
+        let deviation = if len > 1e-12 {
+            ((mx - ax) * dz - (mz - az) * dx).abs() / len
+        } else {
+            (mx - ax).hypot(mz - az)
+        };
+        worst = worst.max(deviation);
+    }
+    worst
+}
+
+/// Appends the stations of one barrier span, splitting an interval whenever
+/// its chord cuts further than `BARRIER_CHORD_TOLERANCE_M` inside the true
+/// offset curve.
+fn push_barrier_interval(
+    out: &mut Vec<f64>,
+    track: &TrackGeometry,
+    offset_m: f64,
+    sa: f64,
+    sb: f64,
+    depth: u32,
+) {
+    if depth < 16
+        && sb - sa > BARRIER_MIN_STEP_M
+        && barrier_chord_deviation(track, offset_m, sa, sb) > BARRIER_CHORD_TOLERANCE_M
+    {
+        let middle = 0.5 * (sa + sb);
+        push_barrier_interval(out, track, offset_m, sa, middle, depth + 1);
+        push_barrier_interval(out, track, offset_m, middle, sb, depth + 1);
+    } else {
+        out.push(sb);
+    }
+}
+
+/// Adaptive station list for a barrier span at signed lateral offset
+/// `offset_m` (positive left): 3 m steps stay on straights and tighten on
+/// curves until the drawn chords follow the barrier curve within tolerance.
+fn barrier_stations(
+    track: &TrackGeometry,
+    offset_m: f64,
+    start: f64,
+    end: f64,
+    length: f64,
+) -> Vec<f64> {
+    let coarse = station_list(start, end, BARRIER_MAX_STEP_M, length);
+    let mut out = Vec::with_capacity(coarse.len() * 2);
+    let Some(&first) = coarse.first() else {
+        return out;
+    };
+    out.push(first);
+    for pair in coarse.windows(2) {
+        push_barrier_interval(&mut out, track, offset_m, pair[0], pair[1], 0);
+    }
+    out
+}
+
+/// Removes the station interval `opening` from a list of barrier sub-spans.
+fn subtract_span_openings(spans: &[(f64, f64)], opening: (f64, f64)) -> Vec<(f64, f64)> {
+    let (open_start, open_end) = opening;
+    let mut out = Vec::with_capacity(spans.len() + 1);
+    for &(start, end) in spans {
+        if open_end <= start || open_start >= end {
+            out.push((start, end));
+            continue;
+        }
+        if open_start > start {
+            out.push((start, open_start.min(end)));
+        }
+        if open_end < end {
+            out.push((open_end.max(start), end));
+        }
+    }
+    out
+}
+
 fn push_barriers(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack, length: f64) {
     for (barrier_index, barrier) in pack.barriers.iter().enumerate() {
         let sign = side_sign(barrier.side);
@@ -942,77 +1097,92 @@ fn push_barriers(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack, lengt
             BarrierKind::Guardrail => (rgb(0.58, 0.62, 0.68), 0.75, 0.10),
             BarrierKind::TyreBarrier => (rgb(0.72, 0.16, 0.12), 0.95, 0.75),
         };
-        let stations = station_list(barrier.start_s_m, barrier.end_s_m, 3.0, length);
-        for (index, pair) in stations.windows(2).enumerate() {
-            let (sa, sb) = (pair[0], pair[1]);
-            if sb <= sa {
+        let d = sign * barrier.offset_m;
+        // Pit walls are omitted across the openings where the pit lane path
+        // crosses the wall line.
+        let mut spans = vec![(barrier.start_s_m, barrier.end_s_m)];
+        if barrier.kind == BarrierKind::PitWall {
+            for &opening in track.pit_wall_openings() {
+                spans = subtract_span_openings(&spans, opening);
+            }
+        }
+        let mut index = 0usize;
+        for (span_start, span_end) in spans {
+            if span_end - span_start <= 1e-6 {
                 continue;
             }
-            let d = sign * barrier.offset_m;
-            let base_a = surface_point(track, sa, d, 0.0);
-            let base_b = surface_point(track, sb, d, 0.0);
-            let top_a = base_a + Vec3::new(0.0, height, 0.0);
-            let top_b = base_b + Vec3::new(0.0, height, 0.0);
-            let frame = track.frame(0.5 * (sa + sb));
-            let left = Vec3::new(frame.left_x as f32, 0.0, frame.left_z as f32);
-            let toward_track = left * (-sign as f32);
-            let thickness_colour = match barrier.kind {
-                BarrierKind::TyreBarrier => {
-                    if (index + barrier_index) % 2 == 0 {
-                        colour
-                    } else {
-                        rgb(0.86, 0.85, 0.82)
-                    }
+            let stations = barrier_stations(track, d, span_start, span_end, length);
+            for pair in stations.windows(2) {
+                let (sa, sb) = (pair[0], pair[1]);
+                if sb <= sa {
+                    continue;
                 }
-                BarrierKind::Guardrail => {
-                    if index % 2 == 0 {
-                        colour
-                    } else {
-                        rgb(0.50, 0.54, 0.60)
+                let base_a = surface_point(track, sa, d, 0.0);
+                let base_b = surface_point(track, sb, d, 0.0);
+                let top_a = base_a + Vec3::new(0.0, height, 0.0);
+                let top_b = base_b + Vec3::new(0.0, height, 0.0);
+                let frame = track.frame(0.5 * (sa + sb));
+                let left = Vec3::new(frame.left_x as f32, 0.0, frame.left_z as f32);
+                let toward_track = left * (-sign as f32);
+                let thickness_colour = match barrier.kind {
+                    BarrierKind::TyreBarrier => {
+                        if (index + barrier_index).is_multiple_of(2) {
+                            colour
+                        } else {
+                            rgb(0.86, 0.85, 0.82)
+                        }
                     }
-                }
-                _ => colour,
-            };
-            // Inner face (facing the track), outer face and top cap.
-            mesh.push_quad_facing(
-                base_a,
-                base_b,
-                top_b,
-                top_a,
-                toward_track,
-                thickness_colour,
-                S,
-            );
-            mesh.push_quad_facing(base_a, base_b, top_b, top_a, toward_track * -1.0, colour, S);
-            let half = toward_track * (thickness * 0.5);
-            mesh.push_quad_facing(
-                base_a + half + Vec3::new(0.0, height, 0.0),
-                base_b + half + Vec3::new(0.0, height, 0.0),
-                base_b - half + Vec3::new(0.0, height, 0.0),
-                base_a - half + Vec3::new(0.0, height, 0.0),
-                UP_ONLY,
-                rgb(0.78, 0.80, 0.84),
-                S,
-            );
-            // A coloured sponsor band on every few pit-wall segments.
-            if barrier.kind == BarrierKind::PitWall && index % 5 == 2 {
-                let band = match (index / 5) % 4 {
-                    0 => rgb(0.85, 0.12, 0.10),
-                    1 => rgb(0.08, 0.25, 0.62),
-                    2 => rgb(0.95, 0.78, 0.10),
-                    _ => rgb(0.08, 0.55, 0.30),
+                    BarrierKind::Guardrail => {
+                        if index.is_multiple_of(2) {
+                            colour
+                        } else {
+                            rgb(0.50, 0.54, 0.60)
+                        }
+                    }
+                    _ => colour,
                 };
-                let lift = Vec3::new(0.0, 0.20, 0.0);
-                let inset = toward_track * 0.012;
+                // Inner face (facing the track), outer face and top cap.
                 mesh.push_quad_facing(
-                    base_a + lift + inset,
-                    base_b + lift + inset,
-                    base_b + lift + inset + Vec3::new(0.0, 0.42, 0.0),
-                    base_a + lift + inset + Vec3::new(0.0, 0.42, 0.0),
+                    base_a,
+                    base_b,
+                    top_b,
+                    top_a,
                     toward_track,
-                    band,
+                    thickness_colour,
                     S,
                 );
+                mesh.push_quad_facing(base_a, base_b, top_b, top_a, toward_track * -1.0, colour, S);
+                let half = toward_track * (thickness * 0.5);
+                mesh.push_quad_facing(
+                    base_a + half + Vec3::new(0.0, height, 0.0),
+                    base_b + half + Vec3::new(0.0, height, 0.0),
+                    base_b - half + Vec3::new(0.0, height, 0.0),
+                    base_a - half + Vec3::new(0.0, height, 0.0),
+                    UP_ONLY,
+                    rgb(0.78, 0.80, 0.84),
+                    S,
+                );
+                // A coloured sponsor band on every few pit-wall segments.
+                if barrier.kind == BarrierKind::PitWall && index % 5 == 2 {
+                    let band = match (index / 5) % 4 {
+                        0 => rgb(0.85, 0.12, 0.10),
+                        1 => rgb(0.08, 0.25, 0.62),
+                        2 => rgb(0.95, 0.78, 0.10),
+                        _ => rgb(0.08, 0.55, 0.30),
+                    };
+                    let lift = Vec3::new(0.0, 0.20, 0.0);
+                    let inset = toward_track * 0.012;
+                    mesh.push_quad_facing(
+                        base_a + lift + inset,
+                        base_b + lift + inset,
+                        base_b + lift + inset + Vec3::new(0.0, 0.42, 0.0),
+                        base_a + lift + inset + Vec3::new(0.0, 0.42, 0.0),
+                        toward_track,
+                        band,
+                        S,
+                    );
+                }
+                index += 1;
             }
         }
     }
@@ -2023,10 +2193,13 @@ fn push_trees(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
 #[cfg(test)]
 mod tests {
     use super::{
-        HARBOUR_WATER_Y, bank_rise, build_scenery, elevation_at, harbour_frames, hash01,
-        inside_harbour, station_list,
+        BARRIER_MAX_STEP_M, HARBOUR_WATER_Y, ROAD_SURFACE_LIFT_M, bank_rise, barrier_plan_point,
+        barrier_stations, build_scenery, car_ground_pose, elevation_at, harbour_frames, hash01,
+        inside_harbour, station_list, subtract_span_openings,
     };
-    use engine::track::{TrackGeometry, TrackPack};
+    use crate::render::car::{CarVisual, WHEEL_POSITIONS, team_palette};
+    use crate::render::math::Vec3;
+    use engine::track::{BarrierKind, TrackGeometry, TrackPack};
 
     fn shipped(circuit: &str) -> TrackGeometry {
         let path = format!(
@@ -2264,6 +2437,270 @@ mod tests {
         for i in 0..100u32 {
             let h = hash01(i, i * 7 + 1);
             assert!((0.0..=1.0).contains(&h));
+        }
+    }
+
+    #[test]
+    fn adaptive_barrier_stations_keep_chords_within_tolerance_and_stay_coarse_on_straights() {
+        for circuit in ["monza", "suzuka", "buddh", "cota", "monaco"] {
+            let track = shipped(circuit);
+            let length = track.length_m();
+            for barrier in &track.pack().barriers {
+                let offset = super::side_sign(barrier.side) * barrier.offset_m;
+                let mut spans = vec![(barrier.start_s_m, barrier.end_s_m)];
+                if barrier.kind == BarrierKind::PitWall {
+                    for &opening in track.pit_wall_openings() {
+                        spans = subtract_span_openings(&spans, opening);
+                    }
+                }
+                for (start, end) in spans {
+                    if end - start <= 1e-6 {
+                        continue;
+                    }
+                    let stations = barrier_stations(&track, offset, start, end, length);
+                    assert!(
+                        stations.windows(2).all(|pair| pair[1] > pair[0]),
+                        "{circuit} barrier `{}` stations are not increasing",
+                        barrier.name
+                    );
+                    for pair in stations.windows(2) {
+                        let (sa, sb) = (pair[0], pair[1]);
+                        let (ax, az) = barrier_plan_point(&track, sa, offset);
+                        let (bx, bz) = barrier_plan_point(&track, sb, offset);
+                        let (dx, dz) = (bx - ax, bz - az);
+                        let len = dx.hypot(dz);
+                        for step in 1..12 {
+                            let s = sa + (sb - sa) * step as f64 / 12.0;
+                            let (mx, mz) = barrier_plan_point(&track, s, offset);
+                            let deviation = if len > 1e-12 {
+                                ((mx - ax) * dz - (mz - az) * dx).abs() / len
+                            } else {
+                                (mx - ax).hypot(mz - az)
+                            };
+                            assert!(
+                                deviation <= 0.02,
+                                "{circuit} barrier `{}` chord {sa:.2}–{sb:.2} m cuts {deviation:.4} m inside the true curve",
+                                barrier.name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Straights keep the coarse 3 m base step.
+        let monza = monza();
+        let straight = monza
+            .pack()
+            .barriers
+            .iter()
+            .find(|barrier| barrier.name == "main_straight_right")
+            .expect("Monza main straight right barrier");
+        let stations = barrier_stations(&monza, -straight.offset_m, 150.0, 550.0, monza.length_m());
+        let gaps: Vec<f64> = stations.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let widest = gaps.iter().copied().fold(0.0_f64, f64::max);
+        assert!(
+            widest > 2.9 && widest <= BARRIER_MAX_STEP_M + 1e-9,
+            "straight barrier stations should stay coarse (3 m base): widest gap {widest:.3} m"
+        );
+        assert!(
+            gaps.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 1e-6),
+            "straight barrier should not be subdivided: gaps {gaps:?}"
+        );
+    }
+
+    fn wheel_contact_error(track: &TrackGeometry, visual: &CarVisual, near_s: f64) -> f32 {
+        let model = visual.model();
+        WHEEL_POSITIONS
+            .iter()
+            .map(|wheel| {
+                let world = model.transform_point(Vec3::new(wheel.x, 0.0, wheel.z));
+                let point = track.project_local_near(world.x as f64, world.z as f64, near_s);
+                let road = elevation_at(track, point.s)
+                    + bank_rise(track, point.s, point.d)
+                    + ROAD_SURFACE_LIFT_M;
+                (world.y - road).abs()
+            })
+            .fold(0.0_f32, f32::max)
+    }
+
+    fn visual_at(track: &TrackGeometry, s_m: f64, lateral_m: f64) -> (CarVisual, f32) {
+        let frame = track.frame(s_m);
+        let x = frame.x + frame.left_x * lateral_m;
+        let z = frame.z + frame.left_z * lateral_m;
+        let yaw = frame.tangent_z.atan2(frame.tangent_x);
+        let (y, pitch_rad, roll_rad) = car_ground_pose(track, x, z, yaw, s_m);
+        let visual = CarVisual {
+            x: x as f32,
+            y,
+            z: z as f32,
+            yaw: yaw as f32,
+            steer_rad: 0.0,
+            wheel_spin_rad: 0.0,
+            front_flap_rad: 0.0,
+            rear_flap_rad: 0.0,
+            pitch_rad,
+            roll_rad,
+            palette: team_palette(0, true),
+        };
+        let error = wheel_contact_error(track, &visual, s_m);
+        (visual, error)
+    }
+
+    #[test]
+    fn flat_road_grounds_tyres_on_the_lifted_road_mesh() {
+        let monza = monza();
+        let mut pack = monza.pack().clone();
+        for anchor in &mut pack.elevation_profile.anchors {
+            anchor.y_m = 0.0;
+        }
+        for corner in &mut pack.corners {
+            corner.bank_deg = None;
+        }
+        let flat = TrackGeometry::new(pack);
+        let frame = flat.frame(300.0);
+        let yaw = frame.tangent_z.atan2(frame.tangent_x);
+        let (y, pitch, roll) = car_ground_pose(&flat, frame.x, frame.z, yaw, 300.0);
+        assert!(
+            (y - ROAD_SURFACE_LIFT_M).abs() < 1e-4,
+            "flat car height should equal the road mesh lift {ROAD_SURFACE_LIFT_M}, got {y}"
+        );
+        assert!(pitch.abs() < 1e-4 && roll.abs() < 1e-4);
+    }
+
+    #[test]
+    fn car_ground_pose_reports_uphill_pitch_and_banked_roll_signs() {
+        let cota = shipped("cota");
+        let length = cota.length_m();
+        let slope_at = |s: f64| (elevation_at(&cota, s + 2.5) - elevation_at(&cota, s - 2.5)) / 5.0;
+        let uphill = (0..(length as usize))
+            .map(|i| i as f64)
+            .max_by(|&a, &b| slope_at(a).total_cmp(&slope_at(b)))
+            .expect("COTA has a station");
+        let (climb, _) = visual_at(&cota, uphill, 0.0);
+        assert!(
+            climb.pitch_rad > 0.04,
+            "uphill slope {:.3} should give a positive nose-up pitch, got {:.4} rad",
+            slope_at(uphill),
+            climb.pitch_rad
+        );
+        let downhill = (0..(length as usize))
+            .map(|i| i as f64)
+            .min_by(|&a, &b| slope_at(a).total_cmp(&slope_at(b)))
+            .expect("COTA has a station");
+        let (descent, _) = visual_at(&cota, downhill, 0.0);
+        assert!(
+            descent.pitch_rad < -0.04,
+            "downhill slope {:.3} should give a negative nose-down pitch, got {:.4} rad",
+            slope_at(downhill),
+            descent.pitch_rad
+        );
+
+        let buddh = shipped("buddh");
+        assert!(
+            buddh.bank_deg_at(3400.0) > 5.0,
+            "Buddh Turn 10-12 should be banked"
+        );
+        let (banked, _) = visual_at(&buddh, 3400.0, 0.0);
+        assert!(
+            banked.roll_rad > 0.08,
+            "positive bank raises the left edge and gives positive roll, got {:.4} rad",
+            banked.roll_rad
+        );
+        let model = banked.model();
+        let left = model.transform_point(Vec3::new(-1.0, 0.0, 0.0));
+        let right = model.transform_point(Vec3::new(1.0, 0.0, 0.0));
+        assert!(
+            left.y > right.y,
+            "banked car should sit higher on the left than the right"
+        );
+    }
+
+    #[test]
+    fn four_wheel_plane_fit_keeps_tyres_on_the_road_at_steep_sections_and_crests() {
+        for circuit in ["monza", "suzuka", "buddh", "cota", "monaco"] {
+            let track = shipped(circuit);
+            let length = track.length_m();
+            let slope_at =
+                |s: f64| (elevation_at(&track, s + 2.5) - elevation_at(&track, s - 2.5)) / 5.0;
+            let mut steepest = (0.0_f32, 0.0_f64);
+            let mut crest = (0.0_f32, 0.0_f64);
+            let mut valley = (0.0_f32, 0.0_f64);
+            for index in 0..(length as usize) {
+                let s = index as f64;
+                let here = slope_at(s).abs();
+                if here > steepest.0 {
+                    steepest = (here, s);
+                }
+                let before = slope_at(s - 1.0);
+                let after = slope_at(s + 1.0);
+                if before > 0.01 && after < -0.01 && before - after > crest.0 {
+                    crest = (before - after, s);
+                }
+                if before < -0.01 && after > 0.01 && after - before > valley.0 {
+                    valley = (after - before, s);
+                }
+            }
+            let mut stations = vec![steepest.1];
+            if circuit == "buddh" {
+                stations.push(3400.0);
+            }
+            if crest.0 > 0.0 {
+                stations.push(crest.1);
+            }
+            if valley.0 > 0.0 {
+                stations.push(valley.1);
+            }
+            for s in stations {
+                for lateral in [-1.2, 0.0, 1.2] {
+                    let (_, error) = visual_at(&track, s, lateral);
+                    assert!(
+                        error <= 0.012,
+                        "{circuit} s={s:.1} lateral {lateral}: wheel bottom off the road by {error:.4} m"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drawn_pit_wall_stations_leave_openings_for_the_pit_lane_crossings() {
+        for circuit in ["monza", "suzuka", "buddh", "cota", "monaco"] {
+            let track = shipped(circuit);
+            let length = track.length_m();
+            let openings = track.pit_wall_openings();
+            assert_eq!(openings.len(), 2, "{circuit}: two pit lane crossings");
+            for barrier in &track.pack().barriers {
+                if barrier.kind != BarrierKind::PitWall {
+                    continue;
+                }
+                let offset = super::side_sign(barrier.side) * barrier.offset_m;
+                let mut spans = vec![(barrier.start_s_m, barrier.end_s_m)];
+                for &opening in openings {
+                    spans = subtract_span_openings(&spans, opening);
+                }
+                let mut stations = Vec::new();
+                for (start, end) in &spans {
+                    stations.extend(barrier_stations(&track, offset, *start, *end, length));
+                }
+                for &(open_start, open_end) in openings {
+                    if open_start < barrier.start_s_m || open_end > barrier.end_s_m {
+                        continue;
+                    }
+                    assert!(
+                        stations
+                            .iter()
+                            .all(|&s| s <= open_start + 1e-6 || s >= open_end - 1e-6),
+                        "{circuit} barrier `{}`: drawn station inside opening {open_start:.2}–{open_end:.2} m",
+                        barrier.name
+                    );
+                    assert!(
+                        stations.iter().any(|&s| (s - open_start).abs() < 1e-6)
+                            && stations.iter().any(|&s| (s - open_end).abs() < 1e-6),
+                        "{circuit} barrier `{}`: wall edges should meet the opening {open_start:.2}–{open_end:.2} m",
+                        barrier.name
+                    );
+                }
+            }
         }
     }
 }

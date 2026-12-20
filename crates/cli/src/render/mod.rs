@@ -34,6 +34,19 @@ pub const SHADOW_MAP_SIZE: u32 = 1024;
 const SHADOW_HALF_EXTENT_M: f32 = 52.0;
 /// Distance of the shadow light eye from the focus point, metres.
 const SHADOW_LIGHT_DISTANCE_M: f32 = 140.0;
+/// Nearest shadow-map depth from the light eye, metres (tight around the
+/// 140 m eye so the depth range is about 120 m instead of 307 m).
+const SHADOW_NEAR_M: f32 = 80.0;
+/// Farthest shadow-map depth from the light eye, metres.
+const SHADOW_FAR_M: f32 = 200.0;
+/// World-space depth bias applied when sampling the shadow map, metres: a
+/// few centimetres, so low casters (tyres, floor, sidepods) still cast.
+const SHADOW_DEPTH_BIAS_M: f32 = 0.035;
+/// Receiver normal offset before the light-space projection, metres: keeps
+/// grazing surfaces free of shadow acne without a large depth bias.
+const SHADOW_NORMAL_OFFSET_M: f32 = 0.06;
+/// Shadow depth bias in normalised light depth units.
+const SHADOW_DEPTH_BIAS_NDC: f32 = SHADOW_DEPTH_BIAS_M / (SHADOW_FAR_M - SHADOW_NEAR_M);
 /// Vertical field of view shared by every camera, used only for the clear colour.
 const CLEAR_COLOUR: wgpu::Color = wgpu::Color {
     r: 0.42,
@@ -136,7 +149,7 @@ pub struct FrameParams<'a> {
     pub pit_highlight: Option<PitHighlight>,
 }
 
-const SHADER: &str = r#"
+const SHADER_TEMPLATE: &str = r#"
 struct Globals {
     view_proj: mat4x4<f32>,
     light_view_proj: mat4x4<f32>,
@@ -262,14 +275,17 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     return vec4<f32>(col, 1.0);
 }
 
-fn sample_shadow(world_pos: vec3<f32>, ndl: f32) -> f32 {
-    let light_clip = globals.light_view_proj * vec4<f32>(world_pos, 1.0);
+fn sample_shadow(world_pos: vec3<f32>, normal: vec3<f32>, ndl: f32) -> f32 {
+    let offset_world = world_pos + normal * __SHADOW_NORMAL_OFFSET__;
+    let light_clip = globals.light_view_proj * vec4<f32>(offset_world, 1.0);
     let ndc = light_clip.xyz / light_clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
         return 1.0;
     }
-    let bias = 0.0016 + 0.0014 * (1.0 - clamp(ndl, 0.0, 1.0));
+    // World depth bias is a few centimetres; a small slope term helps near
+    // grazing sun angles without detaching contact shadows.
+    let bias = __SHADOW_DEPTH_BIAS_NDC__ * (1.0 + 0.5 * (1.0 - clamp(ndl, 0.0, 1.0)));
     let texel = 1.0 / 1024.0;
     var sum = 0.0;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
@@ -286,7 +302,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let l = normalize(globals.sun_dir.xyz);
     let ndl = max(dot(n, l), 0.0);
-    let shadow = mix(1.0, sample_shadow(in.world, ndl), globals.params.x);
+    let shadow = mix(1.0, sample_shadow(in.world, n, ndl), globals.params.x);
     let sky_ambient = vec3<f32>(0.34, 0.44, 0.62);
     let ground_ambient = vec3<f32>(0.20, 0.17, 0.13);
     let ambient = mix(ground_ambient, sky_ambient, clamp(n.y * 0.5 + 0.5, 0.0, 1.0)) * globals.params.y;
@@ -368,6 +384,19 @@ fn fs_rain(in: RainOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.80, 0.86, 0.94, clamp(alpha * wet, 0.0, 0.45));
 }
 "#;
+/// Shader source with the shadow bias constants substituted from the Rust
+/// constants above, so the unit test pins the world-space bias the GPU runs.
+fn shader_source() -> String {
+    SHADER_TEMPLATE
+        .replace(
+            "__SHADOW_DEPTH_BIAS_NDC__",
+            &format!("{SHADOW_DEPTH_BIAS_NDC:.8}"),
+        )
+        .replace(
+            "__SHADOW_NORMAL_OFFSET__",
+            &format!("{SHADOW_NORMAL_OFFSET_M:.4}"),
+        )
+}
 
 const PART_BODY: usize = 0;
 const PART_WHEEL: usize = 1;
@@ -509,7 +538,7 @@ impl Renderer {
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("130r 3d view shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(shader_source().into()),
         });
 
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -907,8 +936,8 @@ impl Renderer {
         let light_proj = Mat4::orthographic(
             SHADOW_HALF_EXTENT_M,
             SHADOW_HALF_EXTENT_M,
-            1.0,
-            SHADOW_LIGHT_DISTANCE_M * 2.2,
+            SHADOW_NEAR_M,
+            SHADOW_FAR_M,
         );
         let light_view_proj = light_proj.mul(&light_view);
         let cam = params.camera;
@@ -1236,6 +1265,77 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
         match future.as_mut().poll(&mut context) {
             Poll::Ready(value) => return value,
             Poll::Pending => std::thread::yield_now(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        SHADOW_DEPTH_BIAS_M, SHADOW_DEPTH_BIAS_NDC, SHADOW_FAR_M, SHADOW_LIGHT_DISTANCE_M,
+        SHADOW_NEAR_M, SHADOW_NORMAL_OFFSET_M, shader_source,
+    };
+    use crate::render::math::Mat4;
+
+    #[test]
+    fn shadow_bias_is_a_few_centimetres_of_world_depth_and_low_casters_still_cast() {
+        let range = SHADOW_FAR_M - SHADOW_NEAR_M;
+        let depth_bias_world = SHADOW_DEPTH_BIAS_NDC * range;
+        assert!(
+            (depth_bias_world - SHADOW_DEPTH_BIAS_M).abs() < 1e-6,
+            "depth bias maps to {depth_bias_world:.3} m"
+        );
+        // World shift along the light ray: depth bias with its grazing slope
+        // term plus the normal-offset projection (normal offset * ndl).
+        let world_bias = |ndl: f32| {
+            SHADOW_DEPTH_BIAS_M * (1.0 + 0.5 * (1.0 - ndl)) + SHADOW_NORMAL_OFFSET_M * ndl
+        };
+        let max_bias = (0..=20)
+            .map(|step| world_bias(step as f32 / 20.0))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_bias <= 0.10,
+            "world-space bias bound {max_bias:.3} m should stay under 10 cm"
+        );
+        // The old 307 m depth range with 0.003 NDC bias was about 0.92 m and
+        // hid every caster below the upper body. A tyre top is 0.72 m tall.
+        let tyre_top_m = 0.72_f32;
+        assert!(
+            max_bias * 1.5 < tyre_top_m,
+            "tyres and floor must be taller than the bias/slope margin"
+        );
+        // The light eye sits 140 m from the focus, inside the 80..200 m range.
+        let near = SHADOW_NEAR_M;
+        let far = SHADOW_FAR_M;
+        let eye = SHADOW_LIGHT_DISTANCE_M;
+        assert!(
+            near > 60.0 && far < 220.0 && (eye - near) > 40.0 && (far - eye) > 40.0,
+            "light eye {eye} m should sit well inside the {near}..{far} m shadow range"
+        );
+        let sources = shader_source();
+        assert!(sources.contains(&format!("{SHADOW_NORMAL_OFFSET_M:.4}")));
+        assert!(sources.contains(&format!("{SHADOW_DEPTH_BIAS_NDC:.8}")));
+        assert!(!sources.contains("0.0016"), "old large shader bias remains");
+    }
+
+    #[test]
+    fn shadow_depth_range_contains_the_focus_and_near_ground_receivers() {
+        let proj = Mat4::orthographic(52.0, 52.0, SHADOW_NEAR_M, SHADOW_FAR_M);
+        let ndc_depth = |depth: f32| {
+            let clip = proj.transform_vec4([0.0, 0.0, -depth, 1.0]);
+            clip[2] / clip[3]
+        };
+        // A ground receiver at the focus is SHADOW_LIGHT_DISTANCE_M from the eye.
+        let focus_ndc = ndc_depth(SHADOW_LIGHT_DISTANCE_M);
+        assert!(focus_ndc > 0.3 && focus_ndc < 0.7);
+        // Ground receivers +/-52 m across the shadow extent stay inside 0..1.
+        for offset in [-52.0_f32, 0.0, 52.0] {
+            let depth = SHADOW_LIGHT_DISTANCE_M + offset * 0.694;
+            let z = ndc_depth(depth);
+            assert!(
+                z > 0.0 && z < 1.0,
+                "receiver at offset {offset} m depth {z}"
+            );
         }
     }
 }

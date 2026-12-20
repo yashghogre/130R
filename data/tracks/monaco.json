@@ -6472,6 +6472,14 @@
     {
       "name": "nouvelle_chicane_left",
       "start_s_m": 2070.0,
+      "end_s_m": 2095.0,
+      "side": "left",
+      "offset_m": 4.9,
+      "kind": "concrete_wall"
+    },
+    {
+      "name": "nouvelle_chicane_exit_left",
+      "start_s_m": 2095.0,
       "end_s_m": 2175.0,
       "side": "left",
       "offset_m": 4.91,
@@ -6656,9 +6664,17 @@
     {
       "name": "nouvelle_chicane_right",
       "start_s_m": 2070.0,
+      "end_s_m": 2095.0,
+      "side": "right",
+      "offset_m": 8.1,
+      "kind": "tyre_barrier"
+    },
+    {
+      "name": "nouvelle_chicane_exit_right",
+      "start_s_m": 2095.0,
       "end_s_m": 2175.0,
       "side": "right",
-      "offset_m": 8.11,
+      "offset_m": 4.91,
       "kind": "tyre_barrier"
     },
     {

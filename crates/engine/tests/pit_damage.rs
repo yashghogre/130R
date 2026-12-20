@@ -645,10 +645,9 @@ fn beginner_pit_assist_stops_in_box_fits_chosen_compound_resets_wear_and_repairs
         "the lap should build Tyre wear before the stop, got {wear_before_stop:.4}"
     );
     assert_eq!(compound_at_completion, Some(Compound::Hard));
-    assert_eq!(
-        wear_at_completion,
-        Some(0.0),
-        "a fresh set resets Tyre wear to zero"
+    assert!(
+        wear_at_completion.is_some_and(|wear| (0.0..1e-6).contains(&wear)),
+        "a fresh set resets Tyre wear to zero (one release tick of creep is within 1e-6), got {wear_at_completion:?}"
     );
     assert_eq!(
         damage_at_completion,
@@ -1028,8 +1027,19 @@ fn wall_impacts_apply_aero_damage_and_keep_the_car_inside_the_barrier() {
     let station = 260.0;
     let frame = track.frame(station);
     let track_yaw = frame.tangent_z.atan2(frame.tangent_x);
-    let (left_barrier, _) = track.barrier_offsets(station);
-    let limit_d = left_barrier - engine::sim::CAR_HALF_WIDTH_M;
+    let footprint_overrun = |snapshot: &SessionSnapshot| -> f64 {
+        let (sin_yaw, cos_yaw) = snapshot.yaw.sin_cos();
+        engine::wall::CAR_FOOTPRINT_M
+            .iter()
+            .map(|&(local_x, local_z)| {
+                let px = snapshot.x + sin_yaw * local_x + cos_yaw * local_z;
+                let pz = snapshot.z - cos_yaw * local_x + sin_yaw * local_z;
+                let point = track.project_local_near(px, pz, snapshot.s_m);
+                let (left_barrier, _) = track.barrier_offsets(point.s);
+                point.d - left_barrier
+            })
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
 
     let drive_into_left_wall = |angle_rad: f64, speed_kmh: f64| -> Session {
         let mut session = Session::new(
@@ -1063,11 +1073,10 @@ fn wall_impacts_apply_aero_damage_and_keep_the_car_inside_the_barrier() {
         !light_snap.aero_damage.floor,
         "a light wall hit should not damage the floor"
     );
+    let light_overrun = footprint_overrun(&light_snap);
     assert!(
-        light_snap.d_m <= limit_d + 0.05,
-        "car centre must stay inside the barrier: d {:.2} > limit {:.2}",
-        light_snap.d_m,
-        limit_d
+        light_overrun <= 0.03,
+        "no part of the car may cross the barrier line after a light hit: overrun {light_overrun:.3} m"
     );
 
     // A hard perpendicular wall hit is heavy: front wing and floor.
@@ -1078,11 +1087,10 @@ fn wall_impacts_apply_aero_damage_and_keep_the_car_inside_the_barrier() {
         "a heavy wall hit should damage the front wing and the floor (damage {:?})",
         heavy_snap.aero_damage
     );
+    let heavy_overrun = footprint_overrun(&heavy_snap);
     assert!(
-        heavy_snap.d_m <= limit_d + 0.05,
-        "car centre stays inside the barrier, d = {:.2} (limit {:.2})",
-        heavy_snap.d_m,
-        limit_d
+        heavy_overrun <= 0.03,
+        "no part of the car may cross the barrier line after a heavy hit: overrun {heavy_overrun:.3} m"
     );
     // The wall costs speed on impact.
     assert!(

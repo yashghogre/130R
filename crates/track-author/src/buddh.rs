@@ -348,7 +348,7 @@ const BARRIERS_RIGHT: &[(&str, f64, f64, f64, BarrierKind)] = &[
         11.0,
         BarrierKind::Guardrail,
     ),
-    ("t4_right", 1850.0, 2040.0, 11.5, BarrierKind::Guardrail),
+    ("t4_right", 1850.0, 2040.0, 10.0, BarrierKind::Guardrail),
     ("t5_t7_right", 2040.0, 3000.0, 10.5, BarrierKind::Guardrail),
     ("t8_t9_right", 3000.0, 3184.0, 11.0, BarrierKind::Guardrail),
     (

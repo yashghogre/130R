@@ -16,7 +16,7 @@ use crate::render::camera::{CameraPose, CameraRig, CarPose};
 use crate::render::car::{CarMesh, CarVisual, INSTANCES_PER_CAR, push_car_instances, team_palette};
 use crate::render::math::Vec3;
 use crate::render::png::encode_png;
-use crate::render::scenery::{build_scenery, elevation_at, surface_point};
+use crate::render::scenery::{build_scenery, car_ground_pose, elevation_at, surface_point};
 use crate::render::{FrameParams, Instance, Renderer, weather_look};
 use crate::session_ui::load_track;
 
@@ -327,15 +327,24 @@ pub fn pose_on_track(track: &TrackGeometry, s_m: f64, lateral_m: f64) -> CarPose
 }
 
 fn visual_from_pose(
+    track: &TrackGeometry,
     pose: &CarPose,
+    station_s_m: f64,
     palette: crate::render::car::TeamPalette,
     straight: bool,
     spin: f32,
 ) -> CarVisual {
     let (front_flap_rad, rear_flap_rad) = CarVisual::flap_angles(straight);
+    let (y, pitch_rad, roll_rad) = car_ground_pose(
+        track,
+        pose.position.x as f64,
+        pose.position.z as f64,
+        pose.yaw as f64,
+        station_s_m,
+    );
     CarVisual {
         x: pose.position.x,
-        y: pose.position.y,
+        y,
         z: pose.position.z,
         yaw: pose.yaw,
         // Render-frame sign: positive points the front wheels to the right.
@@ -343,6 +352,8 @@ fn visual_from_pose(
         wheel_spin_rad: spin,
         front_flap_rad,
         rear_flap_rad,
+        pitch_rad,
+        roll_rad,
         palette,
     }
 }
@@ -428,7 +439,14 @@ pub fn render_gallery(out_dir: &Path, width: u32, height: u32) -> Result<Vec<Pat
                 None => {
                     let pose = pose_on_track(&track, scene.s_m, scene.lateral_m);
                     let palette = team_palette(0, true);
-                    let visual = visual_from_pose(&pose, palette, scene.straight_mode, 1.15);
+                    let visual = visual_from_pose(
+                        &track,
+                        &pose,
+                        scene.s_m,
+                        palette,
+                        scene.straight_mode,
+                        1.15,
+                    );
                     let mut instances = vec![Instance::default()];
                     push_car_instances(&mut instances, &car_mesh, &visual);
                     let speed_mps = (scene.speed_kmh / 3.6) as f32;
@@ -478,7 +496,8 @@ fn grid_pack(track: &TrackGeometry, player_slot: usize) -> Vec<(CarPose, CarVisu
             let is_player = index == player_slot;
             let team = if is_player { 0 } else { 1 + (index % 9) };
             let palette = team_palette(team, is_player);
-            let visual = visual_from_pose(&pose, palette, false, index as f32 * 0.7);
+            let visual =
+                visual_from_pose(track, &pose, slot.s_m, palette, false, index as f32 * 0.7);
             (pose, visual, index)
         })
         .collect()

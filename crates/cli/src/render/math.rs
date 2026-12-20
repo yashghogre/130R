@@ -131,6 +131,18 @@ impl Mat4 {
         )
     }
 
+    /// Right-handed rotation about local +z (car forward) by `angle`: +x
+    /// (right) turns toward +y, +y toward -x.
+    pub fn rotation_z(angle: f32) -> Mat4 {
+        let (s, c) = angle.sin_cos();
+        Mat4::from_cols(
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        )
+    }
+
     pub fn rotation_y(angle: f32) -> Mat4 {
         let (s, c) = angle.sin_cos();
         Mat4::from_cols(
