@@ -131,7 +131,11 @@ session starts (inside the menu's raw-mode terminal guard):
   wetness 0 (no rain streaks); Light rain uses wetness 0.55 (half-strength
   rain streaks, 11% darker asphalt) with a lighter grey-blue haze; Heavy rain
   uses wetness 1.0 (full rain streaks, 20% darker asphalt) with the cold dense
-  fog. The gallery's heavy-rain scenes use the Heavy rain look unchanged.
+  fog. The gallery's heavy-rain scenes use the Heavy rain look unchanged. While
+  the car is in the pit lane, a render-only ring and vertical light beam mark
+  the player's box: amber while driving in, red while stopped for service and
+  green after release (`pit_highlight` in `src/view3d.rs`, fed into the shader
+  through the `highlight` and `highlight_colour` globals).
 - **Cameras** (`camera.rs`): **Chase camera** (default, yaw-smoothed, behind
   and above), **T-cam** (above the airbox), **Cockpit camera** (driver's eye
   just ahead of the helmet, so the halo frames the view). Camera cycle key
@@ -146,13 +150,16 @@ session starts (inside the menu's raw-mode terminal guard):
   after the coarse sleep.
 - **HUD**: the session HUD (title, speed/gear/RPM/throttle/brake/aero/
   boost/overtake state, lap/times/battery/bias/Compound and Tyre wear,
-  sectors/delta/Weather preset, flags including `TYRE WEAR HIGH`) in rows
+  sectors/delta/Weather preset/Aero damage, flags including `TYRE WEAR HIGH`,
+  `AERO DAMAGE` and the pit prompts `PIT LIMITER ON`/`PIT LIMITER OFF`,
+  `PIT ASSIST`, `STOP IN PIT BOX`, `PIT STOP 1.2s` and `PIT RELEASE`) in rows
   0–4, camera and pause/quit status plus the key hint line in the bottom two
   rows. While the MFD is open (key `O`), those bottom rows show the current MFD
-  page summary and its key hints (the Info summary adds `Tyre <Compound> <wear>%`
-  and the Weather preset); the session keeps running. Pause and quit
-  confirmation text replaces the status row. See [controls.md](controls.md)
-  and [tyres-weather.md](tyres-weather.md).
+  page summary and its key hints (the Info summary adds `Tyre <Compound> <wear>%`,
+  the Weather preset and `Dmg <state>`; the Pit page summary shows the Pit
+  Compound and Aero damage); the session keeps running. Pause and quit
+  confirmation text replaces the status row. See [controls.md](controls.md),
+  [tyres-weather.md](tyres-weather.md) and [pit-damage.md](pit-damage.md).
 
 ## `130r doctor`
 

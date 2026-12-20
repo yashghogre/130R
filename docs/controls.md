@@ -33,13 +33,13 @@ their definition in `crates/engine/src/car.rs`, `crates/engine/src/input.rs` or
 | `X` | Active Aero | Toggles Corner/Straight Mode inside a Straight Mode zone. |
 | `[` / `]` | Brake bias rearward / forward | Shifts brake bias by 1% per press (45–72% front). |
 | `O` | MFD open/close | Opens the MFD overlay without pausing the session. |
-| `Tab` | MFD next page | Cycles Brakes → Differential → Energy → Info → Brakes. |
+| `Tab` | MFD next page | Cycles Brakes → Differential → Energy → Info → Pit → Brakes. |
 | `;` / `'` | MFD select up / down | Moves the selected row on the current page. |
 | `,` / `.` | MFD adjust down / up | Changes the selected value. |
 | `R` | Reset to track | Returns to the centreline and adds 5 s to the current lap. |
 | `H` | HUD detail | Canonical action (display detail toggle arrives with the HUD detail pass). |
 | `T` | Radio | Canonical action reserved for team radio messages. |
-| `\` | Pit limiter | Canonical action; manual pit lane behaviour arrives with pit stops. |
+| `\` | Pit limiter | Advanced: toggles the limiter on/off; caps throttle at the circuit's pit speed limit (80 km/h). Beginner: ignored (Pit Assist engages it automatically in the pit lane). |
 | `N` | Neutral | Canonical action. |
 | `C` | Camera cycle | 3D view only: Chase camera → T-cam → Cockpit camera. |
 | `Esc` | Pause | Freezes the session clock; `Q` then `Y` confirms quitting. |
@@ -50,9 +50,12 @@ Beginner drives with `W` throttle, `S` brake, `A`/`D` steer, `Space` Boost
 (hold), `Esc` pause and `C` camera cycle — nothing else is bound. Every aid is
 an independent boolean flag in `Assists` (`crates/engine/src/car.rs`); the
 Beginner preset sets all of them and Advanced (`Assists::default()`) leaves all
-of them off. Launch assist and Pit Assist are already flags in the Beginner
-preset but have no behaviour yet: Launch assist arrives with the race start and
-Pit Assist with pit stops.
+of them off. Launch assist is still a reserved flag (it arrives with the race
+start). Pit Assist now drives the pit lane: once the car enters the pit lane
+(steering onto the entry path or leaving the track ribbon into the lane
+corridor) it takes over steering, engages the 80 km/h limiter, brakes for the
+player's box, holds the 2 s stationary stop, fits the chosen Compound, repairs
+Aero damage and releases the car back onto the circuit.
 
 | Aid | Source / tuning | What Beginner does | Measured (headless Monza or test track) |
 | --- | --- | --- | --- |
@@ -67,6 +70,7 @@ Pit Assist with pit stops.
 | Automatic Active Aero | spec Beginner preset | Straight Mode on full throttle inside a Straight Mode zone; closes on braking (including automatic braking), lifting or zone end | Lap spends 14,978 ticks in Straight Mode with no toggle key; Advanced stays in Corner Mode without `X` |
 | Automatic Overtake Mode and energy | spec 2026 energy rules | Overtake Mode switches on for any lap unlocked at the detection point and ignores the manual toggle; deployment and harvesting stay automatic; Boost still deploys only while its hold key is held | With a 0.9 s gap, lap 2 starts with `overtake_available` and `overtake_active` true and a 4.5 MJ capacity, no manual key; Advanced lap 2 stays inactive until `Z`. Holding `Space` with throttle adds 150 kW (750 → 900 kW) and drains about 30 kJ more in 0.2 s |
 | Off-track recovery | research §7.1 (auto-reset with time loss) | After 1.0 s continuously off the track, the car is placed on the centreline at its current station, facing forward and at rest. No lap-time penalty is added; losing speed is the time loss. Counts as a reset on the HUD | Recovery fires 998 ms after the first off-track tick, `d = 0`, speed 0, clock unchanged except elapsed ticks; Advanced stays off track with 0 resets |
+| Pit Assist | research §5.3, §7.1; tuned in `session.rs` | In the pit lane, ignores player pedals/steering: follows the lane path (0.45 s lookahead, 7–24 m), engages the limiter for the whole visit, brakes to the limit and to `sqrt(2 × 9.0 × distance_to_box)`, holds the brake for the 2 s stop, fits the chosen Compound, repairs Aero damage, releases at the limit and hands back on rejoining the track | Beginner Monza stop: 2.000 s stationary, lane tarmac max 79.2 km/h against the 80 km/h limit, wear 17.31% before the stop and 0.00% at release, heavy damage repaired, chosen Hard Compound fitted; clean two-lap pit loss 24.418 s (246.560 s vs 222.142 s staying out) |
 
 **Measured clean Beginner lap (headless Monza, Dry, Soft, scripted driver
 using only `W` throttle, `A`/`D` steering and the automatic aids):** lap 1
@@ -256,7 +260,8 @@ recorded in the input log.
 | **Brakes** | Brake bias (front %), Brake migration (0–5) | Yes |
 | **Differential** | Entry, Mid, Exit lock (0–4 each) | Yes |
 | **Energy** | Engine map / fuel mode (Save/Race/Push), Fuel used (kg) | Engine map only |
-| **Info** | Active Aero, Overtake Mode state, Compound / Tyre wear (%), Weather preset, brake bias/migration, differential levels and active phase, engine map, fuel used, battery charge/capacity, power | Read-only |
+| **Info** | Active Aero, Overtake Mode state, Compound / Tyre wear (%), Weather preset, Aero damage, brake bias/migration, differential levels and active phase, engine map, fuel used, battery charge/capacity, power | Read-only |
+| **Pit** | Pit Compound (Soft / Medium / Hard in Dry; forced intermediate or wet in rain), Aero damage | Pit Compound in Dry only |
 
 In Textmode the MFD is a boxed panel over the map; in the 3D view its page
 summary and key hint replace the two bottom text rows around the image.
@@ -278,24 +283,39 @@ The session HUD (Textmode and the 3D view's five top text rows) shows:
   fixed Weather preset (wet presets in blue).
 - `TYRE WEAR HIGH` — flags-row warning once Tyre wear reaches the high-wear
   threshold (50%).
+- `AERO DMG None` / `Front wing` / `Floor` / `Front+Floor` — row 3 Aero damage
+  state; `AERO DAMAGE` joins the flags row while damaged (red).
+- `PIT LIMITER ON` — the limiter is active (Advanced manual toggle or Beginner
+  Pit Assist in the pit lane); `PIT LIMITER OFF` prompts an Advanced driver in
+  the pit lane to switch it on.
+- `PIT ASSIST`, `STOP IN PIT BOX`, `PIT STOP 1.2s` (countdown while stationary)
+  and `PIT RELEASE` — pit visit prompts in the flags row.
 
 ## Tests
 
 - Headless session/car boundary: `crates/engine/tests/controls.rs` (15 tests
   covering Active Aero, Overtake Mode thresholds and power/energy, Boost,
   deployment taper, all four harvest paths, lift-and-coast, brake bias and
-  migration, differential entry/mid/exit, engine map, MFD pages and default
-  bindings/rebinding) and `crates/engine/tests/tyres_weather.rs` (6 tests
-  covering Compound grip and wear ordering, Tyre wear raising lap time and the
-  high-wear warning, forced wet Compounds, wet braking distances, fixed
-  weather and Beginner aids in the wet; see [tyres-weather.md](tyres-weather.md)).
+  migration, differential entry/mid/exit, engine map, MFD pages including the
+  Pit page and default bindings/rebinding), `crates/engine/tests/tyres_weather.rs`
+  (6 tests covering Compound grip and wear ordering, Tyre wear raising lap time
+  and the high-wear warning, forced wet Compounds, wet braking distances, fixed
+  weather and Beginner aids in the wet; see [tyres-weather.md](tyres-weather.md))
+  and `crates/engine/tests/pit_damage.rs` (11 tests covering Pit Assist and the
+  manual pit stop, the manual limiter toggle, the 20–25 s pit loss, wall and car
+  impacts, Aero damage loads and repair, the MFD Pit page, log replay through a
+  stop, and the pit entry trigger on every circuit; see
+  [pit-damage.md](pit-damage.md)).
 - Terminal boundary: `crates/cli/tests/terminal.rs`
   (`monza_hud_shows_2026_controls_and_mfd_adjusts_without_pausing`,
+  `textmode_shows_pit_lane_box_stop_and_release_states_and_damage_repair`,
   `settings_rebinds_overtake_mode_and_persists_the_new_key`,
   `setup_light_and_heavy_rain_force_compounds_and_show_wet_textmode_state`,
   `dry_setup_defaults_to_medium_and_player_can_pick_soft`) and
   `crates/cli/tests/view3d.rs`
   (`three_d_view_hud_shows_2026_controls_and_mfd_rows`,
+  `three_d_view_shows_pit_box_stop_release_hud_and_damage_repair`,
   `three_d_view_heavy_rain_selection_shows_wet_hud_and_wet_scene_stats`,
   `autostart_with_light_rain_selects_the_light_rain_scene_and_shows_wet_hud`,
-  plus the existing flap-mesh test and the unit tests in `src/view3d.rs`).
+  plus the existing flap-mesh test and the unit tests in `src/view3d.rs`,
+  `src/textmode.rs` and `src/session_ui.rs`).

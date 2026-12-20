@@ -17,7 +17,7 @@ use engine::car::WeatherPreset;
 use engine::input::{ActionState, Bindings};
 use engine::log::{InputLog, TrackId};
 use engine::profile::Settings;
-use engine::session::{Session, SessionConfig, SessionSnapshot, interpolate_pose};
+use engine::session::{PitPhase, Session, SessionConfig, SessionSnapshot, interpolate_pose};
 use engine::sim::TickAccumulator;
 use engine::track::TrackGeometry;
 
@@ -32,7 +32,7 @@ use crate::render::car::{
 };
 use crate::render::math::{Mat4, Vec3};
 use crate::render::scenery::{bank_rise, build_racing_line, build_scenery, elevation_at};
-use crate::render::{FrameParams, Instance, Renderer, weather_look};
+use crate::render::{FrameParams, Instance, PitHighlight, Renderer, weather_look};
 use crate::session_ui::{self, PauseState, SessionOutcome, View};
 use crate::textmode::{INK_ACCENT, INK_DIM};
 use crate::tier::{self, AdaptiveResolution};
@@ -252,6 +252,7 @@ fn run_loop(
     layout: &mut Layout,
 ) -> Result<Option<(SessionOutcome, InputLog)>, String> {
     let mut session = Session::new(track.clone(), config);
+    session_ui::apply_test_start(&mut session);
     let mut state = PauseState::Running;
     let mut held = HeldKeys::new();
     let mut actions_pending = ActionState::default();
@@ -309,7 +310,7 @@ fn run_loop(
     while !established {
         let car = build_car(&rest_pose, &current, 0.0, 0.0, &mut instances, car_mesh);
         let _ = car;
-        let params = frame_params(&camera, &instances, focus, scene_time, weather);
+        let params = frame_params(&camera, &instances, focus, scene_time, weather, None);
         renderer.submit(0, &params)?;
         renderer.readback(0, &mut pixels)?;
         let wire = presenter
@@ -551,7 +552,14 @@ fn run_loop(
         // Submit this frame into the free staging slot, then present the
         // previous one: GPU readback overlaps the encode and terminal handoff.
         let slot = pending.as_ref().map_or(0, |item| 1 - item.slot);
-        let params = frame_params(&camera, &instances, focus, scene_time, weather);
+        let params = frame_params(
+            &camera,
+            &instances,
+            focus,
+            scene_time,
+            weather,
+            pit_highlight(track, &current, scene_time),
+        );
         renderer.submit(slot, &params)?;
         let current_dims = renderer.size();
 
@@ -676,6 +684,7 @@ fn frame_params<'a>(
     focus: Vec3,
     time: f32,
     weather: WeatherPreset,
+    pit_highlight: Option<PitHighlight>,
 ) -> FrameParams<'a> {
     let look = weather_look(weather);
     FrameParams {
@@ -690,7 +699,37 @@ fn frame_params<'a>(
         ambient: look.ambient,
         sun_intensity: look.sun_intensity,
         time,
+        pit_highlight,
     }
+}
+
+/// Render-only highlight at the player's pit box while the car visits the pit
+/// lane: amber ring while driving in, red while stopped for service and green
+/// after release. Never feeds the simulation.
+fn pit_highlight(
+    track: &TrackGeometry,
+    snapshot: &SessionSnapshot,
+    time: f32,
+) -> Option<PitHighlight> {
+    let (colour, pulse) = match snapshot.pit_phase {
+        PitPhase::OnTrack => return None,
+        PitPhase::InLane => ([1.0, 0.78, 0.15, 0.55], 0.85 + 0.15 * (time * 6.0).sin()),
+        PitPhase::Stopped => ([1.0, 0.12, 0.08, 0.85], 0.8 + 0.2 * (time * 10.0).sin()),
+        PitPhase::Released => ([0.15, 0.9, 0.32, 0.7], 0.9 + 0.1 * (time * 4.0).sin()),
+    };
+    let slot = usize::from(snapshot.pit_box_slot.saturating_sub(1));
+    let pit_box = track.pack().pit_lane.boxes.get(slot)?;
+    let ground = elevation_at(track, pit_box.s_m) + 0.05;
+    Some(PitHighlight {
+        centre: Vec3::new(pit_box.x as f32, ground, pit_box.z as f32),
+        radius: 2.2,
+        colour: [
+            colour[0],
+            colour[1],
+            colour[2],
+            colour[3] * pulse.clamp(0.0, 1.0),
+        ],
+    })
 }
 
 /// Car pose from a snapshot: simulation x/z, track elevation (and corner
@@ -983,6 +1022,65 @@ mod tests {
         let closes = text.matches("\x1b[?2026l").count();
         assert_eq!((opens, closes), (1, 1));
         assert_eq!(kitty::SYNC_BEGIN, b"\x1b[?2026h");
+    }
+
+    #[test]
+    fn pit_highlight_tracks_the_player_box_and_pit_phase() {
+        use crate::session_ui::load_track;
+        use engine::SteeringCalibration;
+        use engine::TrackId;
+        use engine::car::{Compound, WeatherPreset};
+        use engine::input::{ActionState, Preset};
+        use engine::session::{PIT_STOP_TICKS, PitPhase, Session, SessionConfig};
+        let track = load_track(TrackId::Monza).expect("Monza pack");
+        let config = SessionConfig {
+            preset: Preset::Beginner,
+            calibration: SteeringCalibration::X,
+            substeps: 4,
+            seed: 130,
+            weather: WeatherPreset::Dry,
+            compound: Compound::Medium,
+        };
+        let mut session = Session::new(track.clone(), config);
+        let initial = session.snapshot();
+        assert_eq!(initial.pit_phase, PitPhase::OnTrack);
+        assert!(super::pit_highlight(&track, &initial, 0.0).is_none());
+
+        // Park the car stationary in the player's box.
+        let slot = initial.pit_box_slot;
+        let box_s = track
+            .pit_box_lane_s_m(slot)
+            .expect("player box lane station");
+        let frame = track.pit_lane_frame(box_s);
+        let yaw = frame.tangent_z.atan2(frame.tangent_x);
+        session.place_car(frame.x, frame.z, yaw, 0.0, 1);
+        session.tick(ActionState::default()); // OnTrack -> InLane
+        session.tick(ActionState::default()); // InLane -> Stopped
+        let stopped = session.snapshot();
+        assert_eq!(stopped.pit_phase, PitPhase::Stopped);
+        let red = super::pit_highlight(&track, &stopped, 0.0).expect("stopped highlight");
+        assert!(
+            red.colour[0] > 0.8 && red.colour[1] < 0.3,
+            "stopped highlight should be red: {:?}",
+            red.colour
+        );
+        let pit_box = track.pit_box(slot).expect("box");
+        assert!((red.centre.x - pit_box.x as f32).abs() < 1e-3);
+        assert!((red.centre.z - pit_box.z as f32).abs() < 1e-3);
+        assert!(red.radius > 1.0);
+
+        // Complete the stop: Released shows the green highlight.
+        for _ in 0..PIT_STOP_TICKS {
+            session.tick(ActionState::default());
+        }
+        let released = session.snapshot();
+        assert_eq!(released.pit_phase, PitPhase::Released);
+        let green = super::pit_highlight(&track, &released, 0.0).expect("released highlight");
+        assert!(
+            green.colour[1] > 0.7 && green.colour[0] < 0.4,
+            "released highlight should be green: {:?}",
+            green.colour
+        );
     }
 
     #[test]

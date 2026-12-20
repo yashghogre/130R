@@ -48,6 +48,19 @@ pub const ELEVATION_RANGE_TOLERANCE_M: f64 = 0.5;
 pub const GRID_EDGE_MARGIN_M: f64 = 0.5;
 /// Minimum clearance between the pit lane centre and the track edge, in metres.
 pub const PIT_LANE_EDGE_MARGIN_M: f64 = 1.0;
+/// Half-width of the drivable pit lane around its centre path, metres
+/// (tuned to the shipped packs: lane centres sit 11.5-13.5 m from the
+/// centreline and pit boxes are about 3 m long, so 4.0 m covers the box and
+/// stays on the pit side of the track edge and pit wall).
+pub const PIT_LANE_HALF_WIDTH_M: f64 = 4.0;
+/// Lateral clearance from the pack racing line beyond which the lane path
+/// counts as separated from the racing line for pit entry commitment, metres.
+pub const PIT_ENTRY_CLEAR_M: f64 = 4.0;
+/// Distance from the lane centre path within which a car on the track counts
+/// as steering onto the pit entry path, metres.
+pub const PIT_ENTRY_TOLERANCE_M: f64 = 1.5;
+/// Lane station limit for the on-track pit entry commit, metres from entry.
+pub const PIT_ENTRY_ZONE_M: f64 = 100.0;
 /// Minimum clearance between a barrier and the track edge, in metres.
 pub const BARRIER_EDGE_MARGIN_M: f64 = 0.25;
 /// Largest station step between consecutive simulation ticks when matching a
@@ -292,6 +305,205 @@ pub struct PitBox {
     pub z: f64,
 }
 
+/// Projection of a world point onto the pit lane centre path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PitLanePoint {
+    /// Arc length along the pit lane path from the entry, m.
+    pub lane_s_m: f64,
+    /// Signed lateral offset from the lane centre (positive left), m.
+    pub lateral_m: f64,
+    /// Straight-line distance from the point to the lane centre path, m.
+    pub distance_m: f64,
+}
+
+/// Arc-length frames along the open pit lane path from entry to exit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PitLaneSamples {
+    frames: Vec<Frame>,
+    length_m: f64,
+    box_lane_s_m: Vec<f64>,
+}
+
+impl PitLaneSamples {
+    /// Samples frames along `pit.path`; box lane stations are projected onto
+    /// the same path so a stop can be aimed at the box.
+    pub fn new(pit: &PitLane) -> Self {
+        let points = &pit.path;
+        let count = points.len();
+        if count == 0 {
+            return Self {
+                frames: Vec::new(),
+                length_m: 0.0,
+                box_lane_s_m: Vec::new(),
+            };
+        }
+        let mut cumulative = Vec::with_capacity(count);
+        let mut total = 0.0;
+        for index in 0..count {
+            cumulative.push(total);
+            if index + 1 < count {
+                let next = points[index + 1];
+                total += (next[0] - points[index][0]).hypot(next[1] - points[index][1]);
+            }
+        }
+        let mut frames = Vec::with_capacity(count);
+        for index in 0..count {
+            let previous = points[index.saturating_sub(1)];
+            let next = points[(index + 1).min(count - 1)];
+            let dx = next[0] - previous[0];
+            let dz = next[1] - previous[1];
+            let norm = dx.hypot(dz);
+            let (tangent_x, tangent_z) = if norm > 0.0 {
+                (dx / norm, dz / norm)
+            } else {
+                (1.0, 0.0)
+            };
+            frames.push(Frame {
+                s_m: cumulative[index],
+                x: points[index][0],
+                z: points[index][1],
+                tangent_x,
+                tangent_z,
+                left_x: -tangent_z,
+                left_z: tangent_x,
+            });
+        }
+        let mut samples = Self {
+            frames,
+            length_m: total,
+            box_lane_s_m: Vec::new(),
+        };
+        samples.box_lane_s_m = pit
+            .boxes
+            .iter()
+            .map(|slot| samples.project(slot.x, slot.z).lane_s_m)
+            .collect();
+        samples
+    }
+
+    pub fn frames(&self) -> &[Frame] {
+        &self.frames
+    }
+
+    pub fn length_m(&self) -> f64 {
+        self.length_m
+    }
+
+    /// Interpolated frame at arc length `s_m`, clamped to the lane's ends.
+    pub fn at_s(&self, s_m: f64) -> Frame {
+        let count = self.frames.len();
+        if count == 0 {
+            return Frame {
+                s_m: 0.0,
+                x: 0.0,
+                z: 0.0,
+                tangent_x: 1.0,
+                tangent_z: 0.0,
+                left_x: 0.0,
+                left_z: 1.0,
+            };
+        }
+        if count == 1 || self.length_m <= 0.0 {
+            return self.frames[0];
+        }
+        let s = s_m.clamp(0.0, self.length_m);
+        let next_index = self.frames.partition_point(|frame| frame.s_m <= s);
+        if next_index == 0 {
+            return self.frames[0];
+        }
+        let index = (next_index - 1).min(count - 1);
+        let start = self.frames[index];
+        let end = self.frames[(index + 1).min(count - 1)];
+        let span = end.s_m - start.s_m;
+        let t = if span > 0.0 {
+            ((s - start.s_m) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let tangent_x = start.tangent_x + (end.tangent_x - start.tangent_x) * t;
+        let tangent_z = start.tangent_z + (end.tangent_z - start.tangent_z) * t;
+        let norm = tangent_x.hypot(tangent_z);
+        let (tangent_x, tangent_z) = if norm > 0.0 {
+            (tangent_x / norm, tangent_z / norm)
+        } else {
+            (start.tangent_x, start.tangent_z)
+        };
+        Frame {
+            s_m: s,
+            x: start.x + (end.x - start.x) * t,
+            z: start.z + (end.z - start.z) * t,
+            tangent_x,
+            tangent_z,
+            left_x: -tangent_z,
+            left_z: tangent_x,
+        }
+    }
+
+    /// Closest point on the open pit lane path to world `(x, z)`.
+    pub fn project(&self, x: f64, z: f64) -> PitLanePoint {
+        let count = self.frames.len();
+        if count == 0 {
+            return PitLanePoint {
+                lane_s_m: 0.0,
+                lateral_m: 0.0,
+                distance_m: f64::INFINITY,
+            };
+        }
+        if count == 1 {
+            let frame = self.frames[0];
+            let lateral = (x - frame.x) * frame.left_x + (z - frame.z) * frame.left_z;
+            let distance = (x - frame.x).hypot(z - frame.z);
+            return PitLanePoint {
+                lane_s_m: frame.s_m,
+                lateral_m: lateral,
+                distance_m: distance,
+            };
+        }
+        let mut best: Option<(f64, PitLanePoint)> = None;
+        for index in 0..count - 1 {
+            let a = self.frames[index];
+            let b = self.frames[index + 1];
+            let seg_x = b.x - a.x;
+            let seg_z = b.z - a.z;
+            let len2 = seg_x * seg_x + seg_z * seg_z;
+            if len2 <= 0.0 {
+                continue;
+            }
+            let len = len2.sqrt();
+            let t = (((x - a.x) * seg_x + (z - a.z) * seg_z) / len2).clamp(0.0, 1.0);
+            let px = a.x + seg_x * t;
+            let pz = a.z + seg_z * t;
+            let dx = x - px;
+            let dz = z - pz;
+            let dist2 = dx * dx + dz * dz;
+            let left_x = -seg_z / len;
+            let left_z = seg_x / len;
+            let candidate = PitLanePoint {
+                lane_s_m: a.s_m + len * t,
+                lateral_m: dx * left_x + dz * left_z,
+                distance_m: dist2.sqrt(),
+            };
+            if best.is_none_or(|(best_dist2, _)| dist2 < best_dist2) {
+                best = Some((dist2, candidate));
+            }
+        }
+        best.map_or(
+            PitLanePoint {
+                lane_s_m: 0.0,
+                lateral_m: 0.0,
+                distance_m: f64::INFINITY,
+            },
+            |(_, point)| point,
+        )
+    }
+
+    /// Pit lane station of box `slot` (1-based), if it exists.
+    pub fn box_lane_s_m(&self, slot: u8) -> Option<f64> {
+        let index = usize::from(slot.checked_sub(1)?);
+        self.box_lane_s_m.get(index).copied()
+    }
+}
+
 /// Side of the track relative to the direction of travel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -514,6 +726,18 @@ pub trait TrackModel {
         let _ = s_m;
         None
     }
+    /// True when world `(x, z)` lies within the pit lane corridor, even while
+    /// the lane still overlaps the track ribbon near entry and exit.
+    fn in_pit_corridor(&self, x: f64, z: f64) -> bool {
+        let _ = (x, z);
+        false
+    }
+    /// Left and right barrier offsets from the centreline at `s_m`, metres,
+    /// or `None` for a track without barriers.
+    fn barrier_offsets(&self, s_m: f64) -> Option<(f64, f64)> {
+        let _ = s_m;
+        None
+    }
 }
 
 /// A validated track pack with precomputed centreline frames and the queries
@@ -523,12 +747,77 @@ pub trait TrackModel {
 pub struct TrackGeometry {
     pack: TrackPack,
     samples: CenterlineSamples,
+    pit_lane: PitLaneSamples,
+    /// Barrier offset from the centreline per centreline frame, left and right, m.
+    left_barrier_m: Vec<f64>,
+    right_barrier_m: Vec<f64>,
+    /// Lane station from which the lane path has separated from the pack
+    /// racing line by `PIT_ENTRY_CLEAR_M`, m.
+    pit_entry_commit_s_m: f64,
 }
 
 impl TrackGeometry {
     pub fn new(pack: TrackPack) -> Self {
         let samples = CenterlineSamples::new(&pack.centerline);
-        Self { pack, samples }
+        let pit_lane = PitLaneSamples::new(&pack.pit_lane);
+        let (left_barrier_m, right_barrier_m) = barrier_offsets_per_frame(&pack, &samples);
+        let mut geometry = Self {
+            pack,
+            samples,
+            pit_lane,
+            left_barrier_m,
+            right_barrier_m,
+            pit_entry_commit_s_m: 0.0,
+        };
+        geometry.pit_entry_commit_s_m = geometry.compute_pit_entry_commit_s();
+        geometry
+    }
+
+    /// Lane station from which a car steering onto the pit path is committed
+    /// to the lane: the path is at least `PIT_ENTRY_CLEAR_M` from the pack
+    /// racing line, so a car following the racing line is not mistaken for a
+    /// pit-bound one. Zero when the lane separates from the racing line at
+    /// the entry itself.
+    pub fn pit_entry_commit_s_m(&self) -> f64 {
+        self.pit_entry_commit_s_m
+    }
+
+    /// True when world `(x, z)` is steering onto the pit entry path while
+    /// still on the track ribbon: within `PIT_ENTRY_TOLERANCE_M` of the lane
+    /// path, at or past the entry commitment station and inside the entry
+    /// zone. Leaving the track ribbon into the lane corridor also counts
+    /// (see `Session`).
+    pub fn in_pit_entry(&self, x: f64, z: f64) -> bool {
+        if self.pit_lane.length_m <= 0.0 {
+            return false;
+        }
+        let point = self.pit_lane.project(x, z);
+        point.lane_s_m <= PIT_ENTRY_ZONE_M
+            && point.lane_s_m >= self.pit_entry_commit_s_m
+            && point.distance_m <= PIT_ENTRY_TOLERANCE_M
+    }
+
+    fn compute_pit_entry_commit_s(&self) -> f64 {
+        let length = self.pit_lane.length_m;
+        if length <= 0.0 {
+            return 0.0;
+        }
+        let offsets = &self.pack.racing_line.offset_m;
+        if offsets.len() != self.samples.frames().len() {
+            return 0.0;
+        }
+        let mut commit = 0.0;
+        for frame in self.pit_lane.frames() {
+            if frame.s_m > length * 0.5 {
+                break;
+            }
+            let point = self.project(frame.x, frame.z);
+            let racing_offset = racing_line_offset_at(&self.pack, &self.samples, point.s);
+            if (point.d - racing_offset).abs() <= PIT_ENTRY_CLEAR_M {
+                commit = frame.s_m;
+            }
+        }
+        commit
     }
 
     pub fn pack(&self) -> &TrackPack {
@@ -539,8 +828,69 @@ impl TrackGeometry {
         &self.samples
     }
 
+    pub fn pit_lane_samples(&self) -> &PitLaneSamples {
+        &self.pit_lane
+    }
+
     pub fn length_m(&self) -> f64 {
         self.samples.length_m()
+    }
+
+    /// Speed limit of this circuit's pit lane, km/h.
+    pub fn pit_lane_speed_limit_kmh(&self) -> f64 {
+        self.pack.pit_lane.speed_limit_kmh
+    }
+
+    /// Closest point on the pit lane path to world `(x, z)`.
+    pub fn project_pit_lane(&self, x: f64, z: f64) -> PitLanePoint {
+        self.pit_lane.project(x, z)
+    }
+
+    /// Interpolated frame along the pit lane path at `lane_s_m`.
+    pub fn pit_lane_frame(&self, lane_s_m: f64) -> Frame {
+        self.pit_lane.at_s(lane_s_m)
+    }
+
+    /// True when world `(x, z)` lies within `PIT_LANE_HALF_WIDTH_M` of the
+    /// pit lane centre path.
+    pub fn in_pit_corridor(&self, x: f64, z: f64) -> bool {
+        if self.pit_lane.length_m <= 0.0 {
+            return false;
+        }
+        self.pit_lane.project(x, z).distance_m <= PIT_LANE_HALF_WIDTH_M
+    }
+
+    /// Pit box for a 1-based slot on this circuit.
+    pub fn pit_box(&self, slot: u8) -> Option<&PitBox> {
+        self.pack
+            .pit_lane
+            .boxes
+            .get(usize::from(slot.checked_sub(1)?))
+    }
+
+    /// Pit lane station of box `slot`, metres from the lane entry.
+    pub fn pit_box_lane_s_m(&self, slot: u8) -> Option<f64> {
+        self.pit_lane.box_lane_s_m(slot)
+    }
+
+    /// Left and right barrier offsets from the centreline at `s_m`, metres.
+    pub fn barrier_offsets(&self, s_m: f64) -> (f64, f64) {
+        let frames = self.samples.frames();
+        if frames.is_empty() {
+            let (left, right) = self.width_at(s_m);
+            return (left + 1.0, right + 1.0);
+        }
+        let length = self.samples.length_m();
+        let s = if length > 0.0 {
+            s_m.rem_euclid(length)
+        } else {
+            0.0
+        };
+        let index = frames
+            .partition_point(|frame| frame.s_m <= s)
+            .saturating_sub(1)
+            .min(frames.len() - 1);
+        (self.left_barrier_m[index], self.right_barrier_m[index])
     }
 
     pub fn frame(&self, s_m: f64) -> Frame {
@@ -835,6 +1185,89 @@ impl TrackModel for TrackGeometry {
 
     fn racing_line_speed_kmh(&self, s_m: f64) -> Option<f64> {
         TrackGeometry::racing_line_speed_kmh(self, s_m)
+    }
+
+    fn in_pit_corridor(&self, x: f64, z: f64) -> bool {
+        TrackGeometry::in_pit_corridor(self, x, z)
+    }
+
+    fn barrier_offsets(&self, s_m: f64) -> Option<(f64, f64)> {
+        Some(TrackGeometry::barrier_offsets(self, s_m))
+    }
+}
+
+/// Left and right barrier offsets at each centreline frame, from the pack's
+/// barrier segments; a side without a covering barrier falls back to the
+/// track edge plus `PIT_LANE_EDGE_MARGIN_M`.
+fn barrier_offsets_per_frame(
+    pack: &TrackPack,
+    samples: &CenterlineSamples,
+) -> (Vec<f64>, Vec<f64>) {
+    let frames = samples.frames();
+    let length = samples.length_m();
+    let mut left = Vec::with_capacity(frames.len());
+    let mut right = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let mut left_offset = None;
+        let mut right_offset = None;
+        for barrier in &pack.barriers {
+            if !station_in_span(barrier.start_s_m, barrier.end_s_m, frame.s_m, length) {
+                continue;
+            }
+            match barrier.side {
+                Side::Left => left_offset = Some(barrier.offset_m),
+                Side::Right => right_offset = Some(barrier.offset_m),
+            }
+        }
+        let (width_left, width_right) = pack.width_profile.sample(frame.s_m, length);
+        left.push(left_offset.unwrap_or(width_left + PIT_LANE_EDGE_MARGIN_M));
+        right.push(right_offset.unwrap_or(width_right + PIT_LANE_EDGE_MARGIN_M));
+    }
+    (left, right)
+}
+
+/// Racing-line lateral offset at `s_m`, metres, interpolated between the
+/// centreline frames.
+fn racing_line_offset_at(pack: &TrackPack, samples: &CenterlineSamples, s_m: f64) -> f64 {
+    let offsets = &pack.racing_line.offset_m;
+    let frames = samples.frames();
+    let length = samples.length_m();
+    if offsets.len() != frames.len() || frames.is_empty() || length <= 0.0 {
+        return 0.0;
+    }
+    let s = s_m.rem_euclid(length);
+    let next_index = frames.partition_point(|frame| frame.s_m <= s);
+    if next_index == 0 {
+        return offsets[0];
+    }
+    let index = next_index - 1;
+    let next = (index + 1) % frames.len();
+    let start_s = frames[index].s_m;
+    let end_s = if next == 0 {
+        frames[next].s_m + length
+    } else {
+        frames[next].s_m
+    };
+    let span = end_s - start_s;
+    let t = if span > 0.0 {
+        ((s - start_s) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    offsets[index] + (offsets[next] - offsets[index]) * t
+}
+
+/// True when `s_m` falls inside the station interval `start_s_m..=end_s_m`,
+/// wrapping across the start/finish line when `end_s_m < start_s_m`.
+fn station_in_span(start_s_m: f64, end_s_m: f64, s_m: f64, length_m: f64) -> bool {
+    if length_m <= 0.0 {
+        return false;
+    }
+    let s = s_m.rem_euclid(length_m);
+    if start_s_m <= end_s_m {
+        s >= start_s_m && s <= end_s_m
+    } else {
+        s >= start_s_m || s <= end_s_m
     }
 }
 

@@ -1028,6 +1028,63 @@ fn doctor_in_a_pipe_is_read_only_and_reports_no_probe() {
 }
 
 #[test]
+fn three_d_view_shows_pit_box_stop_release_hud_and_damage_repair() {
+    let dir = TempDir::new("3d-pit");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config);
+    env.push(("130R_TEST_PIT_START", "1"));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "> Monza"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select scheme", "Circuit: Monza", "Enter next"]);
+    // Up moves the default Advanced choice to Beginner, then Dry and Medium
+    // are the defaults in the next two steps.
+    session.send(b"\x1b[A");
+    session.wait_for_screen(&["> Beginner"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select weather", "Scheme: Beginner", "Enter next"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select starting Compound", "Weather: Dry", "Enter start"]);
+    session.send(b"\r");
+
+    session.wait_for_raw("first pit 3D view frame", |raw| {
+        first_frame_header(raw).is_some()
+    });
+    // Top HUD rows around the image: title, pit prompts, limiter, damage.
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Beginner",
+        "AERO DMG Front+Floor",
+        "AERO DAMAGE",
+        "PIT LIMITER ON",
+        "PIT ASSIST",
+        "STOP IN PIT BOX",
+        "Chase camera",
+    ]);
+    session.wait_for_screen(&["PIT STOP 1."]);
+    session.wait_for_screen(&[
+        "PIT RELEASE",
+        "AERO DMG None",
+        "PIT LIMITER ON",
+        "TYRE Medium 0%",
+    ]);
+    let frames = count_occurrences(&session.raw, b"\x1b[?2026h");
+    assert!(
+        frames >= 10,
+        "the 3D view should keep presenting frames through the pit stop, saw {frames}"
+    );
+
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
 fn three_d_view_hud_shows_2026_controls_and_mfd_rows() {
     let dir = TempDir::new("3d-controls");
     seed_profile(dir.path(), "Yash", None);

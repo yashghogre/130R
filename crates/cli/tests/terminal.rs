@@ -1647,7 +1647,8 @@ fn monza_hud_shows_2026_controls_and_mfd_adjusts_without_pausing() {
         mfd_token(screen, "Engine map / fuel").as_deref() == Some("Save")
     });
 
-    // Info page is read-only; pages wrap and the MFD closes again.
+    // Info page is read-only; the Pit page picks the Compound for the next
+    // stop and shows Aero damage; pages wrap and the MFD closes again.
     session.send(b"\t");
     session.wait_for_screen(&[
         "MFD - Info",
@@ -1656,10 +1657,24 @@ fn monza_hud_shows_2026_controls_and_mfd_adjusts_without_pausing() {
         "UNAVAILABLE",
         "Compound / Tyre wear",
         "Weather",
+        "Aero damage",
         "Battery",
     ]);
     session.send(b".");
     session.pump_for(Duration::from_millis(80));
+    session.send(b"\t");
+    session.wait_for_screen(&["MFD - Pit", "Pit Compound", "Medium", "Aero damage", "None"]);
+    session.wait_until("pit compound Medium", |screen| {
+        mfd_token(screen, "Pit Compound").as_deref() == Some("Medium")
+    });
+    session.send(b".");
+    session.wait_until("pit compound Hard", |screen| {
+        mfd_token(screen, "Pit Compound").as_deref() == Some("Hard")
+    });
+    session.send(b",");
+    session.wait_until("pit compound Medium again", |screen| {
+        mfd_token(screen, "Pit Compound").as_deref() == Some("Medium")
+    });
     session.send(b"\t");
     session.wait_for_screen(&["MFD - Brakes"]);
     session.send(b"o");
@@ -1995,6 +2010,93 @@ fn setup_light_and_heavy_rain_force_compounds_and_show_wet_textmode_state() {
     assert!(
         map_text(&screen).contains('█'),
         "Heavy rain Textmode map should still draw the circuit"
+    );
+
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn textmode_shows_pit_lane_box_stop_and_release_states_and_damage_repair() {
+    let dir = TempDir::new("textmode-pit");
+    seed_profile(dir.path(), "Yash");
+    let config_dir = dir.path().to_str().expect("utf-8 temp config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config_dir),
+        ("COLORTERM", "truecolor"),
+        ("130R_TEST_PIT_START", "1"),
+    ]);
+    enter_circuit_picker(&mut session);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Time Trial - Select scheme",
+        "Circuit: Monza",
+        "Beginner",
+        "Advanced",
+        "Enter next",
+    ]);
+    // Beginner is one row up from the default Advanced.
+    session.send(UP);
+    session.wait_for_screen(&["> Beginner"]);
+    session.send(b"\r");
+    step_through_weather_and_compound(&mut session, "Circuit: Monza", "Beginner");
+
+    // Pit lane approach: Pit Assist drives, limiter on, box prompt, heavy
+    // Aero damage shown in the HUD row and flags.
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Beginner",
+        "AERO DMG Front+Floor",
+        "AERO DAMAGE",
+        "PIT LIMITER ON",
+        "PIT ASSIST",
+        "STOP IN PIT BOX",
+    ]);
+    let screen = session.parser.screen().contents();
+    let map = map_text(&screen);
+    assert!(
+        map.contains('▣'),
+        "Textmode map should mark the player's pit box; screen:\n{screen}"
+    );
+    assert!(
+        map.contains('▓'),
+        "Textmode map should draw the pit lane; screen:\n{screen}"
+    );
+    let raw = session.raw_text();
+    assert!(
+        raw.contains("\x1b[38;2;170;180;195m"),
+        "Textmode pit lane should use the lighter pit ink"
+    );
+
+    // Stationary stop: countdown prompt, car stationary in its box.
+    session.wait_for_screen(&["PIT STOP 1."]);
+    let stopping = session.parser.screen().contents();
+    assert!(
+        stopping.contains("AERO DMG Front+Floor"),
+        "damage is still present while the stop runs; screen:\n{stopping}"
+    );
+    assert!(
+        stopping.contains("TYRE Medium 0%"),
+        "the tyres are replaced only on release; screen:\n{stopping}"
+    );
+
+    // Release: fresh tyres fitted (Medium default start), damage repaired.
+    session.wait_for_screen(&[
+        "PIT RELEASE",
+        "AERO DMG None",
+        "PIT LIMITER ON",
+        "TYRE Medium 0%",
+    ]);
+    let released = session.parser.screen().contents();
+    assert!(
+        !released.contains("AERO DAMAGE"),
+        "repaired damage should clear the flag; screen:\n{released}"
+    );
+    assert!(
+        released.contains('▣'),
+        "the box marker should remain on the map; screen:\n{released}"
     );
 
     session.send(&[0x03]);

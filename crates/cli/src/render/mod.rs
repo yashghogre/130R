@@ -105,6 +105,15 @@ pub fn weather_look(weather: WeatherPreset) -> SceneLook {
     }
 }
 
+/// Render-only pit box highlight: a ground ring and vertical beam at the
+/// player's box, coloured by the pit visit state. It never feeds the sim.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PitHighlight {
+    pub centre: Vec3,
+    pub radius: f32,
+    pub colour: [f32; 4],
+}
+
 /// Everything the renderer needs to draw one frame.
 pub struct FrameParams<'a> {
     pub camera: &'a CameraPose,
@@ -123,6 +132,8 @@ pub struct FrameParams<'a> {
     pub sun_intensity: f32,
     /// Elapsed scene time in seconds (render-only, for effects).
     pub time: f32,
+    /// Pit box ring and beam while the car is in the pit lane.
+    pub pit_highlight: Option<PitHighlight>,
 }
 
 const SHADER: &str = r#"
@@ -136,6 +147,8 @@ struct Globals {
     sun_dir: vec4<f32>,
     fog_colour: vec4<f32>,
     params: vec4<f32>,
+    highlight: vec4<f32>,
+    highlight_colour: vec4<f32>,
 };
 
 struct Instance {
@@ -295,6 +308,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dist = length(in.world - globals.cam_pos.xyz);
     let fog = 1.0 - exp(-dist * globals.fog_colour.w);
     col = mix(col, globals.fog_colour.rgb, clamp(fog, 0.0, 0.92));
+    let highlight_radius = globals.highlight.w;
+    if (highlight_radius > 0.0) {
+        let rel = in.world - globals.highlight.xyz;
+        let flat = length(rel.xz);
+        let ring = (1.0 - smoothstep(highlight_radius - 0.18, highlight_radius, flat))
+            * smoothstep(highlight_radius - 0.55, highlight_radius - 0.28, flat)
+            * (1.0 - smoothstep(0.05, 0.45, abs(rel.y)));
+        let beam = (1.0 - smoothstep(0.0, 0.34, flat))
+            * smoothstep(0.0, 0.4, rel.y)
+            * (1.0 - smoothstep(2.6, 4.4, rel.y));
+        let glow = clamp(ring + beam * 0.85, 0.0, 1.0) * globals.highlight_colour.a;
+        col = mix(col, globals.highlight_colour.rgb, glow);
+    }
     return vec4<f32>(col, 1.0);
 }
 
@@ -561,7 +587,7 @@ impl Renderer {
         });
         let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("3d view globals"),
-            size: 240,
+            size: 272,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -829,7 +855,7 @@ impl Renderer {
             car_indices,
             car_ranges,
             staging: targets.staging,
-            globals_scratch: Vec::with_capacity(240),
+            globals_scratch: Vec::with_capacity(272),
             instance_scratch: Vec::with_capacity(MAX_INSTANCES * 128),
         })
     }
@@ -923,6 +949,22 @@ impl Renderer {
             &mut self.globals_scratch,
             &[1.0, params.ambient, params.sun_intensity, 0.0],
         );
+        let highlight = params.pit_highlight;
+        let (highlight_centre, highlight_radius) = match highlight {
+            Some(item) => (item.centre, item.radius),
+            None => (Vec3::ZERO, 0.0),
+        };
+        push_f32s(
+            &mut self.globals_scratch,
+            &[
+                highlight_centre.x,
+                highlight_centre.y,
+                highlight_centre.z,
+                highlight_radius,
+            ],
+        );
+        let highlight_colour = highlight.map_or([0.0, 0.0, 0.0, 0.0], |item| item.colour);
+        push_f32s(&mut self.globals_scratch, &highlight_colour);
         self.queue
             .write_buffer(&self.globals_buffer, 0, &self.globals_scratch);
 
