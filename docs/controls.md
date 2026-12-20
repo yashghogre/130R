@@ -7,7 +7,8 @@ scheme (Beginner or Advanced), the Weather preset (Dry, Light rain or Heavy
 rain) and, in Dry only, the starting Compound (Soft, Medium or Hard; default
 Medium). Quick Race uses the same two schemes and asks for the circuit, scheme,
 Race distance (Short, Standard or Full), AI difficulty (Rookie, Pro, Expert,
-Legend), Weather preset, starting Compound in Dry and grid slot (default last).
+Legend), Weather preset, starting Compound in Dry, Team (the ten fictional
+teams, default Asterion Motorsport) and grid slot (1–20, default last).
 The choices fix the key layout, the assist flags, the tyres and what the 3D
 view and Textmode draw for that session. The scheme pickers in Time Trial and
 Quick Race start on **Beginner**; **Advanced** is one selection away. Every
@@ -17,8 +18,8 @@ The simulation stays deterministic: all of these controls are canonical
 `ActionState` bits logged per tick (`130RLOG4`, four bytes per tick, plus the
 Weather preset and starting Compound in the header). Compounds, Tyre wear and
 Weather presets are documented with their numbers in
-[tyres-weather.md](tyres-weather.md); Quick Race, the race start and the five
-AI drivers are documented in [race.md](race.md).
+[tyres-weather.md](tyres-weather.md); Quick Race, the fictional team roster,
+the race start and the 19 AI drivers are documented in [race.md](race.md).
 
 Sources for the rules: the 2026 regulations summary in the design research report
 (`.devlocal/research/terminal-f1-game-design.md`, §1.1, §1.2, §3.2, §5.7 and
@@ -189,8 +190,8 @@ Mode takes 4,902 ticks (9.804 s) and reaches 309.1 km/h — 78 ms sooner and
 - **Unavailable before the leader first crosses detection:** at the start of a
   session no toggle has any effect and the HUD shows `OVERTAKE --`. The first
   crossing of the detection point enables the system. The scripted gap to the car
-  ahead is supplied through `Session::set_car_ahead_gap_s` until race traffic
-  feeds it from positions.
+  ahead is supplied through `Session::set_car_ahead_gap_s`; in Quick Race the
+  race feeds it from live positions of all 19 AI cars.
 - **Next lap only:** crossing the start/finish line after an armed detection
   makes Overtake Mode **available** for that lap; the availability and the extra
   energy are cleared when the lap ends. The HUD shows `OVERTAKE NEXT` while armed
@@ -378,11 +379,13 @@ The session HUD (Textmode and the 3D view's five top text rows) shows:
 In **Quick Race** the same five HUD rows carry race information instead of the
 Time Trial lap, sector and delta rows:
 
+- Title row: `130R | Monza | Quick Race | Beginner | Pro | Yash (Asterion
+  Motorsport)` with the Player profile name and the chosen team.
 - Start panel before lights out: `START PRE-START 4.2s` or `RED LIGHTS 3 OF 5`,
   the five light glyphs (`●` red and bold for lit, `○` dim for unlit), the
   guidance line for the scheme and `REVS 9500 rpm OPTIMAL` (or `OVER-REV` /
   `LOW REVS`). Textmode also draws the centred start banner over the map.
-- Race row: `POS 3/6`, `LAP 1/3` (or `LAP 53/53` in Full), `TIME 0:12.345`
+- Race row: `POS 12/20`, `LAP 1/3` (or `LAP 53/53` in Full), `TIME 0:12.345`
   race clock, `LAST -:--.---`, `BEST -:--.---`, `GAP +1.234` (seconds to the
   car ahead; `LEADER` in P1, `+1 LAP` when lapped) and `TYRE Soft 22%`.
 - Second row: battery, brake bias, `AERO DMG`, weather, sector times `S1`–`S3`
@@ -395,12 +398,16 @@ Time Trial lap, sector and delta rows:
   later), `+5s PIT SPEEDING`, `+5s JUMP START`, `+5s COLLISION`,
   `+10s HEAVY COLLISION`, `+5s RESET TO TRACK`; an AI penalty includes the
   driver name (for example `+5s K. Vale PIT SPEEDING`).
-- Textmode draws AI cars as heading arrows in their team colours (blue,
-  orange, green, purple, teal) around the player's yellow arrow; the 3D view
-  renders all six cars (the player's car has the yellow driver marker) and the
-  same top HUD rows. The results screen replaces the race view when the player
-  crosses the line on the final lap (see [race.md](race.md)); its `PEN` column
-  shows each car's total time penalty.
+- Textmode draws the 19 AI cars as heading arrows in their ten team colours
+  (red, blue, orange, green, yellow, purple, teal, white, silver, gold) around
+  the player's yellow arrow; the 3D view renders all 20 cars (the player's car
+  wears the chosen team livery with the yellow driver marker) and the same top
+  HUD rows. The results screen replaces the race view when the player crosses
+  the line on the final lap: a 24-line table (header with Player profile name
+  and team, 20 rows with POS, DRIVER, TEAM, TIME/GAP, BEST LAP, TYRE, STOPS,
+  footer with fastest lap and the return prompt) so all 20 cars fit a 24-row
+  terminal without scrolling; its `PEN` column shows each car's total time
+  penalty (see [race.md](race.md)).
 
 ## Tests
 
@@ -417,7 +424,9 @@ Time Trial lap, sector and delta rows:
   impacts, Aero damage loads and repair, the MFD Pit page, log replay through a
   stop, and the pit entry trigger on every circuit; see
   [pit-damage.md](pit-damage.md)). Quick Race, launch, jump start and AI
-  behaviour are covered by 15 tests in `crates/engine/tests/race.rs`, and
+  behaviour are covered by 18 tests in `crates/engine/tests/race.rs` (including
+  the ten-team/20-driver roster, 20-car team selection, the full 20-car Pro
+  race and 20-car classification with driver and team names), and
   out-of-track detection, lap invalidation and every race penalty by 9 tests
   in `crates/engine/tests/penalties.rs`; see [race.md](race.md).
 - Terminal boundary: `crates/cli/tests/terminal.rs`
@@ -436,7 +445,7 @@ Time Trial lap, sector and delta rows:
   `three_d_view_shows_pit_box_stop_release_hud_and_damage_repair`,
   `three_d_view_heavy_rain_selection_shows_wet_hud_and_wet_scene_stats`,
   `autostart_with_light_rain_selects_the_light_rain_scene_and_shows_wet_hud`,
-  `three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results`,
+  `three_d_view_quick_race_shows_grid_lights_twenty_cars_hud_and_results`,
   `release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_textmode`
   and
   `release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_in_3d_view`,
@@ -445,9 +454,10 @@ Time Trial lap, sector and delta rows:
   vector), `src/render/car.rs`, `src/keyboard.rs` (timeout and release modes,
   safety cap and clear), `src/session_ui.rs` (`REVERSE` and `SHIFT UP` HUD
   cues), `src/textmode.rs`; Textmode Quick Race terminal tests
-  `quick_race_setup_lists_and_changes_every_option` and
-  `quick_race_beginner_textmode_shows_lights_race_hud_and_results`). The
-  rolling off-track recovery is covered by
+  `quick_race_setup_lists_and_changes_every_option`,
+  `quick_race_beginner_textmode_shows_lights_race_hud_and_results` and
+  `quick_race_team_picker_sets_livery_teammate_and_excludes_the_players_seat_driver`).
+  The rolling off-track recovery is covered by
   `crates/engine/tests/beginner.rs::off_track_recovery_returns_beginner_to_the_track_and_never_runs_in_advanced`,
   and the unit test `hud_shows_invalid_lap_state_and_race_penalty_notices` in
   `src/session_ui.rs` covers the invalid-lap flags and every HUD notice text.

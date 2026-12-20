@@ -2599,7 +2599,7 @@ mod tests {
         });
         let hud = render_race_hud(&race);
         assert!(
-            hud.contains("+5s K. Vale PIT SPEEDING"),
+            hud.contains("+5s M. Quintero PIT SPEEDING"),
             "AI penalty names the driver:\n{hud}"
         );
         // The notice expires after PENALTY_NOTICE_MS ticks.

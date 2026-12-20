@@ -1,6 +1,6 @@
 //! Quick Race: a deterministic multi-car race on a track pack with the player
-//! plus five AI cars, a five-red-light standing start, positions, timing,
-//! pit stops and race-end classification.
+//! plus 19 AI cars on a 20-car grid, a five-red-light standing start, positions,
+//! timing, pit stops and race-end classification.
 //!
 //! The player's car runs the production [`Session`] rules (tyres, weather,
 //! Active Aero, energy, MFD, Pit Assist and the manual pit stop). Each AI car
@@ -15,8 +15,8 @@ use std::cmp::Ordering;
 use crate::TICK_MS;
 pub use crate::ai::AiDifficulty;
 use crate::ai::{
-    AI_CAR_COUNT, AI_DRIVERS, AI_LOOKAHEAD_MAX_M, AI_LOOKAHEAD_MIN_M, AI_LOOKAHEAD_S, AiDriver,
-    CarLoc, RACE_CAR_COUNT, RaceRng, aero_mode_for, ai_fresh_compound, ai_front_lock, ai_pedals,
+    AI_CAR_COUNT, AI_LOOKAHEAD_MAX_M, AI_LOOKAHEAD_MIN_M, AI_LOOKAHEAD_S, AiDriver, CarLoc,
+    RACE_CAR_COUNT, RaceRng, aero_mode_for, ai_fresh_compound, ai_front_lock, ai_pedals,
     ai_requests_pit, ai_wheelspin, steer_to_point, with_gear_shift, wrap_delta,
 };
 use crate::car::{
@@ -24,6 +24,7 @@ use crate::car::{
     CarControls, CarParams, Compound, HIGH_WEAR_THRESHOLD, WeatherPreset,
 };
 use crate::input::{ActionState, Preset, SteeringCalibration};
+use crate::roster::{self, FieldDriver};
 use crate::session::{
     LaunchOutcome, PIT_BOX_HALF_LENGTH_M, PIT_BOX_HALF_WIDTH_M, PIT_STOP_MAX_SPEED_KMH,
     PIT_STOP_TICKS, PitPhase, Session, SessionConfig, SessionSnapshot,
@@ -70,9 +71,11 @@ pub const LAUNCH_REV_TAU_S: f64 = 0.35;
 pub const AI_REACTION_SPREAD_S: f64 = 0.04;
 /// Random spread added to AI grid order at setup, fraction of pace.
 pub const AI_GRID_VARIATION: f64 = 0.003;
-/// AI pit boxes used on a Quick Race grid: slots 11..=15 (the player uses the
-/// default box 10).
-pub const AI_PIT_BOX_SLOTS: [u8; AI_CAR_COUNT] = [11, 12, 13, 14, 15];
+/// AI pit boxes used on a full grid: every box except the player's default
+/// box 10, furthest down the pit lane first (see [`free_ai_pit_box`]).
+pub const AI_PIT_BOX_SLOTS: [u8; AI_CAR_COUNT] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+];
 /// How far before the pit entry an AI starts steering for the pit lane, m.
 pub const AI_PIT_APPROACH_M: f64 = 140.0;
 /// Deceleration an AI plans to reach the pit speed limit by the entry, m/s^2.
@@ -86,6 +89,10 @@ const AI_PIT_STOP_HOLD_BRAKE: f64 = 0.45;
 /// 1.0 m and offset 1.8 m, so a Spec car is about 5.2 m long and 2.0 m wide.
 pub const CONTACT_RADIUS_M: f64 = 1.0;
 pub const CONTACT_CIRCLE_OFFSET_M: f64 = 1.8;
+/// Largest centre-to-centre distance at which two cars' contact circles can
+/// still touch: both end circles' offsets plus both radii. A cheaper reject
+/// than solving every pair, with the same result.
+const CONTACT_REACH_M: f64 = 2.0 * CONTACT_CIRCLE_OFFSET_M + 2.0 * CONTACT_RADIUS_M;
 /// Restitution of car-to-car contact (near-inelastic).
 pub const CONTACT_RESTITUTION: f64 = 0.1;
 /// Race track-limit rule (spec): the first out-of-track excursion is a
@@ -166,7 +173,7 @@ impl PenaltyKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PenaltyNotice {
     pub kind: PenaltyKind,
-    /// Car index: 0 is the player, 1..=5 are the AI cars.
+    /// Car index: 0 is the player, 1..=19 are the AI cars.
     pub car: u8,
     /// Time added to the car's final race time, ms (0 for a warning).
     pub time_ms: u64,
@@ -261,7 +268,10 @@ pub struct RaceConfig {
     pub compound: Compound,
     pub distance: RaceDistance,
     pub difficulty: AiDifficulty,
-    /// Player's grid slot, 1 (pole) to 6 (last). Defaults to last.
+    /// Player's team index (0..=9), which also picks the player's livery and
+    /// teammate; defaults to team 0.
+    pub team: u8,
+    /// Player's grid slot, 1 (pole) to 20 (last). Defaults to last.
     pub grid_slot: u8,
 }
 
@@ -276,6 +286,7 @@ impl Default for RaceConfig {
             compound: Compound::Medium,
             distance: RaceDistance::Short,
             difficulty: AiDifficulty::Pro,
+            team: 0,
             grid_slot: RACE_CAR_COUNT as u8,
         }
     }
@@ -326,14 +337,16 @@ impl RacePhase {
 /// One car as the race HUD, Textmode map and 3D view read it. Copy data only.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RaceCarSnapshot {
-    /// Car index: 0 is the player, 1..=5 are the AI cars.
+    /// Car index: 0 is the player, 1..=19 are the AI cars.
     pub index: u8,
     pub is_player: bool,
     /// Driver name for AI cars; empty for the player (the app substitutes the
     /// Player profile name).
     pub name: &'static str,
-    /// Team palette index for the 3D view and Textmode colours.
+    /// Team index for the 3D view and Textmode colours; 0..=9.
     pub team: u8,
+    /// Team name for timing and results.
+    pub team_name: &'static str,
     pub x: f64,
     pub z: f64,
     pub yaw: f64,
@@ -346,7 +359,7 @@ pub struct RaceCarSnapshot {
     pub tyre_wear: f64,
     pub aero_mode: AeroMode,
     pub laps_completed: u32,
-    /// Running position, 1 (leader) to 6.
+    /// Running position, 1 (leader) to 20.
     pub position: u8,
     pub finished: bool,
     /// Race time at the flag / line crossing, ms (road time before penalties).
@@ -394,7 +407,7 @@ pub struct RaceSnapshot {
     /// Player's car snapshot; while the clutch is held before lights out its
     /// `rpm` shows the free-revving launch revs and its speed is zero.
     pub player: SessionSnapshot,
-    /// All six cars: index 0 is the player, 1..=5 the AI cars.
+    /// All 20 cars: index 0 is the player, 1..=19 the AI cars.
     pub cars: [RaceCarSnapshot; RACE_CAR_COUNT],
     /// Car indices in running order, leader first.
     pub order: [u8; RACE_CAR_COUNT],
@@ -465,7 +478,8 @@ impl AiPitStage {
 /// One AI car: physics state, driver controller, timing and pit visit.
 #[derive(Debug, Clone)]
 struct AiCar {
-    driver_index: usize,
+    name: &'static str,
+    team: u8,
     driver: AiDriver,
     rng: RaceRng,
     car: Car,
@@ -512,7 +526,7 @@ struct ContactBody {
     in_pit: bool,
 }
 
-/// A running Quick Race: the player's car plus five AI cars.
+/// A running Quick Race: the player's car plus 19 AI cars.
 #[derive(Debug, Clone)]
 pub struct RaceSession {
     track: TrackGeometry,
@@ -547,10 +561,12 @@ pub struct RaceSession {
 
 impl RaceSession {
     /// Builds a Quick Race on `track`: places the player in the chosen grid
-    /// slot and fills the other five slots with AI cars by pace order with
-    /// seeded variation, then starts the five-second pre-start window.
+    /// slot and fills the other 19 slots with the chosen team's AI field by
+    /// pace order with seeded variation, then starts the five-second
+    /// pre-start window.
     pub fn new(track: TrackGeometry, config: RaceConfig) -> Self {
         let mut config = config;
+        config.team = roster::clamp_team(config.team);
         config.substeps = config.substeps.max(1);
         config.compound = config.weather.starting_compound(config.compound);
         config.grid_slot = config.grid_slot.clamp(1, RACE_CAR_COUNT as u8);
@@ -576,8 +592,9 @@ impl RaceSession {
 
         // AI drivers and the seeded grid order: faster pace score takes the
         // best remaining grid slot.
+        let field: [FieldDriver; AI_CAR_COUNT] = roster::ai_field(config.team);
         let mut grid_rng = RaceRng::new(config.seed ^ 0x4752_4944_0000_0002);
-        let mut order: [usize; AI_CAR_COUNT] = [0, 1, 2, 3, 4];
+        let mut order: [usize; AI_CAR_COUNT] = std::array::from_fn(|index| index);
         let mut scores = [0.0_f64; AI_CAR_COUNT];
         let mut drivers: Vec<Option<AiDriver>> = Vec::with_capacity(AI_CAR_COUNT);
         let mut driver_rngs = Vec::with_capacity(AI_CAR_COUNT);
@@ -672,7 +689,8 @@ impl RaceSession {
                 .take()
                 .expect("every AI driver was created once");
             ai.push(AiCar {
-                driver_index,
+                name: field[driver_index].name,
+                team: field[driver_index].team,
                 driver,
                 rng,
                 car,
@@ -696,11 +714,8 @@ impl RaceSession {
             });
         }
         let mut ai_iter = ai.into_iter();
-        let ai = [(); AI_CAR_COUNT].map(|_| {
-            ai_iter
-                .next()
-                .expect("five AI cars were built for the grid")
-        });
+        let ai =
+            [(); AI_CAR_COUNT].map(|_| ai_iter.next().expect("19 AI cars were built for the grid"));
 
         Self {
             track,
@@ -812,7 +827,7 @@ impl RaceSession {
     }
 
     /// Scenario setup helper for tests and diagnostic hooks: places AI car
-    /// `car_index` (1..=5) on the circuit at station `s_m`, signed lateral
+    /// `car_index` (1..=19) on the circuit at station `s_m`, signed lateral
     /// offset `d_m`, heading offset `yaw_offset_rad` from the track tangent,
     /// at `speed_ms` in `gear`. Placing it inside the pit corridor off the
     /// track ribbon puts it in the pit lane (`InLane`); otherwise it is on
@@ -1088,7 +1103,7 @@ impl RaceSession {
         self.record_pit_speeding_state(0, speeding);
     }
 
-    /// Race control checks for the five AI cars after their ticks. AI cars
+    /// Race control checks for the 19 AI cars after their ticks. AI cars
     /// follow the same track-limit and pit-speeding rules as the player.
     fn update_ai_penalties(&mut self) {
         let limit_kmh = self.track.pit_lane_speed_limit_kmh();
@@ -1130,7 +1145,7 @@ impl RaceSession {
         self.player.set_car_ahead_gap_s(gap_s);
     }
 
-    /// Rebuilds the start-of-next-tick location cache for all six cars.
+    /// Rebuilds the start-of-next-tick location cache for all 20 cars.
     fn refresh_locs(&mut self) {
         let snap = self.player.snapshot();
         self.locs[0] = CarLoc {
@@ -1194,7 +1209,13 @@ impl RaceSession {
                     self.contact_active[a][b] = false;
                     continue;
                 }
-                let overlap = deepest_overlap(&bodies[a], &bodies[b]);
+                let dx = bodies[a].x - bodies[b].x;
+                let dz = bodies[a].z - bodies[b].z;
+                let overlap = if dx * dx + dz * dz > CONTACT_REACH_M * CONTACT_REACH_M {
+                    None
+                } else {
+                    deepest_overlap(&bodies[a], &bodies[b])
+                };
                 let was_active = self.contact_active[a][b];
                 self.contact_active[a][b] = overlap.is_some();
                 let Some((nx, nz, penetration)) = overlap else {
@@ -1303,6 +1324,7 @@ impl RaceSession {
             is_player: true,
             name: "",
             team: 0,
+            team_name: "",
             x: 0.0,
             z: 0.0,
             yaw: 0.0,
@@ -1336,11 +1358,13 @@ impl RaceSession {
             mistakes: 0,
             contacts: 0,
         }; RACE_CAR_COUNT];
+        let player_team = roster::selected_team(self.config.team);
         cars[0] = RaceCarSnapshot {
             index: 0,
             is_player: true,
             name: "",
-            team: 0,
+            team: self.config.team,
+            team_name: player_team.name,
             x: player_snap.x,
             z: player_snap.z,
             yaw: player_snap.yaw,
@@ -1377,12 +1401,12 @@ impl RaceSession {
             contacts: self.contacts[0],
         };
         for (index, car) in self.ai.iter().enumerate() {
-            let (name, team) = AI_DRIVERS[car.driver_index];
             cars[1 + index] = RaceCarSnapshot {
                 index: (1 + index) as u8,
                 is_player: false,
-                name,
-                team,
+                name: car.name,
+                team: car.team,
+                team_name: roster::selected_team(car.team).name,
                 x: car.car.state.x,
                 z: car.car.state.y,
                 yaw: car.car.state.yaw,
@@ -1438,7 +1462,7 @@ impl RaceSession {
                 length,
             );
         }
-        let mut order: [u8; RACE_CAR_COUNT] = [0, 1, 2, 3, 4, 5];
+        let mut order: [u8; RACE_CAR_COUNT] = std::array::from_fn(|index| index as u8);
         order.sort_by(|&a, &b| {
             let ia = usize::from(a);
             let ib = usize::from(b);
@@ -1816,9 +1840,9 @@ fn grid_slot_pose(track: &TrackGeometry, slot: u8) -> GridPose {
     }
 }
 
-/// Highest free AI pit box (slots 11..=15, furthest from the pit exit first)
-/// so earlier arrivals stop further down the lane and later arrivals never
-/// have to pass a stopped car.
+/// Highest free AI pit box (every box except the player's box 10, furthest
+/// from the pit exit first) so earlier arrivals stop further down the lane
+/// and later arrivals never have to pass a stopped car.
 fn free_ai_pit_box(occupied: &[bool; 21]) -> Option<u8> {
     AI_PIT_BOX_SLOTS
         .iter()

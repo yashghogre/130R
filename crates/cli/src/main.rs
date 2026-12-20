@@ -11,6 +11,7 @@ use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
 use engine::log::TrackId;
 use engine::profile::{MAX_VOLUME, Profile, VOLUME_STEP, default_config_dir, validate_name};
 use engine::race::{AiDifficulty, RaceConfig, RaceDistance, official_lap_count};
+use engine::roster::{TEAMS, selected_team};
 use engine::sim::DEFAULT_SUBSTEPS;
 use engine::{InputLog, RACE_CAR_COUNT};
 
@@ -115,18 +116,18 @@ const DIFFICULTY_SUMMARIES: [&str; 4] = [
     "faster, more consistent",
     "fastest, most consistent",
 ];
-/// Grid slot labels: 1 is pole, 6 is last on the six-car Quick Race grid.
+/// Grid slot labels: 1 is pole, 20 is last on the 20-car Quick Race grid.
 fn grid_slot_label(slot: u8) -> &'static str {
     match slot {
         1 => "pole",
-        6 => "last",
+        20 => "last",
         _ => "grid",
     }
 }
 
 /// Quick Race setup choices. Every field is a picker index except the grid
-/// slot; the defaults match the ticket: Monza, Advanced, Short, Pro, Dry,
-/// Medium and last on the grid.
+/// slot; the defaults are Monza, Beginner, Short, Pro, Dry, Medium, team 0
+/// and last on the 20-car grid.
 #[derive(Debug, Clone, Copy)]
 struct QuickRaceChoices {
     track_index: usize,
@@ -135,6 +136,7 @@ struct QuickRaceChoices {
     difficulty_index: usize,
     weather_index: usize,
     compound_index: usize,
+    team_index: usize,
     grid_slot: u8,
 }
 
@@ -148,13 +150,14 @@ impl Default for QuickRaceChoices {
             difficulty_index: 1,
             weather_index: 0,
             compound_index: DEFAULT_COMPOUND_INDEX,
+            team_index: 0,
             grid_slot: RACE_CAR_COUNT as u8,
         }
     }
 }
 
 impl QuickRaceChoices {
-    const ROW_COUNT: usize = 7;
+    const ROW_COUNT: usize = 8;
 
     fn track_id(&self) -> TrackId {
         TrackId::SHIPPED[self.track_index.min(TrackId::SHIPPED.len() - 1)]
@@ -201,7 +204,8 @@ impl QuickRaceChoices {
                     self.compound_index = step(self.compound_index, Compound::DRY.len());
                 }
             }
-            6 => {
+            6 => self.team_index = step(self.team_index, TEAMS.len()),
+            7 => {
                 let max = RACE_CAR_COUNT as i16;
                 let next = (i16::from(self.grid_slot) + i16::from(delta)).clamp(1, max);
                 self.grid_slot = next as u8;
@@ -260,7 +264,11 @@ impl QuickRaceChoices {
                     )
                 }
             }
-            6 => format!(
+            6 => {
+                let team = selected_team(self.team_index as u8);
+                format!("{:<22} teammate {}", team.name, team.drivers[1])
+            }
+            7 => format!(
                 "{} of {} ({})",
                 self.grid_slot,
                 RACE_CAR_COUNT,
@@ -278,6 +286,7 @@ const QUICK_RACE_ROW_LABELS: [&str; QuickRaceChoices::ROW_COUNT] = [
     "AI difficulty",
     "Weather preset",
     "Starting Compound",
+    "Team",
     "Grid slot",
 ];
 
@@ -354,6 +363,34 @@ fn run_game() -> ExitCode {
             Compound::Medium,
             &settings.bindings,
             &settings,
+        ) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("130r: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    // Diagnostic hook for measuring the 20-car Quick Race in the 3D view:
+    // skips the menu and the Player profile and starts the Monza Quick Race
+    // with the default config. Pair it with 130R_BENCH_FRAMES and
+    // 130R_FRAME_STATS.
+    if std::env::var_os("130R_AUTOSTART_RACE").is_some() {
+        let _guard = match TerminalGuard::enter() {
+            Ok(guard) => guard,
+            Err(err) => {
+                eprintln!("130r: terminal error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let settings = engine::profile::Settings::default();
+        let config = RaceConfig::default();
+        return match race_ui::run(
+            TrackId::Monza,
+            config,
+            &settings.bindings,
+            &settings,
+            "Bench",
         ) {
             Ok(_) => ExitCode::SUCCESS,
             Err(err) => {
@@ -928,6 +965,7 @@ impl App {
             compound: choices.compound(),
             distance: choices.distance(),
             difficulty: choices.difficulty(),
+            team: choices.team_index as u8,
             grid_slot: choices.grid_slot,
         };
         let settings = self.profile().settings.clone();

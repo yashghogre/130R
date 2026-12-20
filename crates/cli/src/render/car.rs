@@ -708,6 +708,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ten_team_liveries_are_distinct_and_match_the_engine_roster() {
+        assert_eq!(TEAM_PALETTES.len(), engine::roster::TEAM_COUNT);
+        let mut palettes: std::collections::BTreeSet<([u32; 3], [u32; 3], [u32; 3])> =
+            std::collections::BTreeSet::new();
+        for palette in TEAM_PALETTES {
+            let quantise = |c: [f32; 3]| {
+                [
+                    (c[0] * 1000.0).round() as u32,
+                    (c[1] * 1000.0).round() as u32,
+                    (c[2] * 1000.0).round() as u32,
+                ]
+            };
+            let key = (
+                quantise(palette.primary),
+                quantise(palette.secondary),
+                quantise(palette.accent),
+            );
+            assert!(palettes.insert(key), "each team has its own livery");
+        }
+        let roster_palettes: std::collections::BTreeSet<u8> = engine::roster::TEAMS
+            .iter()
+            .map(|team| team.palette)
+            .collect();
+        assert_eq!(
+            roster_palettes,
+            (0..engine::roster::TEAM_COUNT as u8).collect(),
+            "every roster team maps to its own palette"
+        );
+    }
+
     fn car_with(front_flap_rad: f32, rear_flap_rad: f32) -> CarVisual {
         CarVisual {
             x: 0.0,

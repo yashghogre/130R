@@ -1420,7 +1420,7 @@ fn autostart_with_light_rain_selects_the_light_rain_scene_and_shows_wet_hud() {
 
 // ---------------------------------------------------------------------------
 // Quick Race in the 3D view (fake Kitty terminal): grid, lights, race HUD,
-// all six cars rendered, and the results screen.
+// all 20 cars rendered, and the results screen.
 // ---------------------------------------------------------------------------
 
 impl PtyTerminal {
@@ -1460,7 +1460,7 @@ impl PtyTerminal {
 }
 
 #[test]
-fn three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results() {
+fn three_d_view_quick_race_shows_grid_lights_twenty_cars_hud_and_results() {
     let dir = TempDir::new("3d-race");
     seed_profile(dir.path(), "Yash", None);
     let config = dir.path().to_str().expect("utf-8 config dir");
@@ -1487,8 +1487,11 @@ fn three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results() {
     session.wait_for_screen(&[
         "130R - Quick Race - Setup",
         "Player profile: Yash",
+        "Team",
+        "Asterion Motorsport",
+        "teammate M. Quintero",
         "Grid slot",
-        "6 of 6 (last)",
+        "20 of 20 (last)",
         "Enter start race",
     ]);
     // The Scheme row defaults to Beginner; move down to it and switch to Advanced.
@@ -1503,7 +1506,7 @@ fn three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results() {
     // Top HUD rows around the image show the Quick Race title and the start
     // sequence: pre-start window, five lights one per second, launch guidance.
     session.wait_for_screen(&[
-        "130R | Monza | Quick Race | Advanced | Pro",
+        "130R | Monza | Quick Race | Advanced | Pro | Yash (Asterion Motorsport)",
         "PRE-START",
         "START",
         "LIGHTS",
@@ -1530,7 +1533,7 @@ fn three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results() {
     );
     let race_screen = session.screen();
     for needle in [
-        "POS 6/6",
+        "POS 20/20",
         "LAP 3/3",
         "TIME ",
         "GAP ",
@@ -1544,7 +1547,8 @@ fn three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results() {
         );
     }
     assert!(
-        race_screen.contains("130R | Monza | Quick Race | Advanced | Pro"),
+        race_screen
+            .contains("130R | Monza | Quick Race | Advanced | Pro | Yash (Asterion Motorsport)"),
         "race title stays on the top row; screen:\n{race_screen}"
     );
     // Press R (reset to track): race control adds +5 s and the race HUD shows
@@ -1577,21 +1581,30 @@ fn three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results() {
     let results = session.screen();
     for needle in [
         "Player: Yash",
+        "Team: Asterion Motorsport",
         "Circuit: Monza",
         "Race distance: Short (3 laps)",
         "AI difficulty: Pro",
         "Weather: Dry",
         "POS",
         "DRIVER",
+        "TEAM",
         "TIME / GAP",
         "BEST LAP",
         "Yash",
+        "M. Quintero",
         "K. Vale",
         "R. Mendez",
         "T. Okafor",
         "L. Brandt",
         "N. Castell",
+        "Boreal Racing",
+        "Cinder Motorsport",
+        "Verdant Competition",
+        "Violet Aero Works",
+        "Tidewater Racing",
         "Fastest lap:",
+        "Press Enter to return to the main menu.",
     ] {
         assert!(
             results.contains(needle),
@@ -1801,4 +1814,49 @@ fn release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_
     let saved = engine::InputLog::load(&log).expect("load the 3D view session log");
     assert_eq!(saved.preset, engine::Preset::Beginner);
     assert_throttle_held_until_release(&saved);
+}
+
+/// Measured probe (not a pass/fail test): runs the 20-car Quick Race in the
+/// fake Kitty PTY with the frame-stat hook and prints the stats file.
+/// Run with:
+/// `cargo test --release -p cli --test view3d measured_probe_twenty_car_frame_budget -- --ignored --nocapture`
+#[test]
+#[ignore = "measured probe: run explicitly with --release --ignored --nocapture"]
+fn measured_probe_twenty_car_frame_budget() {
+    let dir = TempDir::new("bench-race");
+    let stats_path = dir.path().join("stats.txt");
+    let stats_text = stats_path.to_str().expect("utf-8 stats path").to_string();
+    // 230 frames stay at the default 960x540 tier (the step-up needs ~240
+    // low-p95 frames); 900 frames cover lights out and the race start.
+    let frames = std::env::var("BENCH_FRAMES").unwrap_or_else(|_| "900".to_string());
+    let env = vec![
+        ("TERM", "xterm-ghostty"),
+        ("TERM_PROGRAM", "ghostty"),
+        ("TERM_PROGRAM_VERSION", "1.4.0"),
+        ("COLORTERM", "truecolor"),
+        ("130R_AUTOSTART_RACE", "1"),
+        ("130R_BENCH_FRAMES", frames.as_str()),
+        ("130R_FRAME_STATS", stats_text.as_str()),
+        ("130R_NO_AUDIO", "1"),
+    ];
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 42, 130);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        let _ = session.pump(Duration::from_millis(20));
+        if let Some(status) = session.child.try_wait().expect("poll the child") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = session.child.kill();
+            panic!("the 20-car benchmark did not exit within 60 s");
+        }
+    };
+    assert_eq!(
+        status.exit_code(),
+        0,
+        "benchmark exit status: {status:?}; screen:\n{}",
+        session.screen()
+    );
+    let stats = fs::read_to_string(&stats_path).expect("frame stats file was written");
+    println!("{stats}");
 }

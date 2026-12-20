@@ -43,6 +43,7 @@ fn quick_config(preset: Preset, distance: RaceDistance, grid_slot: u8) -> RaceCo
         compound: Compound::Medium,
         distance,
         difficulty: AiDifficulty::Pro,
+        team: 0,
         grid_slot,
     }
 }
@@ -591,12 +592,11 @@ fn ai_cars_receive_track_limit_strikes_and_time_penalties_like_the_player() {
 #[test]
 fn penalties_are_added_to_final_times_and_reorder_the_results() {
     let track = monza();
-    // Beginner from last on the final-lap diagnostic start: N. Castell, K.
-    // Vale, L. Brandt and T. Okafor finish before the player, R. Mendez is
-    // still running when the player crosses the line.
+    // Beginner from last on the final-lap diagnostic start: cars ahead
+    // finish before the player, including T. Okafor (car 7).
     let mut race = RaceSession::new(
         track.clone(),
-        quick_config(Preset::Beginner, RaceDistance::Short, 6),
+        quick_config(Preset::Beginner, RaceDistance::Short, 20),
     );
     race.start_on_final_lap();
     let mut penalised = false;
@@ -605,15 +605,15 @@ fn penalties_are_added_to_final_times_and_reorder_the_results() {
         if snap.phase == RacePhase::Finished {
             break;
         }
-        // As soon as T. Okafor (car 4) has finished, give it three track-limit
+        // As soon as T. Okafor (car 7) has finished, give it three track-limit
         // strikes: +5 s drops it behind the player.
-        if !penalised && snap.cars[4].finished && !snap.cars[0].finished {
+        if !penalised && snap.cars[7].finished && !snap.cars[0].finished {
             let station = 300.0;
             let off_d = beyond_edge(&track, station, 1.0, 2.0);
             for _ in 0..TRACK_LIMITS_PENALTY_STRIKE {
-                race.place_ai_car(4, station, off_d, 0.0, 5.0, 2);
+                race.place_ai_car(7, station, off_d, 0.0, 5.0, 2);
                 race.tick(ActionState::default());
-                race.place_ai_car(4, station, 0.0, 0.0, 5.0, 2);
+                race.place_ai_car(7, station, 0.0, 0.0, 5.0, 2);
                 race.tick(ActionState::default());
             }
             penalised = true;
@@ -624,7 +624,7 @@ fn penalties_are_added_to_final_times_and_reorder_the_results() {
     assert!(penalised, "T. Okafor finished before the player");
     let end = race.snapshot();
     assert_eq!(end.phase, RacePhase::Finished);
-    let okafor = end.cars[4];
+    let okafor = end.cars[7];
     let player = end.cars[0];
     assert_eq!(okafor.penalty_ms, TRACK_LIMITS_PENALTY_MS);
     assert_eq!(
@@ -654,15 +654,32 @@ fn penalties_are_added_to_final_times_and_reorder_the_results() {
         }
     }
     assert_eq!(end.order.to_vec(), {
-        let mut sorted: Vec<u8> = (0..RACE_CAR_COUNT as u8).collect();
+        // Finished cars sort first by final time including penalties; the
+        // remaining unfinished cars follow in running order.
+        let finished: Vec<u8> = end
+            .order
+            .iter()
+            .copied()
+            .filter(|&index| end.cars[usize::from(index)].final_time_ms.is_some())
+            .collect();
+        assert!(finished.contains(&0) && finished.contains(&7));
+        assert!(
+            end.order[..finished.len()]
+                .iter()
+                .all(|&index| end.cars[usize::from(index)].final_time_ms.is_some()),
+            "every finished car sorts ahead of unfinished cars: {:?}",
+            end.order
+        );
+        let mut sorted = finished.clone();
         sorted.sort_by_key(|&index| {
-            let car = end.cars[usize::from(index)];
             (
-                car.final_time_ms.is_none(),
-                car.final_time_ms.unwrap_or(u64::MAX),
-                car.index,
+                end.cars[usize::from(index)]
+                    .final_time_ms
+                    .unwrap_or(u64::MAX),
+                index,
             )
         });
-        sorted
+        assert_eq!(finished, sorted);
+        end.order.to_vec()
     });
 }

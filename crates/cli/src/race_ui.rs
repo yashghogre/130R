@@ -17,6 +17,7 @@ use engine::input::{Action, ActionState, Bindings, Layout};
 use engine::log::TrackId;
 use engine::profile::Settings;
 use engine::race::{RaceConfig, RaceSession, RaceSnapshot};
+use engine::roster::selected_team;
 use engine::session::{Pose, interpolate_pose};
 use engine::sim::TickAccumulator;
 use engine::track::TrackGeometry;
@@ -58,7 +59,7 @@ pub fn run(
     let layout = layout_for(config.preset);
     let outcome = match path {
         DisplayPath::ThreeDView => {
-            match view3d::run_race(&track, config, bindings, &capability, settings) {
+            match view3d::run_race(&track, config, bindings, &capability, settings, player_name) {
                 View3dOutcome::RaceFinished(_outcome, Some(snapshot)) => {
                     show_results(&snapshot, &track, layout, player_name)
                 }
@@ -101,12 +102,14 @@ pub(crate) fn apply_test_start(race: &mut RaceSession) {
     let _ = race;
 }
 
-fn race_title(track: &TrackGeometry, config: &RaceConfig) -> String {
+fn race_title(track: &TrackGeometry, config: &RaceConfig, player_name: &str) -> String {
     format!(
-        "130R | {} | Quick Race | {} | {}",
+        "130R | {} | Quick Race | {} | {} | {} ({})",
         circuit_title(track),
         config.preset.name(),
-        config.difficulty.label()
+        config.difficulty.label(),
+        player_name,
+        selected_team(config.team).name
     )
 }
 
@@ -131,7 +134,14 @@ fn run_textmode(
     let mut race = RaceSession::new(track.clone(), config);
     apply_test_start(&mut race);
     match run_text_loop(
-        track, &config, bindings, settings, layout, &mut race, hold_mode,
+        track,
+        &config,
+        bindings,
+        settings,
+        layout,
+        player_name,
+        &mut race,
+        hold_mode,
     )? {
         TextmodeEnd::Quit(outcome) => Ok(outcome),
         TextmodeEnd::Finished(snapshot) => show_results(&snapshot, track, layout, player_name),
@@ -140,7 +150,7 @@ fn run_textmode(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "the race loop needs the track, race, controls, settings, layout and hold mode"
+    reason = "the Textmode race loop needs the track, race config, input, settings, layout, player name, race state and hold mode"
 )]
 fn run_text_loop(
     track: &TrackGeometry,
@@ -148,6 +158,7 @@ fn run_text_loop(
     bindings: &Bindings,
     settings: &Settings,
     layout: Layout,
+    player_name: &str,
     race: &mut RaceSession,
     hold_mode: HoldMode,
 ) -> Result<TextmodeEnd, String> {
@@ -160,7 +171,7 @@ fn run_text_loop(
         config.preset,
         config.weather,
     );
-    view.set_title(race_title(track, config));
+    view.set_title(race_title(track, config, player_name));
     let mut state = PauseState::Running;
     let mut held = HeldKeys::new(hold_mode);
     let mut pending = ActionState::default();
@@ -273,7 +284,7 @@ pub(crate) fn interpolate_car_pose(
     }
 }
 
-/// Draws one Textmode race frame: the circuit map with all six cars, the race
+/// Draws one Textmode race frame: the circuit map with all 20 cars, the race
 /// HUD, the start-lights banner before lights out, and pause panels.
 fn draw_textmode(
     view: &mut View,
@@ -341,21 +352,25 @@ pub(crate) fn results_lines(
     track: &TrackGeometry,
     player_name: &str,
 ) -> Vec<String> {
+    let player_team = snapshot.cars[0].team_name;
+    // 24 lines at most (3 header lines + 20 rows + footer), so the whole
+    // 20-car classification fits a 24-row terminal without scrolling.
     let mut lines = vec![
-        "  130R - Quick Race - Results".to_string(),
         format!(
-            "  Player: {}   Circuit: {}   Race distance: {} ({} laps)   AI difficulty: {}   Weather: {}",
-            player_name,
+            "  130R - Quick Race - Results   Player: {}   Team: {}",
+            player_name, player_team
+        ),
+        format!(
+            "  Circuit: {}   Race distance: {} ({} laps)   AI difficulty: {}   Weather: {}",
             circuit_title(track),
             snapshot.distance.label(),
             snapshot.total_laps,
             snapshot.difficulty.label(),
             snapshot.weather.label()
         ),
-        String::new(),
         format!(
-            "  {:<4} {:<16} {:<18} {:<12} {:<10} {:<6} {}",
-            "POS", "DRIVER", "TIME / GAP", "BEST LAP", "TYRE", "STOPS", "PEN"
+            "  {:<4} {:<16} {:<22} {:<16} {:<12} {:<10} {:<6} {}",
+            "POS", "DRIVER", "TEAM", "TIME / GAP", "BEST LAP", "TYRE", "STOPS", "PEN"
         ),
     ];
     let winner_time = snapshot.cars[usize::from(snapshot.order[0])].final_time_ms;
@@ -391,9 +406,10 @@ pub(crate) fn results_lines(
         };
         let marker = if car.is_player { ">" } else { " " };
         lines.push(format!(
-            "{marker} {:<4} {:<16} {:<18} {:<12} {:<10} {:<6} {}",
+            "{marker} {:<4} {:<16} {:<22} {:<16} {:<12} {:<10} {:<6} {}",
             rank + 1,
             name,
+            car.team_name,
             time,
             best,
             car.compound.label(),
@@ -401,18 +417,17 @@ pub(crate) fn results_lines(
             penalty
         ));
     }
-    lines.push(String::new());
+    let mut footer = String::from("  ");
     if let (Some(ms), Some(car_index)) = (snapshot.fastest_lap_ms, snapshot.fastest_lap_car) {
         let car = snapshot.cars[usize::from(car_index)];
-        let name = if car.is_player {
-            player_name.to_string()
-        } else {
-            car.name.to_string()
-        };
-        lines.push(format!("  Fastest lap: {name}  {}", format_race_time(ms)));
+        let name = if car.is_player { player_name } else { car.name };
+        footer.push_str(&format!(
+            "Fastest lap: {name}  {}   |   ",
+            format_race_time(ms)
+        ));
     }
-    lines.push(String::new());
-    lines.push("  Press Enter to return to the main menu.".to_string());
+    footer.push_str("Press Enter to return to the main menu.");
+    lines.push(footer);
     lines
 }
 
@@ -448,9 +463,7 @@ fn show_results(
 fn draw_text_lines(lines: &[String]) -> io::Result<()> {
     let mut out = io::stdout().lock();
     queue!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
-    for line in lines {
-        out.write_all(line.as_bytes())?;
-        out.write_all(b"\r\n")?;
-    }
+    // No newline after the last row: 24 rows must not scroll the title off.
+    out.write_all(lines.join("\r\n").as_bytes())?;
     out.flush()
 }

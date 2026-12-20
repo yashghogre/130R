@@ -28,3 +28,8 @@ undocumented_unsafe_blocks = "warn"
 [workspace.lints.cargo]
 unused_dependencies = "deny"
 unused_workspace_dependencies = "deny"
+
+# The 20-car simulation is compute-heavy in unoptimised tests; optimise the
+# engine crate in dev/test builds while keeping debug assertions and symbols.
+[profile.dev.package.engine]
+opt-level = 2

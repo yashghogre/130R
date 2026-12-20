@@ -14,20 +14,11 @@ use crate::car::{
 use crate::input::{InputParams, Preset, SteeringCalibration, steering_lock_angle};
 use crate::track::{Corner, TrackGeometry};
 
-/// Number of AI cars on the Quick Race grid (v1 vertical slice: five AI cars).
-pub const AI_CAR_COUNT: usize = 5;
-/// Total cars on the Quick Race grid: the player plus five AI cars.
+/// Number of AI cars on a Quick Race grid: the player's teammate plus both
+/// cars of the nine other teams.
+pub const AI_CAR_COUNT: usize = crate::roster::AI_FIELD_COUNT;
+/// Total cars on the Quick Race grid: the player plus 19 AI cars.
 pub const RACE_CAR_COUNT: usize = 1 + AI_CAR_COUNT;
-
-/// Fictional AI drivers: name and team palette index (see `TEAM_PALETTES` in
-/// the renderer). Names, teams and colours are invented for 130R.
-pub const AI_DRIVERS: [(&str, u8); AI_CAR_COUNT] = [
-    ("K. Vale", 1),
-    ("R. Mendez", 2),
-    ("T. Okafor", 3),
-    ("L. Brandt", 5),
-    ("N. Castell", 6),
-];
 
 /// Small seeded pseudo-random generator (SplitMix64) for race draws. The
 /// simulation never uses OS randomness or hash order (ADR 0002).
@@ -170,15 +161,16 @@ pub const AI_EDGE_MARGIN_M: f64 = 0.6;
 /// half-width plus 1.0 m of room, so a tight circuit such as Monaco never
 /// puts the target line right against a wall.
 pub const AI_BARRIER_CLEARANCE_M: f64 = 2.0;
-/// Centre-to-centre lateral gap an AI keeps when alongside another car, m
-/// (a Spec car is 2.0 m wide plus a 0.2 m margin).
-pub const CAR_KEEP_WIDTH_M: f64 = 2.2;
+/// Centre-to-centre lateral gap an AI keeps when alongside another car, m.
+/// Tuned to 3.0 m for the 20-car pack (a Spec car is 2.0 m wide and its three
+/// contact circles reach 5.6 m along a yawed heading, so 2.2 m rubbed).
+pub const CAR_KEEP_WIDTH_M: f64 = 3.0;
 /// Longitudinal station difference within which two cars count as alongside, m.
 pub const ALONGSIDE_LENGTH_M: f64 = 5.6;
 /// Centre-to-centre nose-to-tail gap an AI keeps behind a slower car in its
-/// path, m (a Spec car is about 5.2 m long plus 2.8 m clearance so a follower
-/// can match a heavy braking zone without touching).
-pub const FOLLOW_GAP_M: f64 = 8.0;
+/// path, m (a Spec car spans 5.6 m over its contact circles); tuned from 8.0 m
+/// to 8.6 m for the 20-car pack so nose-to-tail cornering stays clear.
+pub const FOLLOW_GAP_M: f64 = 8.6;
 /// Deceleration an AI plans when following a slower car ahead, m/s^2.
 pub const AI_FOLLOW_DECEL_MS2: f64 = 16.0;
 /// How far ahead an AI follows a slower car in its lane, m.
@@ -468,8 +460,11 @@ impl AiDriver {
         let lane_min = d_min - base_target;
         let lane_max = d_max - base_target;
 
-        // Side-by-side: keep a car's width from any car alongside.
-        let mut want_lane = 0.0;
+        // Side-by-side: keep a car's width from any car alongside. A run-wide
+        // mistake offset is the default want; avoidance overrides it so a
+        // mistake never steers a car into a car alongside.
+        let mistake_offset = self.mistake_active.map_or(0.0, |active| active.offset_m);
+        let mut want_lane = mistake_offset;
         for (index, other) in others.iter().enumerate() {
             if index == own_index || !other.on_track {
                 continue;
@@ -558,12 +553,12 @@ impl AiDriver {
                 .clamp(lane_min, lane_max);
         }
 
-        // Smooth the avoidance offset so the car moves across gradually.
+        // Smooth the avoidance and mistake offset so the car moves across
+        // gradually.
         let max_step = AI_LATERAL_RATE_MS * dt;
         self.lane_offset += (want_lane - self.lane_offset).clamp(-max_step, max_step);
 
-        let mistake_offset = self.mistake_active.map_or(0.0, |active| active.offset_m);
-        let final_d = (base_target + self.lane_offset + mistake_offset).clamp(d_min, d_max);
+        let final_d = (base_target + self.lane_offset).clamp(d_min, d_max);
 
         // Target speed from the track profile scaled by the car's real grip
         // (Compound, Tyre wear, weather, surface) and the driver's pace.
@@ -591,7 +586,10 @@ impl AiDriver {
                 let allowed = if gap > 0.0 {
                     (other.speed_ms * other.speed_ms + 2.0 * AI_FOLLOW_DECEL_MS2 * gap).sqrt()
                 } else {
-                    (other.speed_ms - 2.0).max(0.0)
+                    // Inside the follow gap: match the car ahead at the gap
+                    // and ease off in proportion to the shortfall. Grid slots
+                    // sit about FOLLOW_GAP_M apart, so a launch is not held back.
+                    other.speed_ms * (1.0 + gap / FOLLOW_GAP_M).clamp(0.0, 1.0)
                 };
                 target_speed_ms = target_speed_ms.min(allowed);
             }
@@ -608,24 +606,6 @@ impl AiDriver {
             ai_pedals(speed, target_speed_ms)
         };
 
-        if own_index == 2 && (1118.0..=1126.0).contains(&s_m) && speed < 20.0 {
-            eprintln!(
-                "DBG c2 s={:.1} d={:.2} yaw={:.1} v={:.1} target={:.1} thr={:.2} brk={:.2} steer={:.1} gear={} rpm={:.0} locked={:?} slip={:.2?} cum_wheel={:.1}",
-                s_m,
-                d_m,
-                car.state.yaw.to_degrees(),
-                speed,
-                target_speed_ms,
-                throttle,
-                brake,
-                steer_angle.to_degrees(),
-                car.state.gear,
-                car.state.engine_rpm,
-                car.state.locked,
-                car.state.slip_ratio,
-                car.state.wheels[2] * 0.36
-            );
-        }
         // Active Aero: Straight Mode on full throttle inside a Straight Mode zone.
         let aero_mode = aero_mode_for(track, s_m, throttle, brake);
 
