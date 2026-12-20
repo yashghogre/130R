@@ -16,7 +16,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use engine::input::{Action, Key, Layout};
+use engine::ActionState;
+use engine::car::{Compound, WeatherPreset};
+use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
+use engine::log::{InputLog, TrackId};
 use engine::profile::{Camera, DisplayOverride, Profile, ResolutionTier, profile_path};
 use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
 use vt100::Parser;
@@ -65,8 +68,8 @@ fn seed_profile(dir: &Path, name: &str) {
 }
 
 fn open_settings(session: &mut TerminalSession) {
-    // Main menu rows: Time Trial, Quick Race, Grand Prix, Career, Settings, Quit.
-    for _ in 0..4 {
+    // Main menu rows: Time Trial, Quick Race, Grand Prix, Career, Records, Settings, Quit.
+    for _ in 0..5 {
         session.send(DOWN);
     }
     session.send(b"\r");
@@ -225,6 +228,11 @@ impl TerminalSession {
 
     fn raw_text(&self) -> String {
         String::from_utf8_lossy(&self.raw).into_owned()
+    }
+
+    /// Current parsed terminal screen contents.
+    fn screen(&self) -> String {
+        self.parser.screen().contents()
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -2292,7 +2300,7 @@ fn audio_disabled_runs_silently_and_settings_reports_it() {
     session.send(ESC);
     session.wait_for_screen(&["Press q to quit"]);
     // Settings returns to its own menu row; move back to Time Trial.
-    for _ in 0..4 {
+    for _ in 0..5 {
         session.send(UP);
     }
     session.wait_until("Time Trial highlighted", |screen| {
@@ -2343,7 +2351,7 @@ fn audio_thread_does_not_block_the_session_or_quit() {
     session.send(ESC);
     session.wait_for_screen(&["Press q to quit"]);
     // Settings returns to its own menu row; move back to Time Trial.
-    for _ in 0..4 {
+    for _ in 0..5 {
         session.send(UP);
     }
     session.wait_until("Time Trial highlighted", |screen| {
@@ -2874,4 +2882,403 @@ fn quick_race_advanced_reset_shows_penalty_notice_and_results_penalty() {
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
     session.drain_output();
     session.assert_terminal_restored();
+}
+
+/// Seeds a Player profile with two Time Trial records and their Ghosts:
+/// Monza Dry 1:42.345 and Monaco Heavy rain 1:32.500. Every other circuit and
+/// Weather preset slot stays empty.
+fn seed_records_profile(dir: &Path, name: &str) {
+    let mut profile = Profile::new(name).expect("valid name");
+    for (track, weather, lap_ms, sectors, ticks) in [
+        (
+            TrackId::Monza,
+            WeatherPreset::Dry,
+            102_345u64,
+            [34_123u64, 38_456, 29_766],
+            8usize,
+        ),
+        (
+            TrackId::Monaco,
+            WeatherPreset::HeavyRain,
+            92_500,
+            [30_100, 32_200, 30_200],
+            12,
+        ),
+    ] {
+        let log = InputLog {
+            preset: Preset::Advanced,
+            calibration: SteeringCalibration::X,
+            substeps: engine::DEFAULT_SUBSTEPS,
+            seed: 130,
+            track,
+            weather,
+            compound: weather.starting_compound(Compound::Medium),
+            actions: vec![ActionState::default(); ticks],
+        };
+        assert!(
+            profile
+                .records
+                .submit_lap(track, weather, true, lap_ms, sectors, &log)
+                .expect("record stored in the seeded profile")
+        );
+    }
+    profile
+        .save_to_dir(dir)
+        .expect("save the seeded Player profile");
+}
+
+fn open_records(session: &mut TerminalSession) {
+    session.wait_for_screen(&["Player profile: Yash", "Records", "Settings"]);
+    for _ in 0..4 {
+        session.send(DOWN);
+    }
+    session.wait_until("Records highlighted on the main menu", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Records"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Records",
+        "Player profile: Yash",
+        "Circuit",
+        "Weather preset",
+        "Best lap",
+        "S1",
+        "S2",
+        "S3",
+        "Esc or Enter back to the main menu",
+    ]);
+}
+
+#[test]
+fn records_screen_lists_every_circuit_and_weather_preset_from_the_profile() {
+    let dir = TempDir::new("records-screen");
+    seed_records_profile(dir.path(), "Yash");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    open_records(&mut session);
+    let screen = session.parser.screen().contents();
+
+    // Every shipped circuit and Weather preset has a row, in the agreed order.
+    for circuit in ["Monza", "Buddh", "COTA", "Suzuka", "Monaco"] {
+        let rows = screen
+            .lines()
+            .filter(|line| line.trim_start().starts_with(circuit))
+            .count();
+        assert_eq!(
+            rows, 3,
+            "three Weather preset rows for {circuit}:\n{screen}"
+        );
+    }
+    for weather in ["Dry", "Light rain", "Heavy rain"] {
+        assert_eq!(
+            screen.lines().filter(|line| line.contains(weather)).count(),
+            5,
+            "five rows for {weather}:\n{screen}"
+        );
+    }
+
+    // Seeded records show their lap and sector times on one row.
+    let monza_dry = screen
+        .lines()
+        .find(|line| line.contains("Monza") && line.contains("Dry"))
+        .expect("Monza Dry row");
+    for value in ["1:42.345", "34.123", "38.456", "29.766"] {
+        assert!(
+            monza_dry.contains(value),
+            "Monza Dry row missing {value}: {monza_dry}"
+        );
+    }
+    let monaco_heavy = screen
+        .lines()
+        .find(|line| line.contains("Monaco") && line.contains("Heavy rain"))
+        .expect("Monaco Heavy rain row");
+    for value in ["1:32.500", "30.100", "32.200", "30.200"] {
+        assert!(
+            monaco_heavy.contains(value),
+            "Monaco Heavy rain row missing {value}: {monaco_heavy}"
+        );
+    }
+    // Empty slots show dashes for the best lap and every sector.
+    let buddh_dry = screen
+        .lines()
+        .find(|line| line.contains("Buddh") && line.contains("Dry"))
+        .expect("Buddh Dry row");
+    assert!(buddh_dry.contains("-:--.---"), "{buddh_dry}");
+    let sector_dashes = buddh_dry.replace("-:--.---", "");
+    assert_eq!(sector_dashes.matches("--.---").count(), 3, "{buddh_dry}");
+
+    // Esc returns to the main menu with Records still highlighted.
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    assert!(
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Records")),
+        "Records row stays selected:\n{}",
+        session.screen()
+    );
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn records_and_ghost_persist_across_restarts_in_textmode() {
+    let dir = TempDir::new("records-persist-textmode");
+    seed_records_profile(dir.path(), "Yash");
+
+    // First launch: the records screen reads the profile, and the Monza Dry
+    // Time Trial loads the stored Ghost alongside the player.
+    let mut first = TerminalSession::spawn_in(dir.path());
+    open_records(&mut first);
+    assert!(first.screen().contains("1:42.345"));
+    first.send(ESC);
+    first.wait_for_screen(&["Press q to quit"]);
+    // Records stays selected after Esc; move back up to Time Trial.
+    for _ in 0..4 {
+        first.send(UP);
+    }
+    first.wait_until("Time Trial highlighted", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Time Trial"))
+    });
+    enter_monza_session(&mut first);
+    first.wait_for_screen(&["GHOST", "FLAGS"]);
+    assert!(
+        first
+            .screen()
+            .contains("130R | Monza | Time Trial | Advanced | Aurelia Motorsport"),
+        "HUD title names the chosen team:\n{}",
+        first.screen()
+    );
+    first.send(ESC);
+    first.wait_for_screen(&["PAUSED", "Session clock frozen."]);
+    first.send(b"q");
+    first.wait_for_screen(&["Quit session?"]);
+    first.send(b"y");
+    first.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    first.send(b"q");
+    let status = first.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    first.drain_output();
+    first.assert_terminal_restored();
+
+    // Second launch from the same config directory: records and Ghost are
+    // still there.
+    let saved = Profile::load_from_dir(dir.path())
+        .expect("load saved profile")
+        .expect("profile exists");
+    assert_eq!(
+        saved
+            .records
+            .best_lap_ms(TrackId::Monza, WeatherPreset::Dry),
+        Some(102_345)
+    );
+    let mut second = TerminalSession::spawn_in(dir.path());
+    open_records(&mut second);
+    let screen = second.screen();
+    assert!(screen.contains("1:42.345"), "{screen}");
+    assert!(screen.contains("1:32.500"), "{screen}");
+    second.send(ESC);
+    second.wait_for_screen(&["Press q to quit"]);
+    for _ in 0..4 {
+        second.send(UP);
+    }
+    second.wait_until("Time Trial highlighted", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Time Trial"))
+    });
+    enter_monza_session(&mut second);
+    second.wait_for_screen(&["GHOST", "FLAGS"]);
+    second.send(ESC);
+    second.wait_for_screen(&["PAUSED", "Session clock frozen."]);
+    second.send(b"q");
+    second.wait_for_screen(&["Quit session?"]);
+    second.send(b"y");
+    second.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    second.send(b"q");
+    let status = second.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    second.drain_output();
+    second.assert_terminal_restored();
+}
+
+#[test]
+fn time_trial_setup_offers_team_selection_and_persists_it() {
+    let dir = TempDir::new("time-trial-team");
+    seed_profile(dir.path(), "Yash");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "> Monza"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select scheme",
+        "Circuit: Monza",
+        "Team: Aurelia Motorsport",
+        "Left/Right team",
+    ]);
+
+    // Right cycles to the next fictional team and saves the choice.
+    session.send(RIGHT);
+    session.wait_for_screen(&["Team: Borealis Racing"]);
+    let saved = Profile::load_from_dir(dir.path())
+        .expect("load profile")
+        .expect("profile exists");
+    assert_eq!(saved.settings.team, 1);
+    // Left cycles back; Right again returns to Borealis for this session.
+    session.send(LEFT);
+    session.wait_for_screen(&["Team: Aurelia Motorsport"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Team: Borealis Racing"]);
+
+    // The team carries through Weather and Compound pickers into the session.
+    session.send(b"\r");
+    session.wait_for_screen(&["Select weather", "Team: Borealis Racing", "Enter next"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select starting Compound",
+        "Team: Borealis Racing",
+        "Enter start",
+    ]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Beginner | Borealis Racing",
+        "SPEED",
+    ]);
+    session.send(ESC);
+    session.wait_for_screen(&["PAUSED", "Session clock frozen."]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    // Relaunch: the Scheme picker shows the saved team.
+    let mut second = TerminalSession::spawn_in(dir.path());
+    second.wait_for_screen(&["Press q to quit"]);
+    second.send(b"\r");
+    second.wait_for_screen(&["Select circuit", "> Monza"]);
+    second.send(b"\r");
+    second.wait_for_screen(&["Select scheme", "Team: Borealis Racing"]);
+    second.send(ESC);
+    second.wait_for_screen(&["Select circuit"]);
+    second.send(ESC);
+    second.wait_for_screen(&["Press q to quit"]);
+    second.send(b"q");
+    assert_eq!(second.wait_for_exit().exit_code(), 0);
+}
+
+#[test]
+fn completed_valid_lap_writes_the_record_and_ghost_to_the_profile_for_the_next_run() {
+    let dir = TempDir::new("record-write-restart");
+    seed_profile(dir.path(), "Yash");
+    let config_dir = dir.path().to_str().expect("utf-8 temp config dir");
+    // Debug-build hook: start 30 m before the line rolling, so a valid lap
+    // completes in under a second through the real Time Trial loop.
+    let mut first = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config_dir),
+        ("130R_TEST_LAP_START", "1"),
+    ]);
+    enter_monza_session(&mut first);
+    first.wait_for_screen(&["LAST 0:00.", "BEST 0:00."]);
+    // The record and Ghost are saved atomically as soon as the lap completes,
+    // while the session is still running.
+    let saved = Profile::load_from_dir(dir.path())
+        .expect("load saved profile")
+        .expect("profile written");
+    let record = saved
+        .records
+        .get(TrackId::Monza, WeatherPreset::Dry)
+        .expect("Monza Dry record stored by the Time Trial session");
+    assert!(
+        (400..=1_500).contains(&record.lap_ms),
+        "short rolling lap time {}",
+        record.lap_ms
+    );
+    assert_eq!(record.sector_ms.iter().sum::<u64>(), record.lap_ms);
+    let ghost_log = record.ghost.to_log().expect("stored Ghost decompresses");
+    assert_eq!(ghost_log.track, TrackId::Monza);
+    assert_eq!(ghost_log.weather, WeatherPreset::Dry);
+    assert_eq!(ghost_log.actions.len() as u64 * 2, record.lap_ms);
+    assert!(
+        fs::read_to_string(profile_path(dir.path()))
+            .expect("read profile")
+            .contains("\"records\"")
+    );
+    // No temporary or sidecar file is left in the config directory.
+    let entries: Vec<String> = fs::read_dir(dir.path())
+        .expect("read config dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .into_string()
+                .expect("utf-8")
+        })
+        .collect();
+    assert_eq!(entries, vec!["profile.json".to_string()]);
+
+    first.send(ESC);
+    first.wait_for_screen(&["PAUSED", "Session clock frozen."]);
+    first.send(b"q");
+    first.wait_for_screen(&["Quit session?"]);
+    first.send(b"y");
+    first.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    first.send(b"q");
+    let status = first.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    first.drain_output();
+    first.assert_terminal_restored();
+
+    // Fresh process with no hook: the Records screen shows the saved lap and
+    // sectors, and the Monza Dry Time Trial loads the saved Ghost.
+    let mut second = TerminalSession::spawn_in(dir.path());
+    open_records(&mut second);
+    let screen = second.screen();
+    let monza_dry = screen
+        .lines()
+        .find(|line| line.contains("Monza") && line.contains("Dry"))
+        .expect("Monza Dry row");
+    assert!(
+        monza_dry.contains("0:00."),
+        "saved lap time on the records row: {monza_dry}"
+    );
+    assert!(
+        !monza_dry.contains("--.---"),
+        "saved sectors replace the dashes: {monza_dry}"
+    );
+    second.send(ESC);
+    second.wait_for_screen(&["Press q to quit"]);
+    for _ in 0..4 {
+        second.send(UP);
+    }
+    second.wait_until("Time Trial highlighted", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Time Trial"))
+    });
+    enter_monza_session(&mut second);
+    second.wait_for_screen(&["GHOST", "FLAGS"]);
+    second.send(ESC);
+    second.wait_for_screen(&["PAUSED", "Session clock frozen."]);
+    second.send(b"q");
+    second.wait_for_screen(&["Quit session?"]);
+    second.send(b"y");
+    second.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    second.send(b"q");
+    let status = second.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    second.drain_output();
+    second.assert_terminal_restored();
 }

@@ -176,6 +176,14 @@ pub const INK_CAR_TEAL: Ink = Ink {
     b: 210,
     c256: 80,
 };
+/// Ghost car colour on the Textmode map: pale icy blue so it reads apart from
+/// the yellow player car and every AI team colour.
+pub const INK_GHOST: Ink = Ink {
+    r: 170,
+    g: 225,
+    b: 240,
+    c256: 153,
+};
 pub const INK_DIM: Ink = Ink {
     r: 120,
     g: 125,
@@ -760,5 +768,36 @@ mod tests {
         let cell = grid.cells[screen_row * grid.cols + col];
         assert_eq!(cell.ch, '▣');
         assert_eq!(cell.ink, INK_GOOD, "released box marker is green");
+    }
+
+    #[test]
+    fn ghost_car_is_drawn_on_the_textmode_map_in_the_ghost_ink() {
+        use super::INK_GHOST;
+        use engine::session::Pose;
+        let track = load_track(TrackId::Monza).expect("Monza pack");
+        let map = TrackMap::new(&track, 120, 30, false, WeatherPreset::Dry);
+        let mut grid = super::Grid::new(120, 30);
+        map.blit(&mut grid);
+        let frame = track.frame(300.0);
+        let pose = Pose {
+            x: frame.x,
+            z: frame.z,
+            yaw: frame.tangent_z.atan2(frame.tangent_x),
+        };
+        map.draw_car_with_ink(&mut grid, &pose, INK_GHOST);
+        let ghost_cells = grid
+            .cells
+            .iter()
+            .filter(|cell| cell.ink == INK_GHOST && cell.ch != ' ')
+            .count();
+        assert_eq!(
+            ghost_cells, 1,
+            "the Ghost car draws one coloured arrow cell"
+        );
+        assert_ne!(
+            INK_GHOST,
+            super::INK_CAR,
+            "Ghost ink differs from the player's"
+        );
     }
 }

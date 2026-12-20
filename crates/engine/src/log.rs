@@ -134,7 +134,22 @@ pub enum LogError {
     BadTrack(u8),
     BadWeather(u8),
     BadCompound(u8),
-    LengthMismatch { declared: u32, actual: usize },
+    LengthMismatch {
+        declared: u32,
+        actual: usize,
+    },
+    GhostTrackMismatch {
+        expected: TrackId,
+        found: TrackId,
+    },
+    GhostWeatherMismatch {
+        expected: WeatherPreset,
+        found: WeatherPreset,
+    },
+    SectorSumMismatch {
+        lap_ms: u64,
+        sectors_ms: u64,
+    },
     Io(String),
 }
 
@@ -152,6 +167,22 @@ impl fmt::Display for LogError {
             LogError::LengthMismatch { declared, actual } => {
                 write!(f, "log declares {declared} ticks but holds {actual}")
             }
+            LogError::GhostTrackMismatch { expected, found } => write!(
+                f,
+                "the Ghost log was recorded on {} but this session is on {}",
+                found.display_name(),
+                expected.display_name()
+            ),
+            LogError::GhostWeatherMismatch { expected, found } => write!(
+                f,
+                "the Ghost log was recorded in {} but this session is in {}",
+                found.label(),
+                expected.label()
+            ),
+            LogError::SectorSumMismatch { lap_ms, sectors_ms } => write!(
+                f,
+                "sector times total {sectors_ms} ms but the lap time is {lap_ms} ms"
+            ),
             LogError::Io(message) => write!(f, "log I/O error: {message}"),
         }
     }

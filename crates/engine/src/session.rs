@@ -14,7 +14,7 @@ use crate::car::{
 };
 use crate::input::steering_lock_angle;
 use crate::input::{ActionState, Preset, SteeringCalibration};
-use crate::log::InputLog;
+use crate::log::{InputLog, LogError, TrackId};
 use crate::mfd::{MfdPage, MfdState};
 use crate::sim::{
     BRAKE_BIAS_FORWARD_LIMIT, BRAKE_BIAS_REARWARD_LIMIT, BRAKE_BIAS_STEP, DriveSim, ReplayResult,
@@ -92,6 +92,31 @@ pub enum PitPhase {
     /// Stop complete (fresh tyres fitted, Aero damage repaired); leaving the
     /// box and driving along the pit lane to rejoin the circuit.
     Released,
+}
+
+/// Snapshot of the Ghost car replayed alongside a Time Trial session. The
+/// Ghost is a separate deterministic session; it never collides with or
+/// changes the player's car.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GhostSnapshot {
+    /// Ticks of recorded actions replayed so far.
+    pub tick: u64,
+    pub x: f64,
+    pub z: f64,
+    /// Heading in radians, counter-clockwise positive from `+x` towards `+z`.
+    pub yaw: f64,
+    pub s_m: f64,
+    pub d_m: f64,
+    pub speed_kmh: f64,
+    pub steer_angle: f64,
+    pub aero_mode: AeroMode,
+    /// Ghost's current lap, 1-based.
+    pub lap: u32,
+    pub current_lap_ms: u64,
+    pub last_lap_ms: Option<u64>,
+    pub best_lap_ms: Option<u64>,
+    /// True once every recorded action has been replayed.
+    pub finished: bool,
 }
 
 /// What the Textmode HUD and any future presenter read. Copy data only.
@@ -218,6 +243,9 @@ pub struct SessionSnapshot {
     pub launch_bog: bool,
     /// An over-rev launch is spinning the rear tyres this tick.
     pub launch_wheelspin: bool,
+    /// Attached Ghost car, when this session has a recorded Ghost to drive
+    /// alongside the player (Time Trial records).
+    pub ghost: Option<GhostSnapshot>,
 }
 
 /// Interpolated render pose between two snapshots.
@@ -246,10 +274,65 @@ pub fn interpolate_pose(prev: &SessionSnapshot, next: &SessionSnapshot, alpha: f
     }
 }
 
+/// Interpolates the Ghost car's pose between two snapshots for rendering.
+pub fn interpolate_ghost_pose(prev: &GhostSnapshot, next: &GhostSnapshot, alpha: f64) -> Pose {
+    let a = alpha.clamp(0.0, 1.0);
+    let mut delta_yaw = next.yaw - prev.yaw;
+    while delta_yaw > PI {
+        delta_yaw -= 2.0 * PI;
+    }
+    while delta_yaw < -PI {
+        delta_yaw += 2.0 * PI;
+    }
+    Pose {
+        x: prev.x + (next.x - prev.x) * a,
+        z: prev.z + (next.z - prev.z) * a,
+        yaw: prev.yaw + delta_yaw * a,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TraceSample {
     s_m: f64,
     time_ms: f64,
+}
+
+/// The Ghost replay state inside a Time Trial session: its own deterministic
+/// session stepped with the recorded canonical actions, one per tick.
+#[derive(Debug, Clone)]
+struct GhostReplay {
+    session: Box<Session>,
+    actions: Vec<ActionState>,
+    next: usize,
+}
+
+impl GhostReplay {
+    fn tick(&mut self) {
+        if let Some(&actions) = self.actions.get(self.next) {
+            self.session.tick(actions);
+            self.next += 1;
+        }
+    }
+
+    fn snapshot(&self) -> GhostSnapshot {
+        let snapshot = self.session.snapshot();
+        GhostSnapshot {
+            tick: snapshot.tick,
+            x: snapshot.x,
+            z: snapshot.z,
+            yaw: snapshot.yaw,
+            s_m: snapshot.s_m,
+            d_m: snapshot.d_m,
+            speed_kmh: snapshot.speed_kmh,
+            steer_angle: snapshot.steer_angle,
+            aero_mode: snapshot.aero_mode,
+            lap: snapshot.lap,
+            current_lap_ms: snapshot.current_lap_ms,
+            last_lap_ms: snapshot.last_lap_ms,
+            best_lap_ms: snapshot.best_lap_ms,
+            finished: self.next >= self.actions.len(),
+        }
+    }
 }
 
 /// A running production session: one car on a track pack.
@@ -281,6 +364,8 @@ pub struct Session {
     grid_start: bool,
     grid_roll_off_done: bool,
     grid_start_tick: u64,
+    /// Ghost car replaying a recorded Time Trial log alongside the player.
+    ghost: Option<GhostReplay>,
 }
 
 impl Session {
@@ -317,7 +402,49 @@ impl Session {
             grid_start: false,
             grid_roll_off_done: true,
             grid_start_tick: 0,
+            ghost: None,
         }
+    }
+
+    /// Attaches a recorded Ghost log to this session. The Ghost runs its own
+    /// deterministic session from the start line with the recorded actions and
+    /// never collides with or modifies the player's car. The log must have
+    /// been recorded on this circuit and in this session's Weather preset.
+    pub fn attach_ghost(&mut self, log: &InputLog) -> Result<(), LogError> {
+        let expected_track =
+            TrackId::for_circuit(&self.sim.track.pack().circuit).unwrap_or(TrackId::TestTrack);
+        if log.track != expected_track {
+            return Err(LogError::GhostTrackMismatch {
+                expected: expected_track,
+                found: log.track,
+            });
+        }
+        if log.weather != self.sim.config.weather {
+            return Err(LogError::GhostWeatherMismatch {
+                expected: self.sim.config.weather,
+                found: log.weather,
+            });
+        }
+        let ghost_config = SimConfig {
+            preset: log.preset,
+            calibration: log.calibration,
+            substeps: log.substeps,
+            seed: log.seed,
+            weather: log.weather,
+            compound: log.compound,
+        };
+        let ghost_session = Session::new(self.sim.track.clone(), ghost_config);
+        self.ghost = Some(GhostReplay {
+            session: Box::new(ghost_session),
+            actions: log.actions.clone(),
+            next: 0,
+        });
+        Ok(())
+    }
+
+    /// Snapshot of the attached Ghost car, if any.
+    pub fn ghost_snapshot(&self) -> Option<GhostSnapshot> {
+        self.ghost.as_ref().map(GhostReplay::snapshot)
     }
 
     /// Marks the session as starting from a race grid behind the start line:
@@ -515,6 +642,11 @@ impl Session {
     pub fn tick(&mut self, actions: ActionState) {
         if self.paused {
             return;
+        }
+        // The Ghost advances one recorded tick alongside the player and lives
+        // in its own session, so it cannot collide with or change the player.
+        if let Some(ghost) = self.ghost.as_mut() {
+            ghost.tick();
         }
         let prev_s = self.sim.track_point.s;
         let prev_laps = self.sim.laps_completed;
@@ -1062,6 +1194,7 @@ impl Session {
             calibration: base.calibration,
             launch_bog: self.sim.car.launch_bog_s > 0.0,
             launch_wheelspin: self.sim.car.launch_wheelspin_s > 0.0,
+            ghost: self.ghost_snapshot(),
         }
     }
 
