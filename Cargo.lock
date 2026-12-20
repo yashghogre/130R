@@ -212,6 +212,7 @@ name = "one30r-cli"
 version = "0.1.0"
 dependencies = [
  "crossterm",
+ "one30r-core",
  "portable-pty",
  "vt100",
 ]
