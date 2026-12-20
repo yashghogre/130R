@@ -4,6 +4,9 @@
 //! `130r` binary only adapts terminal input into calls on this public API and
 //! renders the snapshots it returns.
 
+pub mod input;
+pub mod profile;
+
 /// Length of one fixed simulation tick in milliseconds (500 Hz).
 pub const TICK_MS: u64 = 2;
 

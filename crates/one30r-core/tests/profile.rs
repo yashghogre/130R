@@ -1,0 +1,441 @@
+//! Seam 1: the Player profile store through its public API, using temporary
+//! config directories with no terminal involved.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use one30r_core::input::{Action, BindingConflict, Bindings, Key, Layout};
+use one30r_core::profile::{
+    Camera, DisplayOverride, PROFILE_FILE_NAME, PROFILE_SCHEMA_VERSION, Profile, ProfileError,
+    ResolutionTier, Settings, profile_path, validate_name,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let number = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "one30r-core-{}-{label}-{number}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp config dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn default_bindings_match_the_agreed_beginner_advanced_and_arrow_layouts() {
+    let bindings = Bindings::default();
+
+    let advanced = [
+        (Action::Throttle, Key::Char('W')),
+        (Action::Brake, Key::Char('S')),
+        (Action::SteerLeft, Key::Char('A')),
+        (Action::SteerRight, Key::Char('D')),
+        (Action::HalfThrottle, Key::Char('F')),
+        (Action::HalfBrake, Key::Char('G')),
+        (Action::GearDown, Key::Char('Q')),
+        (Action::GearUp, Key::Char('E')),
+        (Action::Boost, Key::Space),
+        (Action::OvertakeMode, Key::Char('Z')),
+        (Action::ActiveAero, Key::Char('X')),
+        (Action::PitLimiter, Key::Char('\\')),
+        (Action::Neutral, Key::Char('N')),
+        (Action::BrakeBiasRearward, Key::Char('[')),
+        (Action::BrakeBiasForward, Key::Char(']')),
+        (Action::MfdOpen, Key::Char('O')),
+        (Action::ResetToTrack, Key::Char('R')),
+        (Action::HudDetail, Key::Char('H')),
+        (Action::Radio, Key::Char('T')),
+        (Action::Pause, Key::Esc),
+        (Action::CameraCycle, Key::Char('C')),
+    ];
+    for (action, key) in advanced {
+        assert_eq!(
+            bindings.get(Layout::Advanced, action),
+            Some(key),
+            "Advanced {action:?}"
+        );
+    }
+    for action in Action::ALL {
+        assert!(
+            bindings.get(Layout::Advanced, action).is_some(),
+            "Advanced is missing {action:?}"
+        );
+        assert!(
+            bindings.get(Layout::Arrows, action).is_some(),
+            "Arrow layout is missing {action:?}"
+        );
+    }
+
+    // Beginner drives with WASD plus Boost; Pause and Camera cycle work too.
+    let beginner = [
+        (Action::Throttle, Key::Char('W')),
+        (Action::Brake, Key::Char('S')),
+        (Action::SteerLeft, Key::Char('A')),
+        (Action::SteerRight, Key::Char('D')),
+        (Action::Boost, Key::Space),
+        (Action::Pause, Key::Esc),
+        (Action::CameraCycle, Key::Char('C')),
+    ];
+    for (action, key) in beginner {
+        assert_eq!(
+            bindings.get(Layout::Beginner, action),
+            Some(key),
+            "Beginner {action:?}"
+        );
+    }
+    let unbound_in_beginner = [
+        Action::HalfThrottle,
+        Action::HalfBrake,
+        Action::GearUp,
+        Action::GearDown,
+        Action::OvertakeMode,
+        Action::ActiveAero,
+        Action::PitLimiter,
+        Action::Neutral,
+        Action::BrakeBiasRearward,
+        Action::BrakeBiasForward,
+        Action::MfdOpen,
+        Action::MfdNextPage,
+        Action::MfdAdjustDown,
+        Action::MfdAdjustUp,
+        Action::ResetToTrack,
+        Action::HudDetail,
+        Action::Radio,
+    ];
+    for action in unbound_in_beginner {
+        assert_eq!(
+            bindings.get(Layout::Beginner, action),
+            None,
+            "Beginner {action:?}"
+        );
+    }
+
+    // The arrow layout drives with the arrow keys and keeps the Advanced keys.
+    let arrows = [
+        (Action::Throttle, Key::Up),
+        (Action::Brake, Key::Down),
+        (Action::SteerLeft, Key::Left),
+        (Action::SteerRight, Key::Right),
+    ];
+    for (action, key) in arrows {
+        assert_eq!(
+            bindings.get(Layout::Arrows, action),
+            Some(key),
+            "Arrow layout {action:?}"
+        );
+    }
+    for action in Action::ALL {
+        if !matches!(
+            action,
+            Action::Throttle | Action::Brake | Action::SteerLeft | Action::SteerRight
+        ) {
+            assert_eq!(
+                bindings.get(Layout::Arrows, action),
+                bindings.get(Layout::Advanced, action),
+                "Arrow layout {action:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn settings_choices_use_the_glossary_labels_and_cycle() {
+    assert_eq!(
+        Camera::ALL.map(Camera::label),
+        ["Chase camera", "T-cam", "Cockpit camera"]
+    );
+    assert_eq!(Camera::default(), Camera::Chase);
+    assert_eq!(Camera::Chase.next(), Camera::Tcam);
+    assert_eq!(Camera::Tcam.next(), Camera::Cockpit);
+    assert_eq!(Camera::Cockpit.next(), Camera::Chase);
+
+    assert_eq!(
+        DisplayOverride::ALL.map(DisplayOverride::label),
+        ["Auto", "3D view", "Textmode"]
+    );
+    assert_eq!(DisplayOverride::default(), DisplayOverride::Auto);
+    assert_eq!(DisplayOverride::Auto.next(), DisplayOverride::ThreeD);
+    assert_eq!(DisplayOverride::ThreeD.next(), DisplayOverride::Textmode);
+    assert_eq!(DisplayOverride::Textmode.next(), DisplayOverride::Auto);
+
+    assert_eq!(
+        ResolutionTier::ALL.map(ResolutionTier::label),
+        ["640×360", "960×540", "1280×720"]
+    );
+    assert_eq!(ResolutionTier::default(), ResolutionTier::R540);
+    assert_eq!(ResolutionTier::R360.next(), ResolutionTier::R540);
+    assert_eq!(ResolutionTier::R540.next(), ResolutionTier::R720);
+    assert_eq!(ResolutionTier::R720.next(), ResolutionTier::R360);
+}
+
+#[test]
+fn a_name_is_1_to_16_printable_characters() {
+    assert_eq!(validate_name("Yash").unwrap(), "Yash");
+    assert_eq!(validate_name("  Yash  ").unwrap(), "Yash");
+    assert_eq!(validate_name("José").unwrap(), "José");
+    assert_eq!(
+        validate_name("1234567890123456").unwrap(),
+        "1234567890123456"
+    );
+
+    assert!(matches!(validate_name(""), Err(ProfileError::InvalidName)));
+    assert!(matches!(
+        validate_name("   "),
+        Err(ProfileError::InvalidName)
+    ));
+    assert!(matches!(
+        validate_name("12345678901234567"),
+        Err(ProfileError::InvalidName)
+    ));
+    assert!(matches!(
+        validate_name("Ya\tash"),
+        Err(ProfileError::InvalidName)
+    ));
+    assert!(matches!(
+        validate_name("Ya\nash"),
+        Err(ProfileError::InvalidName)
+    ));
+}
+
+#[test]
+fn saves_and_loads_a_profile_in_a_temporary_config_directory() {
+    let temp = TempDir::new("roundtrip");
+    let dir = temp.path().join("nested").join("config");
+    let profile = Profile::new("Yash").unwrap();
+
+    assert_eq!(profile.schema_version, PROFILE_SCHEMA_VERSION);
+    assert_eq!(profile.schema_version, 1);
+    assert_eq!(profile.name, "Yash");
+    assert_eq!(profile.settings, Settings::default());
+    assert!(Profile::load_from_dir(&dir).unwrap().is_none());
+
+    profile.save_to_dir(&dir).unwrap();
+    let raw = fs::read_to_string(profile_path(&dir)).unwrap();
+    assert!(raw.contains("\"schema_version\": 1"), "profile file: {raw}");
+
+    let loaded = Profile::load_from_dir(&dir)
+        .unwrap()
+        .expect("profile loads");
+    assert_eq!(loaded, profile);
+
+    let entries: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(entries, vec![PROFILE_FILE_NAME.to_string()]);
+}
+
+#[test]
+fn rename_and_settings_persist_across_reload() {
+    let temp = TempDir::new("persist");
+    let dir = temp.path();
+    let mut profile = Profile::new("Yash").unwrap();
+    profile.rename("NewName").unwrap();
+    profile.settings.camera = Camera::Tcam;
+    profile.settings.display_override = DisplayOverride::ThreeD;
+    profile.settings.resolution_tier = ResolutionTier::R720;
+    profile
+        .settings
+        .bindings
+        .rebind(Layout::Advanced, Action::Throttle, Key::Char('K'))
+        .unwrap();
+    profile
+        .settings
+        .bindings
+        .rebind(Layout::Beginner, Action::Throttle, Key::Char('I'))
+        .unwrap();
+
+    profile.save_to_dir(dir).unwrap();
+    let loaded = Profile::load_from_dir(dir).unwrap().expect("profile loads");
+
+    assert_eq!(loaded.name, "NewName");
+    assert_eq!(loaded.settings.camera, Camera::Tcam);
+    assert_eq!(loaded.settings.display_override, DisplayOverride::ThreeD);
+    assert_eq!(loaded.settings.resolution_tier, ResolutionTier::R720);
+    assert_eq!(
+        loaded
+            .settings
+            .bindings
+            .get(Layout::Advanced, Action::Throttle),
+        Some(Key::Char('K'))
+    );
+    assert_eq!(
+        loaded
+            .settings
+            .bindings
+            .get(Layout::Beginner, Action::Throttle),
+        Some(Key::Char('I'))
+    );
+    assert_eq!(loaded, profile);
+}
+
+#[test]
+fn rebinding_refuses_a_key_already_used_in_the_same_layout() {
+    let mut bindings = Bindings::default();
+
+    let conflict = bindings
+        .rebind(Layout::Advanced, Action::Throttle, Key::Char('S'))
+        .unwrap_err();
+    assert_eq!(
+        conflict,
+        BindingConflict {
+            key: Key::Char('S'),
+            action: Action::Brake,
+        }
+    );
+    assert_eq!(
+        bindings.get(Layout::Advanced, Action::Throttle),
+        Some(Key::Char('W'))
+    );
+    assert_eq!(
+        bindings.get(Layout::Advanced, Action::Brake),
+        Some(Key::Char('S'))
+    );
+
+    // Re-binding an action to the key it already has is allowed.
+    bindings
+        .rebind(Layout::Advanced, Action::Throttle, Key::Char('W'))
+        .unwrap();
+    // A free key is accepted and lowercase letters normalise to uppercase.
+    bindings
+        .rebind(Layout::Advanced, Action::Throttle, Key::from_char('k'))
+        .unwrap();
+    assert_eq!(
+        bindings.get(Layout::Advanced, Action::Throttle),
+        Some(Key::Char('K'))
+    );
+    // The same key is free in another layout.
+    bindings
+        .rebind(Layout::Beginner, Action::Throttle, Key::Char('K'))
+        .unwrap();
+    // The arrow layout shares nothing with steering left/right.
+    let conflict = bindings
+        .rebind(Layout::Arrows, Action::Throttle, Key::Left)
+        .unwrap_err();
+    assert_eq!(conflict.action, Action::SteerLeft);
+    // An action that is unbound in Beginner can be given a key there.
+    bindings
+        .rebind(Layout::Beginner, Action::HalfThrottle, Key::Char('H'))
+        .unwrap();
+    assert_eq!(
+        bindings.get(Layout::Beginner, Action::HalfThrottle),
+        Some(Key::Char('H'))
+    );
+}
+
+#[test]
+fn a_newer_schema_version_fails_and_is_never_overwritten() {
+    let temp = TempDir::new("newer");
+    let dir = temp.path();
+    let path = profile_path(dir);
+    let future = "{\n  \"schema_version\": 2,\n  \"name\": \"Future\",\n  \"settings\": {}\n}\n";
+    fs::write(&path, future).unwrap();
+
+    let err = Profile::load_from_dir(dir).unwrap_err();
+    match &err {
+        ProfileError::NewerSchema {
+            found, supported, ..
+        } => {
+            assert_eq!(*found, 2);
+            assert_eq!(*supported, PROFILE_SCHEMA_VERSION);
+        }
+        other => panic!("expected NewerSchema, got {other:?}"),
+    }
+    let message = err.to_string();
+    assert!(message.contains("schema version 2"), "{message}");
+    assert!(message.contains("newer"), "{message}");
+    assert!(message.contains("left unchanged"), "{message}");
+
+    let profile = Profile::new("Yash").unwrap();
+    let err = profile.save_to_dir(dir).unwrap_err();
+    assert!(
+        matches!(err, ProfileError::NewerSchema { found: 2, .. }),
+        "got {err:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), future);
+
+    // A profile object carrying a newer version cannot be written either.
+    let fresh = TempDir::new("newer-object");
+    let mut future_profile = Profile::new("Yash").unwrap();
+    future_profile.schema_version = PROFILE_SCHEMA_VERSION + 1;
+    assert!(matches!(
+        future_profile.save_to_dir(fresh.path()),
+        Err(ProfileError::NewerSchema { .. })
+    ));
+    assert!(!profile_path(fresh.path()).exists());
+}
+
+#[test]
+fn a_corrupt_profile_fails_with_a_clear_error_and_is_not_overwritten() {
+    let temp = TempDir::new("corrupt");
+    let dir = temp.path();
+    let path = profile_path(dir);
+    let garbage = "not a Player profile\n";
+    fs::write(&path, garbage).unwrap();
+
+    let err = Profile::load_from_dir(dir).unwrap_err();
+    assert!(matches!(err, ProfileError::Invalid { .. }), "got {err:?}");
+    assert!(err.to_string().contains("not valid"), "{err}");
+
+    let profile = Profile::new("Yash").unwrap();
+    let err = profile.save_to_dir(dir).unwrap_err();
+    assert!(matches!(err, ProfileError::Invalid { .. }), "got {err:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), garbage);
+}
+
+#[test]
+fn saving_replaces_the_profile_without_leaving_a_temporary_file() {
+    let temp = TempDir::new("atomic");
+    let dir = temp.path();
+    let mut profile = Profile::new("First").unwrap();
+    profile.save_to_dir(dir).unwrap();
+
+    let stale_temp = dir.join(format!("{PROFILE_FILE_NAME}.tmp"));
+    fs::write(&stale_temp, "stale temporary file").unwrap();
+    profile.rename("Second").unwrap();
+    profile.save_to_dir(dir).unwrap();
+
+    let loaded = Profile::load_from_dir(dir).unwrap().expect("profile loads");
+    assert_eq!(loaded.name, "Second");
+    assert!(!stale_temp.exists());
+    let mut entries: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec![PROFILE_FILE_NAME.to_string()]);
+}
+
+#[test]
+fn an_invalid_name_is_refused_on_rename_and_on_save() {
+    let temp = TempDir::new("invalid-name");
+    let dir = temp.path();
+    let mut profile = Profile::new("Yash").unwrap();
+    assert!(profile.rename("   ").is_err());
+    assert_eq!(profile.name, "Yash");
+    assert!(profile.rename("12345678901234567").is_err());
+    assert_eq!(profile.name, "Yash");
+
+    profile.name = "bad\nname".to_string();
+    assert!(matches!(
+        profile.save_to_dir(dir),
+        Err(ProfileError::InvalidName)
+    ));
+    assert!(!profile_path(dir).exists());
+}

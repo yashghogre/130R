@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 crossterm = "0.29"
+one30r-core = { path = "../one30r-core" }
 
 [target.'cfg(unix)'.dev-dependencies]
 portable-pty = "0.9"

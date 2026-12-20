@@ -1,10 +1,13 @@
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crossterm::cursor;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::queue;
 use crossterm::terminal::{Clear, ClearType};
+use one30r_core::input::{Action, Key, Layout};
+use one30r_core::profile::{Profile, default_config_dir, validate_name};
 
 mod terminal;
 
@@ -23,7 +26,7 @@ Options:
   -V, --version   Print the version
 ";
 
-const TITLE_LINES: &[&str] = &[
+const LOGO_LINES: &[&str] = &[
     r"  _ ____    ___   ____  ",
     r" / |___ \  / _ \ |  _ \ ",
     r" | | __) | | | | || |_) |",
@@ -31,14 +34,24 @@ const TITLE_LINES: &[&str] = &[
     r" |_|_____| \___/ |_| \_\",
     "",
     "  Terminal F1 Racing",
-    "",
-    "  Press q to quit",
 ];
+
+const MAIN_ITEMS: &[&str] = &[
+    "Time Trial",
+    "Quick Race",
+    "Grand Prix",
+    "Career",
+    "Settings",
+    "Quit",
+];
+
+const SETTINGS_ITEMS: usize = 6;
+const NAME_ERROR: &str = "Name must be 1-16 printable characters.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [] => run_title_screen(),
+        [] => run_game(),
         [arg] if arg == "-h" || arg == "--help" => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -60,7 +73,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_title_screen() -> ExitCode {
+fn run_game() -> ExitCode {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // Put the terminal back before the default hook prints the panic.
@@ -68,7 +81,16 @@ fn run_title_screen() -> ExitCode {
         default_hook(info);
     }));
 
-    match title_ui() {
+    let dir = default_config_dir();
+    let loaded = match Profile::load_from_dir(&dir) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("130r: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match game_ui(dir, loaded) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("130r: {err}");
@@ -77,9 +99,63 @@ fn run_title_screen() -> ExitCode {
     }
 }
 
-fn title_ui() -> io::Result<()> {
-    let _guard = TerminalGuard::enter()?;
-    draw_title()?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Quit,
+}
+
+enum Screen {
+    FirstRun {
+        input: String,
+        error: Option<String>,
+    },
+    MainMenu {
+        selected: usize,
+        message: Option<String>,
+    },
+    Settings {
+        selected: usize,
+        message: Option<String>,
+    },
+    Rename {
+        input: String,
+        error: Option<String>,
+    },
+    KeyBindings {
+        layout: usize,
+        action: usize,
+        capturing: bool,
+        message: Option<String>,
+    },
+}
+
+struct App {
+    dir: PathBuf,
+    profile: Option<Profile>,
+    screen: Screen,
+}
+
+fn game_ui(dir: PathBuf, loaded: Option<Profile>) -> Result<(), String> {
+    let screen = if loaded.is_some() {
+        Screen::MainMenu {
+            selected: 0,
+            message: None,
+        }
+    } else {
+        Screen::FirstRun {
+            input: String::new(),
+            error: None,
+        }
+    };
+    let mut app = App {
+        dir,
+        profile: loaded,
+        screen,
+    };
+
+    let _guard = TerminalGuard::enter().map_err(|err| format!("terminal error: {err}"))?;
+    app.draw().map_err(|err| format!("terminal error: {err}"))?;
 
     // Test seam: lets the PTY test check that a panic restores the terminal.
     // Compiled out of release builds.
@@ -89,29 +165,453 @@ fn title_ui() -> io::Result<()> {
     }
 
     loop {
-        match event::read()? {
-            Event::Key(key) if key.kind == KeyEventKind::Press && is_quit_key(&key) => {
-                return Ok(());
-            }
-            Event::Resize(_, _) => draw_title()?,
-            _ => {}
+        let event = event::read().map_err(|err| format!("terminal error: {err}"))?;
+        let flow = match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key)?,
+            _ => Flow::Continue,
+        };
+        if flow == Flow::Quit {
+            return Ok(());
         }
+        app.draw().map_err(|err| format!("terminal error: {err}"))?;
     }
 }
 
-fn is_quit_key(key: &KeyEvent) -> bool {
+fn plain_char(key: &KeyEvent, c: char) -> bool {
+    !key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && !c.is_control()
+}
+
+/// Turns a captured key press into a bindable key. Esc is handled by the caller.
+fn key_from_event(key: &KeyEvent) -> Option<Key> {
     match key.code {
-        KeyCode::Char('q') | KeyCode::Char('Q') => true,
-        KeyCode::Char('c') | KeyCode::Char('C') => key.modifiers.contains(KeyModifiers::CONTROL),
-        _ => false,
+        KeyCode::Char(c) if plain_char(key, c) => Some(Key::from_char(c)),
+        KeyCode::Esc => Some(Key::Esc),
+        KeyCode::Enter => Some(Key::Enter),
+        KeyCode::Tab => Some(Key::Tab),
+        KeyCode::Backspace => Some(Key::Backspace),
+        KeyCode::Up => Some(Key::Up),
+        KeyCode::Down => Some(Key::Down),
+        KeyCode::Left => Some(Key::Left),
+        KeyCode::Right => Some(Key::Right),
+        _ => None,
     }
 }
 
-fn draw_title() -> io::Result<()> {
+impl App {
+    fn handle_key(&mut self, key: KeyEvent) -> Result<Flow, String> {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok(Flow::Quit);
+        }
+
+        match &mut self.screen {
+            Screen::FirstRun { input, error } => match key.code {
+                KeyCode::Enter => match Profile::new(input) {
+                    Ok(profile) => {
+                        profile
+                            .save_to_dir(&self.dir)
+                            .map_err(|err| err.to_string())?;
+                        self.profile = Some(profile);
+                        self.screen = Screen::MainMenu {
+                            selected: 0,
+                            message: None,
+                        };
+                    }
+                    Err(_) => *error = Some(NAME_ERROR.to_string()),
+                },
+                KeyCode::Backspace => {
+                    input.pop();
+                    *error = None;
+                }
+                KeyCode::Char(c) if plain_char(&key, c) => {
+                    input.push(c);
+                    *error = None;
+                }
+                _ => {}
+            },
+            Screen::MainMenu { selected, message } => match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => *selected = (*selected + 1).min(MAIN_ITEMS.len() - 1),
+                KeyCode::Enter => match *selected {
+                    4 => {
+                        self.screen = Screen::Settings {
+                            selected: 0,
+                            message: None,
+                        }
+                    }
+                    5 => return Ok(Flow::Quit),
+                    _ => {
+                        *message = Some(format!("{} is not available yet.", MAIN_ITEMS[*selected]));
+                    }
+                },
+                KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(Flow::Quit),
+                _ => {}
+            },
+            Screen::Settings { selected, message } => match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => *selected = (*selected + 1).min(SETTINGS_ITEMS - 1),
+                KeyCode::Esc => {
+                    self.screen = Screen::MainMenu {
+                        selected: 4,
+                        message: None,
+                    };
+                }
+                KeyCode::Enter | KeyCode::Left | KeyCode::Right => {
+                    let Some(profile) = self.profile.as_mut() else {
+                        return Ok(Flow::Continue);
+                    };
+                    match *selected {
+                        0 if key.code == KeyCode::Enter => {
+                            self.screen = Screen::Rename {
+                                input: String::new(),
+                                error: None,
+                            };
+                        }
+                        1 if key.code == KeyCode::Enter => {
+                            self.screen = Screen::KeyBindings {
+                                layout: 0,
+                                action: 0,
+                                capturing: false,
+                                message: None,
+                            };
+                        }
+                        2 => {
+                            profile.settings.camera = profile.settings.camera.next();
+                            profile
+                                .save_to_dir(&self.dir)
+                                .map_err(|err| err.to_string())?;
+                            *message = Some(format!(
+                                "Camera set to {}.",
+                                profile.settings.camera.label()
+                            ));
+                        }
+                        3 => {
+                            profile.settings.display_override =
+                                profile.settings.display_override.next();
+                            profile
+                                .save_to_dir(&self.dir)
+                                .map_err(|err| err.to_string())?;
+                            *message = Some(format!(
+                                "Display set to {}.",
+                                profile.settings.display_override.label()
+                            ));
+                        }
+                        4 => {
+                            profile.settings.resolution_tier =
+                                profile.settings.resolution_tier.next();
+                            profile
+                                .save_to_dir(&self.dir)
+                                .map_err(|err| err.to_string())?;
+                            *message = Some(format!(
+                                "Resolution set to {}.",
+                                profile.settings.resolution_tier.label()
+                            ));
+                        }
+                        5 if key.code == KeyCode::Enter => {
+                            self.screen = Screen::MainMenu {
+                                selected: 4,
+                                message: None,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            },
+            Screen::Rename { input, error } => match key.code {
+                KeyCode::Enter => match validate_name(input) {
+                    Ok(name) => {
+                        let Some(profile) = self.profile.as_mut() else {
+                            return Ok(Flow::Continue);
+                        };
+                        profile.rename(&name).map_err(|err| err.to_string())?;
+                        profile
+                            .save_to_dir(&self.dir)
+                            .map_err(|err| err.to_string())?;
+                        self.screen = Screen::Settings {
+                            selected: 0,
+                            message: Some(format!("Name changed to {name}.")),
+                        };
+                    }
+                    Err(_) => *error = Some(NAME_ERROR.to_string()),
+                },
+                KeyCode::Backspace => {
+                    input.pop();
+                    *error = None;
+                }
+                KeyCode::Esc => {
+                    self.screen = Screen::Settings {
+                        selected: 0,
+                        message: None,
+                    };
+                }
+                KeyCode::Char(c) if plain_char(&key, c) => {
+                    input.push(c);
+                    *error = None;
+                }
+                _ => {}
+            },
+            Screen::KeyBindings {
+                layout,
+                action,
+                capturing,
+                message,
+            } => {
+                if *capturing {
+                    if key.code == KeyCode::Esc {
+                        *capturing = false;
+                        *message = Some("Rebind cancelled.".to_string());
+                    } else if let Some(new_key) = key_from_event(&key) {
+                        let layout_value = Layout::ALL[*layout];
+                        let action_value = Action::ALL[*action];
+                        let Some(profile) = self.profile.as_mut() else {
+                            return Ok(Flow::Continue);
+                        };
+                        match profile
+                            .settings
+                            .bindings
+                            .rebind(layout_value, action_value, new_key)
+                        {
+                            Ok(()) => {
+                                profile
+                                    .save_to_dir(&self.dir)
+                                    .map_err(|err| err.to_string())?;
+                                *capturing = false;
+                                *message = Some(format!(
+                                    "{} is now {} in {}.",
+                                    action_value.label(),
+                                    new_key,
+                                    layout_value.label()
+                                ));
+                            }
+                            Err(conflict) => {
+                                *capturing = false;
+                                *message = Some(format!(
+                                    "{} is already bound to {} in {}. Binding not changed.",
+                                    conflict.key,
+                                    conflict.action.label(),
+                                    layout_value.label()
+                                ));
+                            }
+                        }
+                    } else {
+                        *capturing = false;
+                        *message = Some("That key cannot be bound.".to_string());
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Up => *action = action.saturating_sub(1),
+                        KeyCode::Down => {
+                            *action = (*action + 1).min(Action::ALL.len() - 1);
+                        }
+                        KeyCode::Left => *layout = layout.saturating_sub(1),
+                        KeyCode::Right => {
+                            *layout = (*layout + 1).min(Layout::ALL.len() - 1);
+                        }
+                        KeyCode::Enter => {
+                            *capturing = true;
+                            *message = None;
+                        }
+                        KeyCode::Esc => {
+                            self.screen = Screen::Settings {
+                                selected: 1,
+                                message: None,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn draw(&self) -> io::Result<()> {
+        let lines = match &self.screen {
+            Screen::FirstRun { input, error } => self.first_run_lines(input, error.as_deref()),
+            Screen::MainMenu { selected, message } => {
+                self.main_menu_lines(*selected, message.as_deref())
+            }
+            Screen::Settings { selected, message } => {
+                self.settings_lines(*selected, message.as_deref())
+            }
+            Screen::Rename { input, error } => self.rename_lines(input, error.as_deref()),
+            Screen::KeyBindings {
+                layout,
+                action,
+                capturing,
+                message,
+            } => self.key_bindings_lines(*layout, *action, *capturing, message.as_deref()),
+        };
+        draw_lines(&lines)
+    }
+
+    fn profile(&self) -> &Profile {
+        self.profile
+            .as_ref()
+            .expect("the Player profile exists on this screen")
+    }
+
+    fn first_run_lines(&self, input: &str, error: Option<&str>) -> Vec<String> {
+        let mut lines = logo();
+        lines.push(String::new());
+        lines.push("  Welcome to 130R.".to_string());
+        lines.push(String::new());
+        lines.push("  Enter your name (1-16 printable characters):".to_string());
+        lines.push(format!("  > {input}"));
+        if let Some(error) = error {
+            lines.push(String::new());
+            lines.push(format!("  {error}"));
+        }
+        lines.push(String::new());
+        lines.push("  Enter saves. Ctrl-C quits.".to_string());
+        lines
+    }
+
+    fn main_menu_lines(&self, selected: usize, message: Option<&str>) -> Vec<String> {
+        let mut lines = logo();
+        lines.push(String::new());
+        lines.push(format!("  Player profile: {}", self.profile().name));
+        lines.push(String::new());
+        for (index, item) in MAIN_ITEMS.iter().enumerate() {
+            let marker = if index == selected { ">" } else { " " };
+            lines.push(format!("  {marker} {item}"));
+        }
+        lines.push(String::new());
+        lines.push("  Press q to quit".to_string());
+        if let Some(message) = message {
+            lines.push(String::new());
+            lines.push(format!("  {message}"));
+        }
+        lines
+    }
+
+    fn settings_lines(&self, selected: usize, message: Option<&str>) -> Vec<String> {
+        let profile = self.profile();
+        let rows = [
+            "Rename".to_string(),
+            "Key bindings".to_string(),
+            format!("Camera: {}", profile.settings.camera.label()),
+            format!("Display: {}", profile.settings.display_override.label()),
+            format!("Resolution: {}", profile.settings.resolution_tier.label()),
+            "Back".to_string(),
+        ];
+        let mut lines = vec![
+            "  130R - Settings".to_string(),
+            format!("  Player profile: {}", profile.name),
+            String::new(),
+        ];
+        for (index, row) in rows.iter().enumerate() {
+            let marker = if index == selected { ">" } else { " " };
+            lines.push(format!("  {marker} {row}"));
+        }
+        lines.push(String::new());
+        lines.push("  Up/Down move   Enter change   Esc back".to_string());
+        if let Some(message) = message {
+            lines.push(String::new());
+            lines.push(format!("  {message}"));
+        }
+        lines
+    }
+
+    fn rename_lines(&self, input: &str, error: Option<&str>) -> Vec<String> {
+        let mut lines = vec![
+            "  130R - Settings - Rename".to_string(),
+            String::new(),
+            format!("  Current name: {}", self.profile().name),
+            String::new(),
+            "  New name (1-16 printable characters):".to_string(),
+            format!("  > {input}"),
+        ];
+        if let Some(error) = error {
+            lines.push(String::new());
+            lines.push(format!("  {error}"));
+        }
+        lines.push(String::new());
+        lines.push("  Enter saves. Esc cancels.".to_string());
+        lines
+    }
+
+    fn key_bindings_lines(
+        &self,
+        layout: usize,
+        action: usize,
+        capturing: bool,
+        message: Option<&str>,
+    ) -> Vec<String> {
+        let profile = self.profile();
+        let (_, rows) = crossterm::terminal::size().unwrap_or((120, 24));
+        let visible = (rows as usize).saturating_sub(6).max(1);
+        let start = action.saturating_sub(visible - 1);
+        let end = (start + visible).min(Action::ALL.len());
+
+        let mut lines = vec![
+            "  130R - Settings - Key bindings".to_string(),
+            format!(
+                "  Column: {}   Actions {}-{} of {}",
+                Layout::ALL[layout].label(),
+                start + 1,
+                end,
+                Action::ALL.len()
+            ),
+            format!(
+                "  {:<22} {:<11} {:<11} {}",
+                "Action", "Beginner", "Advanced", "Arrow layout"
+            ),
+        ];
+        for (index, action_value) in Action::ALL.iter().enumerate().take(end).skip(start) {
+            let marker = if index == action { ">" } else { " " };
+            let mut cells = [String::new(), String::new(), String::new()];
+            for (column, layout_value) in Layout::ALL.iter().enumerate() {
+                let bound = profile
+                    .settings
+                    .bindings
+                    .get(*layout_value, *action_value)
+                    .map(|key| key.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                cells[column] = if column == layout {
+                    format!("[{bound}]")
+                } else {
+                    bound
+                };
+            }
+            lines.push(format!(
+                " {marker} {:<21} {:<11} {:<11} {:<11}",
+                action_value.label(),
+                cells[0],
+                cells[1],
+                cells[2]
+            ));
+        }
+        if capturing {
+            lines.push(format!(
+                "  Press a new key for {} ({}). Esc cancels.",
+                Action::ALL[action].label(),
+                Layout::ALL[layout].label()
+            ));
+        } else {
+            lines
+                .push("  Up/Down action   Left/Right column   Enter rebind   Esc back".to_string());
+        }
+        lines.push(match message {
+            Some(message) => format!("  {message}"),
+            None => String::new(),
+        });
+        lines
+    }
+}
+
+fn logo() -> Vec<String> {
+    LOGO_LINES.iter().map(|line| (*line).to_string()).collect()
+}
+
+fn draw_lines(lines: &[String]) -> io::Result<()> {
     let mut out = io::stdout().lock();
     queue!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
-    for line in TITLE_LINES {
-        write!(out, "{line}\r\n")?;
+    for line in lines {
+        out.write_all(line.as_bytes())?;
+        out.write_all(b"\r\n")?;
     }
     out.flush()
 }
