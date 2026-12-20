@@ -17,6 +17,7 @@ use engine::input::{Action, ActionState, Bindings, Key, Layout, Preset, Steering
 use engine::log::{InputLog, TrackId};
 use engine::mfd::MfdPage;
 use engine::profile::{Camera, Settings};
+use engine::qualifying::{QualifyingPhase, QualifyingSnapshot};
 use engine::race::{PenaltyKind, RacePhase, RaceSnapshot};
 use engine::session::{PitPhase, Session, SessionConfig, SessionSnapshot, interpolate_pose};
 use engine::sim::{DEFAULT_SUBSTEPS, TickAccumulator};
@@ -204,7 +205,8 @@ pub fn run(
         DisplayPath::ThreeDView => {
             match crate::view3d::run(&track, track_id, config, bindings, &capability, settings) {
                 crate::view3d::View3dOutcome::Finished(outcome, log) => Ok((outcome, log)),
-                crate::view3d::View3dOutcome::RaceFinished(_, _) => {
+                crate::view3d::View3dOutcome::RaceFinished(_, _)
+                | crate::view3d::View3dOutcome::QualifyingFinished(_, _) => {
                     Err("the 3D view returned a race result for a Time Trial session".to_string())
                 }
                 crate::view3d::View3dOutcome::FallbackToTextmode => {
@@ -931,6 +933,293 @@ impl View {
         }
         if race.phase == RacePhase::Racing && race.total_laps > 0 && lap_shown == race.total_laps {
             col = grid.put_str(col + 1, 4, " FINAL LAP ", INK_WARN, true);
+            any = true;
+        }
+        if !any {
+            col = grid.put_str(col + 1, 4, " OK", INK_GOOD, true);
+        }
+        if player.preset.assists().racing_line {
+            let _ = grid.put_str(col + 1, 4, " RACING LINE ON", INK_GOOD, true);
+        }
+    }
+
+    /// Draws the Grand Prix Qualifying HUD: the shared telemetry row, the
+    /// Qualifying phase (out-lap or flying lap), the lap counter, the running
+    /// lap timer, the out-lap time, Tyres, Weather, sector splits and the
+    /// invalid-lap warning. Used by the Textmode screen and the 3D view's text
+    /// rows.
+    pub(crate) fn draw_qualifying_hud(&mut self, qualifying: &QualifyingSnapshot) {
+        self.draw_hud(&qualifying.player);
+        let grid = &mut self.grid;
+        let scratch = &mut self.scratch;
+        for row in [2usize, 3, 4] {
+            for col in 0..grid.cols() {
+                grid.put(col, row, ' ', INK_DEFAULT, false);
+            }
+        }
+        let player = qualifying.player;
+        let invalid = player.lap_invalid;
+        let (phase_label, phase_ink) = match qualifying.phase {
+            QualifyingPhase::OutLap => ("OUT LAP", INK_ACCENT),
+            QualifyingPhase::FlyingLap => ("FLYING LAP", INK_ACCENT),
+            QualifyingPhase::Finished => ("FINISHED", INK_GOOD),
+        };
+
+        // Row 2: phase, lap counter, running lap timer, out-lap time, Tyres, Weather.
+        let mut col = put_fmt(grid, scratch, 1, 2, INK_LABEL, false, format_args!("PHASE"));
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            2,
+            phase_ink,
+            true,
+            format_args!("{phase_label}"),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("LAP"),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            2,
+            INK_VALUE,
+            true,
+            format_args!("{}/2", player.lap.clamp(1, 2)),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("TIME"),
+        );
+        scratch.clear();
+        write_lap_ms(scratch, Some(player.current_lap_ms));
+        let timer_ink = if invalid { INK_BAD } else { INK_VALUE };
+        col = grid.put_str(col + 1, 2, scratch, timer_ink, true);
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("OUT LAP"),
+        );
+        scratch.clear();
+        if qualifying.phase == QualifyingPhase::OutLap {
+            write_lap_ms(scratch, None);
+        } else {
+            // The completed out-lap is the last completed lap once the line is crossed.
+            write_lap_ms(scratch, player.last_lap_ms);
+        }
+        col = grid.put_str(col + 1, 2, scratch, INK_VALUE, true);
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("TYRE"),
+        );
+        let tyre_ink = if player.high_wear_warning {
+            INK_WARN
+        } else {
+            INK_VALUE
+        };
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            2,
+            tyre_ink,
+            player.high_wear_warning,
+            format_args!(
+                "{} {:.0}%",
+                player.compound.label(),
+                player.tyre_wear * 100.0
+            ),
+        );
+        let weather_col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("WEATHER"),
+        );
+        let weather_ink = if player.weather.is_wet() {
+            INK_SECTOR
+        } else {
+            INK_VALUE
+        };
+        let _ = put_fmt(
+            grid,
+            scratch,
+            weather_col + 1,
+            2,
+            weather_ink,
+            player.weather.is_wet(),
+            format_args!("{}", player.weather.label()),
+        );
+
+        // Row 3: sector splits of the current lap, sector in progress,
+        // battery, brake bias and Aero damage.
+        let mut col = 1;
+        for (k, sector) in player.sector_times.iter().enumerate() {
+            col = put_fmt(
+                grid,
+                scratch,
+                col,
+                3,
+                INK_LABEL,
+                false,
+                format_args!("S{}", k + 1),
+            );
+            scratch.clear();
+            write_sector_ms(scratch, *sector);
+            let ink = match sector {
+                Some(_) if invalid => INK_BAD,
+                Some(_) => INK_VALUE,
+                None => INK_DIM,
+            };
+            col = grid.put_str(col + 1, 3, scratch, ink, true) + 3;
+        }
+        col = put_fmt(
+            grid,
+            scratch,
+            col,
+            3,
+            INK_LABEL,
+            false,
+            format_args!("SECTOR"),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            3,
+            INK_VALUE,
+            true,
+            format_args!("{}/3", player.current_sector),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 4,
+            3,
+            INK_LABEL,
+            false,
+            format_args!("BATTERY"),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            3,
+            INK_VALUE,
+            false,
+            format_args!("{:>3.0}%", player.battery_pct),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            3,
+            INK_LABEL,
+            false,
+            format_args!("BIAS"),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            3,
+            INK_VALUE,
+            false,
+            format_args!(
+                "{:>2.0}/{:>2.0}",
+                player.brake_bias * 100.0,
+                (1.0 - player.brake_bias) * 100.0
+            ),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            3,
+            INK_LABEL,
+            false,
+            format_args!("AERO DMG"),
+        );
+        let damage_ink = if player.aero_damage.is_damaged() {
+            INK_BAD
+        } else {
+            INK_GOOD
+        };
+        let _ = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            3,
+            damage_ink,
+            player.aero_damage.is_damaged(),
+            format_args!("{}", damage_label(player.aero_damage)),
+        );
+
+        // Row 4: phase flags, the invalid-lap warning and driving flags.
+        let mut col = put_fmt(grid, scratch, 1, 4, INK_LABEL, false, format_args!("FLAGS"));
+        let mut any = false;
+        match qualifying.phase {
+            QualifyingPhase::OutLap => {
+                col = grid.put_str(col + 1, 4, " OUT LAP ", INK_ACCENT, true);
+                any = true;
+            }
+            QualifyingPhase::FlyingLap if invalid => {
+                col = grid.put_str(col + 1, 4, " LAP INVALID - NO TIME ", INK_BAD, true);
+                any = true;
+            }
+            QualifyingPhase::FlyingLap => {
+                col = grid.put_str(col + 1, 4, " FLYING LAP ", INK_ACCENT, true);
+                any = true;
+            }
+            QualifyingPhase::Finished => {}
+        }
+        col = put_drive_cues(grid, col, 4, &player, &mut any);
+        if player.off_track {
+            col = grid.put_str(col + 1, 4, " OFF TRACK ", INK_BAD, true);
+            any = true;
+        }
+        if player.wheelspin {
+            col = grid.put_str(col + 1, 4, " WHEELSPIN ", INK_WARN, true);
+            any = true;
+        }
+        if player.front_lock {
+            col = grid.put_str(col + 1, 4, " FRONT LOCK ", INK_WARN, true);
+            any = true;
+        }
+        if player.rear_lock {
+            col = grid.put_str(col + 1, 4, " REAR LOCK ", INK_WARN, true);
+            any = true;
+        }
+        if player.high_wear_warning {
+            col = grid.put_str(col + 1, 4, " TYRE WEAR HIGH ", INK_BAD, true);
+            any = true;
+        }
+        if player.aero_damage.is_damaged() {
+            col = grid.put_str(col + 1, 4, " AERO DAMAGE ", INK_BAD, true);
             any = true;
         }
         if !any {

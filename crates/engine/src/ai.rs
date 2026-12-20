@@ -58,6 +58,17 @@ impl RaceRng {
     }
 }
 
+/// Seeded generator for AI driver `index` (0..=18, in roster order) of a
+/// session with `seed`. A Grand Prix uses it for the driver's Qualifying time
+/// and for its race AI driver in the same draw order, so the seeded pace
+/// offset is the same in both sessions.
+pub fn ai_driver_rng(seed: u64, index: usize) -> RaceRng {
+    RaceRng::new(
+        seed.wrapping_add(0x4149_0000_0000_0000)
+            .wrapping_add((index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+    )
+}
+
 /// AI difficulty presets: each scales base pace (share of the track speed
 /// profile), lap-to-lap consistency (form spread), small-mistake chance and
 /// launch reaction delay. Tuned game balance; measured in `docs/race.md`.

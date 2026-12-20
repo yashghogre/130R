@@ -9,9 +9,13 @@ Medium). Quick Race uses the same two schemes and asks for the circuit, scheme,
 Race distance (Short, Standard or Full), AI difficulty (Rookie, Pro, Expert,
 Legend), Weather preset, starting Compound in Dry, Team (the ten fictional
 teams, default Asterion Motorsport) and grid slot (1–20, default last).
+Grand Prix asks for the same rows as Quick Race except grid slot, then runs
+Qualifying (one out-lap and one timed flying lap) before the race; see
+[grand-prix.md](grand-prix.md).
 The choices fix the key layout, the assist flags, the tyres and what the 3D
 view and Textmode draw for that session. The scheme pickers in Time Trial and
-Quick Race start on **Beginner**; **Advanced** is one selection away. Every
+Quick Race start on **Beginner**, and Grand Prix setup uses the same defaults;
+**Advanced** is one selection away. Every
 default key is rebindable in **Settings → Key bindings**; the Arrow layout
 keeps the same non-driving keys.
 The simulation stays deterministic: all of these controls are canonical
@@ -137,6 +141,13 @@ glyphs) with the scheme's guidance and the live launch revs.
 | Advanced | Hold `S` (Brake, the clutch) and `W` throttle or `F` half throttle during the pre-start window and the red lights. Release `S` at lights out and hold `W` | Revs rise freely towards 13,800 rpm on full throttle, 9,500 rpm on half throttle or fall back to idle 4,000 rpm (time constant 0.35 s). Releasing `S` releases the clutch and launches the car: 8,500–11,800 rpm is clean, above 11,800 rpm spins the rear tyres (grip × 0.70 for 0.8 s), below 8,500 rpm bogs the engine (torque × 0.55 for 0.7 s). If `S` is never pressed the clutch releases automatically at lights out with the revs reached so far |
 | Beginner | Hold `W` throttle (other keys are ignored during the start) | Launch assist holds the car and 10,500 rpm and releases the clutch at lights out |
 
+Grand Prix Qualifying has no lights-out start: the car rolls off the pit
+lane at 80 km/h in third gear just past the pit exit, and the player simply
+drives the out-lap and the flying lap ([grand-prix.md](grand-prix.md)). The
+Grand Prix race itself starts on the grid from the Qualifying order with the
+same start sequence as Quick Race. Grand Prix setup is on the main menu under
+**Grand Prix**.
+
 - **Jump start**: releasing the clutch (Advanced) so the car moves after the
   third red light and before lights out is recorded in the race snapshot
   (`jump_start`, `jump_start_tick`); the start HUD shows `JUMP START - +5s
@@ -155,8 +166,11 @@ glyphs) with the scheme's guidance and the live launch revs.
   the final race time for player and AI (shown in the results `PEN` column).
   In timed sessions (Time Trial, Qualifying) an out-of-track lap is
   invalidated instead: `lap_invalid` / `last_lap_invalid` on the snapshot and
-  `LAP INVALID` / `LAST LAP INVALID` on the Time Trial HUD.
-- Full numbers and the measured launch table are in [race.md](race.md).
+  `LAP INVALID` / `LAST LAP INVALID` on the Time Trial HUD; the Qualifying
+  HUD shows `LAP INVALID - NO TIME` on the flying lap and the player starts
+  the race last with no time.
+- Full numbers and the measured launch table are in [race.md](race.md);
+  Qualifying and Grand Prix numbers are in [grand-prix.md](grand-prix.md).
 
 ## Active Aero
 
@@ -408,6 +422,32 @@ Time Trial lap, sector and delta rows:
   footer with fastest lap and the return prompt) so all 20 cars fit a 24-row
   terminal without scrolling; its `PEN` column shows each car's total time
   penalty (see [race.md](race.md)).
+- In a **Grand Prix**, the race HUD title reads `Grand Prix` instead of
+  `Quick Race` and the race results footer leads on with `Press Enter for the
+  Qualifying classification.`; Enter then shows the Qualifying classification
+  (GRID, DRIVER, TEAM, TIME; `NO TIME` for an invalidated flying lap) before
+  returning to the menu.
+
+In **Grand Prix Qualifying** the same five HUD rows show:
+
+- Title row: `130R | Monza | Grand Prix Qualifying | Beginner | Pro | Yash
+  (Asterion Motorsport)`.
+- Row 2: `PHASE OUT LAP` / `PHASE FLYING LAP` / `PHASE FINISHED`, `LAP 1/2`
+  (out-lap) or `LAP 2/2` (flying lap), `TIME 0:12.345` (running clock of the
+  current lap, red once the flying lap is invalid), `OUT LAP 0:00.000` (the
+  completed out-lap time; `-:--.---` until the line), `TYRE Medium 0%` and
+  `WEATHER Dry`.
+- Row 3: sector splits `S1`–`S3` of the current lap, `SECTOR n/3`, battery,
+  brake bias and `AERO DMG`.
+- Flags row: `OUT LAP` or `FLYING LAP` in accent colour, `LAP INVALID - NO
+  TIME` in red and bold when the flying lap has left the track (with `OFF
+  TRACK` while off), plus the usual wheelspin, lock-up, high Tyre wear, Aero
+  damage and `RACING LINE ON` flags.
+- Textmode draws only the player's car on the map (the 19 AI cars post
+  generated times and do not drive); the 3D view renders the player's car in
+  the chosen team livery with the yellow marker. Pausing shows
+  `Qualifying clock frozen.` and `Q` asks `Your Qualifying time will be
+  lost.`
 
 ## Tests
 
@@ -461,3 +501,15 @@ Time Trial lap, sector and delta rows:
   `crates/engine/tests/beginner.rs::off_track_recovery_returns_beginner_to_the_track_and_never_runs_in_advanced`,
   and the unit test `hud_shows_invalid_lap_state_and_race_penalty_notices` in
   `src/session_ui.rs` covers the invalid-lap flags and every HUD notice text.
+- Grand Prix and Qualifying: headless tests in
+  `crates/engine/tests/grand_prix.rs` (9 tests: start past the pit exit on
+  every circuit, a full scripted out-lap and flying lap, invalidated flying
+  lap, valid lap grid slot in both schemes, seeded AI times and grid sorting,
+  AI pace/compound/weather consistency, and the race from the Qualifying grid);
+  Textmode PTY tests `grand_prix_setup_lists_quick_race_options_without_grid_slot_and_changes_them`,
+  `grand_prix_qualifying_pause_freezes_the_clock_and_quit_abandons_the_grand_prix`,
+  `grand_prix_textmode_runs_qualifying_out_lap_flying_lap_results_grid_race_and_both_classifications`
+  and `grand_prix_invalidated_flying_lap_shows_warning_no_time_and_starts_last`;
+  3D view PTY test
+  `three_d_view_grand_prix_shows_qualifying_out_lap_flying_lap_and_results_from_the_grid`
+  in `crates/cli/tests/view3d.rs`; see [grand-prix.md](grand-prix.md).

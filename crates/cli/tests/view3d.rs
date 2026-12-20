@@ -1635,6 +1635,216 @@ fn three_d_view_quick_race_shows_grid_lights_twenty_cars_hud_and_results() {
     session.assert_terminal_restored();
 }
 
+#[test]
+fn three_d_view_grand_prix_shows_qualifying_out_lap_flying_lap_and_results_from_the_grid() {
+    let dir = TempDir::new("3d-grand-prix");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config);
+    env.push(("130R_QUALIFY_SHORT", "1"));
+    env.push(("130R_RACE_FINAL_LAP", "1"));
+    env.push(("130R_RACE_SEED", "130"));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+
+    // Main menu -> Grand Prix setup (no Grid slot row) -> start Qualifying.
+    session.wait_for_screen(&[
+        "Player profile: Yash",
+        "Time Trial",
+        "Quick Race",
+        "Grand Prix",
+        "Settings",
+    ]);
+    session.send(b"\x1b[B\x1b[B");
+    session.wait_until("Grand Prix highlighted", |session| {
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Grand Prix"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Grand Prix - Setup",
+        "Player profile: Yash",
+        "Circuit",
+        "Monza",
+        "Scheme",
+        "Beginner",
+        "Race distance",
+        "Short",
+        "AI difficulty",
+        "Pro",
+        "Weather preset",
+        "Dry",
+        "Starting Compound",
+        "Medium",
+        "Team",
+        "Asterion Motorsport",
+        "teammate M. Quintero",
+        "Enter start Qualifying",
+    ]);
+    assert!(
+        !session.screen().contains("Grid slot"),
+        "Grand Prix setup has no Grid slot row; screen:\n{}",
+        session.screen()
+    );
+    session.send(b"\r");
+
+    // Qualifying in the 3D view: the first frame is a valid Kitty image and the
+    // top HUD rows show the out-lap phase and the running out-lap timer.
+    session.wait_for_raw("first Qualifying 3D view frame", |raw| {
+        first_frame_header(raw).is_some()
+    });
+    session.wait_for_screen(&[
+        "130R | Monza | Grand Prix Qualifying | Beginner | Pro | Yash (Asterion Motorsport)",
+        "PHASE OUT LAP",
+        "LAP 1/2",
+        "TIME 0:0",
+        "FLAGS  OUT LAP",
+        "WEATHER Dry",
+    ]);
+    let out_lap = session.screen();
+    assert!(
+        !out_lap.contains("LAP INVALID"),
+        "a clean out-lap shows no invalid warning; screen:\n{out_lap}"
+    );
+
+    // Hold W across the line: the flying lap starts and its timer runs from zero
+    // while the out-lap time stays visible.
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(8),
+        &["PHASE FLYING LAP", "LAP 2/2", "FLAGS  FLYING LAP"],
+    );
+    let flying = session.screen();
+    assert!(
+        flying.contains("OUT LAP 0:0") && flying.contains("TIME 0:0"),
+        "3D view flying-lap HUD shows the out-lap time and the flying timer; screen:\n{flying}"
+    );
+
+    // Hold W to the line: the Qualifying classification appears in terminal
+    // text and the 3D view image is deleted.
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(8),
+        &[
+            "130R - Grand Prix - Qualifying classification",
+            "Press Enter to start the race.",
+        ],
+    );
+    let qualifying = session.screen();
+    for needle in [
+        "Player: Yash   Team: Asterion Motorsport",
+        "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Dry",
+        "GRID",
+        "DRIVER",
+        "TEAM",
+        "TIME",
+        "Yash",
+        "Y. Takeda",
+        "Onyx Competition",
+        "M. Quintero",
+        "Asterion Motorsport",
+        "Press Enter to start the race.",
+    ] {
+        assert!(
+            qualifying.contains(needle),
+            "3D view Qualifying classification is missing {needle:?}; screen:\n{qualifying}"
+        );
+    }
+    let player_row = qualifying
+        .lines()
+        .find(|line| line.trim_start().starts_with('>'))
+        .expect("the player's Qualifying row carries the > marker");
+    assert!(
+        player_row.trim_start().starts_with("> 1 ") && player_row.contains("Yash"),
+        "the clean flying lap puts the player on pole; row:\n{player_row}"
+    );
+    assert!(
+        session.raw_text().contains("\x1b_Ga=d,d=A"),
+        "leaving Qualifying for its classification must delete the 3D view image"
+    );
+
+    // Enter starts the Grand Prix race in the 3D view from the Qualifying
+    // grid: the player is on pole.
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R | Monza | Grand Prix | Beginner | Pro | Yash (Asterion Motorsport)",
+        "PRE-START",
+        "START",
+        "○ ○ ○ ○ ○",
+    ]);
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(14),
+        &["POS", "LAP 3/3", "FINAL LAP", "LIGHTS OUT"],
+    );
+    let race_hud = session.screen();
+    for needle in [
+        "POS 1/20",
+        "LAP 3/3",
+        "FINAL LAP",
+        "LIGHTS OUT",
+        "TYRE Medium",
+        "130R | Monza | Grand Prix | Beginner | Pro | Yash (Asterion Motorsport)",
+    ] {
+        assert!(
+            race_hud.contains(needle),
+            "3D view Grand Prix race HUD is missing {needle:?}; screen:\n{race_hud}"
+        );
+    }
+
+    // Hold W to the flag: the race results appear, lead on to the Qualifying
+    // classification, and Enter returns to the main menu.
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(12),
+        &[
+            "130R - Grand Prix - Results",
+            "Press Enter for the Qualifying classification.",
+        ],
+    );
+    let results = session.screen();
+    for needle in [
+        "Player: Yash   Team: Asterion Motorsport",
+        "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Dry",
+        "POS",
+        "DRIVER",
+        "TEAM",
+        "TIME / GAP",
+        "BEST LAP",
+        "Yash",
+        "R. Delacroix",
+        "Meridian Motori",
+        "Fastest lap:",
+        "Press Enter for the Qualifying classification.",
+    ] {
+        assert!(
+            results.contains(needle),
+            "3D view Grand Prix results are missing {needle:?}; screen:\n{results}"
+        );
+    }
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Grand Prix - Qualifying classification",
+        "Press Enter to return to the main menu.",
+    ]);
+    assert!(
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> 1 ") && line.contains("Yash")),
+        "the Qualifying classification after the race still shows the player on pole; screen:\n{}",
+        session.screen()
+    );
+    session.send(b"\r");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
 // ---------------------------------------------------------------------------
 // Release-aware held keys (fake Kitty terminal reports key releases).
 // ---------------------------------------------------------------------------

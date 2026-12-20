@@ -3002,3 +3002,477 @@ fn quick_race_team_picker_sets_livery_teammate_and_excludes_the_players_seat_dri
     session.drain_output();
     session.assert_terminal_restored();
 }
+
+// ---------------------------------------------------------------------------
+// Grand Prix (Textmode): setup, Qualifying, qualifying results, grid, race
+// and both classifications.
+// ---------------------------------------------------------------------------
+
+fn open_grand_prix_setup(session: &mut TerminalSession) {
+    session.wait_for_screen(&[
+        "Player profile: Yash",
+        "Time Trial",
+        "Quick Race",
+        "Grand Prix",
+        "Settings",
+    ]);
+    session.send(DOWN);
+    session.send(DOWN);
+    session.wait_until("Grand Prix highlighted on the main menu", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Grand Prix"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Grand Prix - Setup",
+        "Player profile: Yash",
+        "Qualifying first",
+        "Enter start Qualifying",
+    ]);
+}
+
+#[test]
+fn grand_prix_setup_lists_quick_race_options_without_grid_slot_and_changes_them() {
+    let dir = TempDir::new("grand-prix-setup");
+    seed_profile(dir.path(), "Yash");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    open_grand_prix_setup(&mut session);
+    let screen = session.parser.screen().contents();
+    for needle in [
+        "Circuit",
+        "Monza",
+        "Scheme",
+        "Beginner",
+        "Race distance",
+        "Short",
+        "3 laps",
+        "AI difficulty",
+        "Pro",
+        "Weather preset",
+        "Dry",
+        "Starting Compound",
+        "Medium",
+        "Team",
+        "Asterion Motorsport",
+        "teammate M. Quintero",
+        "one out-lap and one timed flying lap set the grid",
+        "Enter start Qualifying",
+    ] {
+        assert!(
+            screen.contains(needle),
+            "Grand Prix setup is missing {needle:?}; screen:\n{screen}"
+        );
+    }
+    assert!(
+        !screen.contains("Grid slot"),
+        "Grand Prix setup has no Grid slot row (Qualifying sets the grid); screen:\n{screen}"
+    );
+    assert!(
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Circuit")),
+        "the first row is highlighted; screen:\n{screen}"
+    );
+
+    // Circuit: Right cycles Monza -> Buddh; Full on Buddh shows 60 laps.
+    session.send(RIGHT);
+    session.wait_for_screen(&["Buddh"]);
+    session.send(DOWN); // Scheme
+    session.send(DOWN); // Race distance
+    session.send(RIGHT); // Standard
+    session.wait_for_screen(&["Standard", "5 laps"]);
+    session.send(RIGHT); // Full
+    session.wait_for_screen_within(Duration::from_secs(3), &["Full", "60 laps (official)"]);
+    session.send(DOWN); // AI difficulty
+    session.send(LEFT); // Rookie
+    session.wait_for_screen(&["Rookie"]);
+    session.send(DOWN); // Weather preset
+    session.send(RIGHT); // Light rain forces intermediates
+    session.wait_for_screen(&["Light rain", "Intermediate", "forced by Light rain"]);
+    session.send(DOWN); // Starting Compound is forced in the wet
+    session.send(LEFT);
+    session.wait_for_screen(&["Intermediate", "forced by Light rain"]);
+    session.send(UP);
+    session.send(RIGHT); // Heavy rain forces wets
+    session.wait_for_screen(&["Heavy rain", "Wet", "forced by Heavy rain"]);
+    session.send(DOWN);
+    session.send(DOWN); // Team
+    session.wait_for_screen(&["> Team", "Asterion Motorsport", "teammate M. Quintero"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Boreal Racing", "teammate K. Vale"]);
+    // Down from Team stops on Team: there is no Grid slot row below it.
+    session.send(DOWN);
+    session.wait_for_screen(&["> Team", "Boreal Racing"]);
+    // Back to Scheme (row 1): switch Beginner -> Advanced.
+    for _ in 0..5 {
+        session.send(UP);
+    }
+    session.wait_for_screen(&["> Scheme", "Beginner"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Advanced", "aids off, full 2026 controls"]);
+
+    // Esc returns to the main menu with Grand Prix still highlighted.
+    session.send(ESC);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    assert!(
+        session
+            .parser
+            .screen()
+            .contents()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Grand Prix")),
+        "Grand Prix stays highlighted on the main menu"
+    );
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn grand_prix_qualifying_pause_freezes_the_clock_and_quit_abandons_the_grand_prix() {
+    let dir = TempDir::new("grand-prix-qualify-quit");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session =
+        TerminalSession::spawn(&[("130R_CONFIG_DIR", config), ("130R_QUALIFY_SHORT", "1")]);
+    open_grand_prix_setup(&mut session);
+    session.send(b"\r");
+    session.wait_for_screen_within(Duration::from_secs(5), &["PHASE OUT LAP", "LAP 1/2"]);
+
+    // Pause: the Qualifying clock freezes and the pause panel shows.
+    session.send(ESC);
+    session.wait_for_screen(&["PAUSED", "Qualifying clock frozen.", "Q    Quit session"]);
+    let paused_before = session.parser.screen().contents();
+    assert!(paused_before.contains("PHASE OUT LAP"));
+    session.pump_for(Duration::from_millis(400));
+    let paused_after = session.parser.screen().contents();
+    assert_eq!(
+        paused_before, paused_after,
+        "the Qualifying clock and screen stay frozen while paused"
+    );
+
+    // Esc resumes; Esc again pauses and Q then Y abandons the Grand Prix.
+    session.send(ESC);
+    session.wait_until("resumed from pause", |screen| {
+        screen.contains("PHASE OUT LAP") && !screen.contains("PAUSED")
+    });
+    session.send(ESC);
+    session.wait_for_screen(&["PAUSED"]);
+    session.send(b"q");
+    session.wait_for_screen(&[
+        "Quit session?",
+        "Your Qualifying time will be lost.",
+        "Y    Quit to main menu",
+    ]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    assert!(
+        session
+            .parser
+            .screen()
+            .contents()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Grand Prix")),
+        "quitting Qualifying returns to the main menu with Grand Prix highlighted"
+    );
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn grand_prix_textmode_runs_qualifying_out_lap_flying_lap_results_grid_race_and_both_classifications()
+ {
+    let dir = TempDir::new("grand-prix-textmode");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_QUALIFY_SHORT", "1"),
+        ("130R_RACE_FINAL_LAP", "1"),
+        ("130R_RACE_SEED", "130"),
+    ]);
+    open_grand_prix_setup(&mut session);
+    // Defaults: Monza, Beginner, Short, Pro, Dry, Medium, Asterion Motorsport.
+    session.send(b"\r");
+
+    // Qualifying HUD: the title, the out-lap phase, lap 1/2 and the running
+    // out-lap timer (80 km/h rolling start at the pit exit, shortened by the
+    // debug hook to 70 m before the line).
+    session.wait_for_screen_within(
+        Duration::from_secs(5),
+        &[
+            "130R | Monza | Grand Prix Qualifying | Beginner | Pro | Yash (Asterion Motorsport)",
+            "PHASE OUT LAP",
+            "LAP 1/2",
+            "TIME 0:0",
+            "OUT LAP -:--.---",
+            "TYRE Medium 0%",
+            "WEATHER Dry",
+        ],
+    );
+    let out_lap_screen = session.parser.screen().contents();
+    assert!(
+        out_lap_screen
+            .lines()
+            .any(|line| line.contains("FLAGS  OUT LAP")),
+        "the Qualifying flags row marks the out-lap; screen:\n{out_lap_screen}"
+    );
+    assert!(
+        !out_lap_screen.contains("LAP INVALID"),
+        "a clean out-lap is not invalid; screen:\n{out_lap_screen}"
+    );
+
+    // Hold W: the out-lap ends at the line and the flying lap starts. The
+    // timer restarts from zero and the completed out-lap time is shown.
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(8),
+        &["PHASE FLYING LAP", "LAP 2/2", "FLAGS  FLYING LAP"],
+    );
+    let flying_screen = session.parser.screen().contents();
+    assert!(
+        flying_screen.contains("OUT LAP 0:0"),
+        "the flying lap HUD keeps the out-lap time; screen:\n{flying_screen}"
+    );
+    assert!(
+        flying_screen.contains("TIME 0:0"),
+        "the flying lap timer runs from zero; screen:\n{flying_screen}"
+    );
+
+    // Hold W to the line: the flying lap completes and the Qualifying
+    // classification screen lists all 20 cars; the player's short clean flying
+    // lap takes pole.
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(8),
+        &[
+            "130R - Grand Prix - Qualifying classification",
+            "Press Enter to start the race.",
+        ],
+    );
+    let qualifying = session.parser.screen().contents();
+    for needle in [
+        "Player: Yash   Team: Asterion Motorsport",
+        "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Dry",
+        "GRID",
+        "DRIVER",
+        "TEAM",
+        "TIME",
+        "Yash",
+        "Y. Takeda",
+        "Onyx Competition",
+        "M. Quintero",
+        "Asterion Motorsport",
+        "Press Enter to start the race.",
+    ] {
+        assert!(
+            qualifying.contains(needle),
+            "Qualifying classification is missing {needle:?}; screen:\n{qualifying}"
+        );
+    }
+    let player_row = qualifying
+        .lines()
+        .find(|line| line.trim_start().starts_with('>'))
+        .expect("the player's Qualifying row carries the > marker");
+    assert!(
+        player_row.trim_start().starts_with("> 1 ") && player_row.contains("Yash"),
+        "the clean flying lap puts the player on pole; row:\n{player_row}"
+    );
+    assert!(
+        player_row.contains("0:0"),
+        "the pole row shows the flying lap time; row:\n{player_row}"
+    );
+
+    // Enter starts the race from the Qualifying grid: the player is P1.
+    session.send(b"\r");
+    session.wait_for_screen_within(
+        Duration::from_secs(5),
+        &[
+            "130R | Monza | Grand Prix | Beginner | Pro | Yash (Asterion Motorsport)",
+            "PRE-START",
+            "○ ○ ○ ○ ○",
+        ],
+    );
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(14),
+        &["POS", "LAP 3/3", "FINAL LAP", "LIGHTS OUT"],
+    );
+    let race_hud = session.parser.screen().contents();
+    assert!(
+        race_hud.contains("POS 1/20"),
+        "the Grand Prix race starts the player on pole from Qualifying; screen:\n{race_hud}"
+    );
+
+    // Hold W to the flag: the race results screen shows the Grand Prix race
+    // classification and leads on to the Qualifying classification.
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(12),
+        &[
+            "130R - Grand Prix - Results",
+            "Press Enter for the Qualifying classification.",
+        ],
+    );
+    let results = session.parser.screen().contents();
+    for needle in [
+        "Player: Yash   Team: Asterion Motorsport",
+        "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Dry",
+        "POS",
+        "DRIVER",
+        "TEAM",
+        "TIME / GAP",
+        "BEST LAP",
+        "Yash",
+        "R. Delacroix",
+        "Meridian Motori",
+        "Fastest lap:",
+        "Press Enter for the Qualifying classification.",
+    ] {
+        assert!(
+            results.contains(needle),
+            "Grand Prix race results are missing {needle:?}; screen:\n{results}"
+        );
+    }
+    assert!(
+        results
+            .lines()
+            .any(|line| line.trim_start().starts_with('>') && line.contains("Yash")),
+        "the player's race row carries the > marker; screen:\n{results}"
+    );
+
+    // Enter shows the Qualifying classification again after the race.
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Grand Prix - Qualifying classification",
+        "Press Enter to return to the main menu.",
+    ]);
+    let qualifying_after = session.parser.screen().contents();
+    assert!(
+        qualifying_after.contains("Y. Takeda")
+            && qualifying_after
+                .lines()
+                .any(|line| line.trim_start().starts_with("> 1 ") && line.contains("Yash")),
+        "the Qualifying classification after the race shows the same grid; screen:\n{qualifying_after}"
+    );
+
+    // Enter returns to the main menu with Grand Prix highlighted; q quits.
+    session.send(b"\r");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    assert!(
+        session
+            .parser
+            .screen()
+            .contents()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Grand Prix")),
+        "Grand Prix stays highlighted on the main menu"
+    );
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn grand_prix_invalidated_flying_lap_shows_warning_no_time_and_starts_last() {
+    let dir = TempDir::new("grand-prix-invalid-lap");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_QUALIFY_SHORT", "1"),
+        ("130R_QUALIFY_INVALID", "1"),
+        ("130R_RACE_FINAL_LAP", "1"),
+        ("130R_RACE_SEED", "130"),
+    ]);
+    open_grand_prix_setup(&mut session);
+    session.send(b"\r");
+    session.wait_for_screen_within(
+        Duration::from_secs(5),
+        &["PHASE OUT LAP", "LAP 1/2", "FLAGS  OUT LAP"],
+    );
+
+    // Hold W through the out-lap. The flying-lap start is off the track, so
+    // Track limits invalidate the flying lap: the HUD shows the invalid
+    // warning and the timer turns to the invalid state.
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(8),
+        &["PHASE FLYING LAP", "LAP 2/2", "LAP INVALID - NO TIME"],
+    );
+    let invalid_screen = session.parser.screen().contents();
+    assert!(
+        invalid_screen.contains("FLYING LAP")
+            && invalid_screen.contains("LAP INVALID - NO TIME")
+            && invalid_screen.contains("OFF TRACK"),
+        "the flying-lap HUD warns that the invalidated lap gives no time; screen:\n{invalid_screen}"
+    );
+
+    // Keep holding W across the line: the Qualifying classification gives the
+    // player no time and grid position 20.
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(8),
+        &[
+            "130R - Grand Prix - Qualifying classification",
+            "Press Enter to start the race.",
+            "NO TIME",
+        ],
+    );
+    let qualifying = session.parser.screen().contents();
+    let player_row = qualifying
+        .lines()
+        .find(|line| line.trim_start().starts_with('>'))
+        .expect("the player's Qualifying row carries the > marker");
+    assert!(
+        player_row.trim_start().starts_with("> 20 ") && player_row.contains("Yash"),
+        "an invalidated flying lap starts the player last (P20); row:\n{player_row}"
+    );
+    assert!(
+        player_row.contains("NO TIME"),
+        "the invalidated lap shows NO TIME; row:\n{player_row}"
+    );
+    assert!(
+        !qualifying
+            .lines()
+            .any(|line| line.trim_start().starts_with('>')
+                && line.contains("Yash")
+                && line.contains("0:")),
+        "no counted time appears on the player's row; screen:\n{qualifying}"
+    );
+
+    // Enter starts the race from P20 on the grid.
+    session.send(b"\r");
+    session.wait_for_screen_within(
+        Duration::from_secs(5),
+        &[
+            "130R | Monza | Grand Prix | Beginner | Pro | Yash (Asterion Motorsport)",
+            "PRE-START",
+        ],
+    );
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(14),
+        &["POS", "LAP 3/3", "FINAL LAP", "LIGHTS OUT"],
+    );
+    let race_hud = session.parser.screen().contents();
+    assert!(
+        race_hud.contains("POS 20/20"),
+        "with no Qualifying time the player starts P20 of 20; screen:\n{race_hud}"
+    );
+
+    // Ctrl-C quits the app cleanly from the race and restores the terminal.
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}

@@ -18,6 +18,9 @@ use engine::car::WeatherPreset;
 use engine::input::{ActionState, Bindings};
 use engine::log::{InputLog, TrackId};
 use engine::profile::Settings;
+use engine::qualifying::{
+    QualifyingPhase, QualifyingResult, QualifyingSession, QualifyingSnapshot,
+};
 use engine::race::{RaceConfig, RaceSession, RaceSnapshot};
 use engine::session::{PitPhase, Session, SessionConfig, SessionSnapshot, interpolate_pose};
 use engine::sim::TickAccumulator;
@@ -65,9 +68,13 @@ const SPIN_MARGIN: Duration = Duration::from_micros(1500);
 pub enum View3dOutcome {
     /// Time Trial session finished normally and produced its canonical input log.
     Finished(SessionOutcome, InputLog),
-    /// Quick Race ended or was quit, with the final race snapshot when the
-    /// race ended naturally at the player's final-lap crossing.
+    /// Quick Race or the Grand Prix race ended or was quit, with the final
+    /// race snapshot when the race ended naturally at the player's final-lap
+    /// crossing.
     RaceFinished(SessionOutcome, Option<Box<RaceSnapshot>>),
+    /// Grand Prix Qualifying ended or was quit, with the final Qualifying
+    /// snapshot when the flying lap was completed.
+    QualifyingFinished(SessionOutcome, Option<Box<QualifyingSnapshot>>),
     /// Terminal too small, no GPU or no accepted transport: run Textmode.
     FallbackToTextmode,
 }
@@ -77,32 +84,50 @@ struct ViewRun {
     outcome: SessionOutcome,
     log: Option<InputLog>,
     race_snapshot: Option<RaceSnapshot>,
+    qualifying_snapshot: Option<QualifyingSnapshot>,
 }
 
-/// The simulation behind the 3D view: a Time Trial `Session` or a Quick Race.
+/// The simulation behind the 3D view: a Time Trial `Session`, a Quick Race or
+/// Grand Prix race, or a Grand Prix Qualifying session.
 #[derive(Debug, Clone, Copy)]
-enum ViewMode {
+enum ViewMode<'a> {
     Solo {
         track_id: TrackId,
         config: SessionConfig,
     },
     Race {
         config: RaceConfig,
+        /// Qualifying classification the race grid comes from (Grand Prix);
+        /// `None` for Quick Race.
+        qualifying: Option<&'a QualifyingResult>,
+    },
+    Qualifying {
+        config: RaceConfig,
     },
 }
 
-impl ViewMode {
+impl ViewMode<'_> {
     fn preset(self) -> engine::Preset {
         match self {
             ViewMode::Solo { config, .. } => config.preset,
-            ViewMode::Race { config } => config.preset,
+            ViewMode::Race { config, .. } => config.preset,
+            ViewMode::Qualifying { config } => config.preset,
         }
     }
 
     fn weather(self) -> WeatherPreset {
         match self {
             ViewMode::Solo { config, .. } => config.weather,
-            ViewMode::Race { config } => config.weather,
+            ViewMode::Race { config, .. } => config.weather,
+            ViewMode::Qualifying { config } => config.weather,
+        }
+    }
+
+    fn team(self) -> u8 {
+        match self {
+            ViewMode::Solo { .. } => 0,
+            ViewMode::Race { config, .. } => config.team,
+            ViewMode::Qualifying { config } => config.team,
         }
     }
 }
@@ -111,6 +136,7 @@ impl ViewMode {
 enum Drive {
     Solo(Box<Session>),
     Race(Box<RaceSession>),
+    Qualifying(Box<QualifyingSession>),
 }
 
 impl Drive {
@@ -118,6 +144,7 @@ impl Drive {
         match self {
             Drive::Solo(session) => session.tick(actions),
             Drive::Race(race) => race.tick(actions),
+            Drive::Qualifying(qualifying) => qualifying.tick(actions),
         }
     }
 
@@ -131,13 +158,21 @@ impl Drive {
         match self {
             Drive::Solo(session) => session.snapshot(),
             Drive::Race(race) => race.snapshot().player,
+            Drive::Qualifying(qualifying) => qualifying.snapshot().player,
         }
     }
 
     fn race_snapshot(&self) -> Option<RaceSnapshot> {
         match self {
-            Drive::Solo(_) => None,
             Drive::Race(race) => Some(race.snapshot()),
+            _ => None,
+        }
+    }
+
+    fn qualifying_snapshot(&self) -> Option<QualifyingSnapshot> {
+        match self {
+            Drive::Qualifying(qualifying) => Some(qualifying.snapshot()),
+            _ => None,
         }
     }
 }
@@ -146,6 +181,7 @@ impl Drive {
 enum LoopEnd {
     Quit(SessionOutcome),
     RaceFinished(Box<RaceSnapshot>),
+    QualifyingFinished(Box<QualifyingSnapshot>),
 }
 
 /// Cell rectangle of the image inside the terminal grid.
@@ -260,21 +296,41 @@ pub fn run(
 pub fn run_race(
     track: &TrackGeometry,
     config: RaceConfig,
+    qualifying: Option<&QualifyingResult>,
     bindings: &Bindings,
     capability: &Capability,
     settings: &Settings,
     player_name: &str,
 ) -> View3dOutcome {
-    let mode = ViewMode::Race { config };
+    let mode = ViewMode::Race { config, qualifying };
     match run_inner(track, mode, bindings, capability, settings, player_name) {
         Ok(Some(run)) => View3dOutcome::RaceFinished(run.outcome, run.race_snapshot.map(Box::new)),
         Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
     }
 }
 
+/// Runs the Qualifying session of a Grand Prix in the 3D view. Falls back to
+/// Textmode when the terminal or GPU cannot show the 3D view.
+pub fn run_qualifying(
+    track: &TrackGeometry,
+    config: RaceConfig,
+    bindings: &Bindings,
+    capability: &Capability,
+    settings: &Settings,
+    player_name: &str,
+) -> View3dOutcome {
+    let mode = ViewMode::Qualifying { config };
+    match run_inner(track, mode, bindings, capability, settings, player_name) {
+        Ok(Some(run)) => {
+            View3dOutcome::QualifyingFinished(run.outcome, run.qualifying_snapshot.map(Box::new))
+        }
+        Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
+    }
+}
+
 fn run_inner(
     track: &TrackGeometry,
-    mode: ViewMode,
+    mode: ViewMode<'_>,
     bindings: &Bindings,
     capability: &Capability,
     settings: &Settings,
@@ -347,7 +403,7 @@ fn wait_for_layout(timeout: Duration) -> Option<Layout> {
 )]
 fn run_loop(
     track: &TrackGeometry,
-    mode: ViewMode,
+    mode: ViewMode<'_>,
     bindings: &Bindings,
     settings: &Settings,
     player_name: &str,
@@ -357,16 +413,26 @@ fn run_loop(
     presenter: &mut Presenter,
     layout: &mut Layout,
 ) -> Result<Option<ViewRun>, String> {
+    let is_solo = matches!(mode, ViewMode::Solo { .. });
+    let mut qualifying_hook = race_ui::QualifyingTestHook::from_env();
     let mut drive = match mode {
         ViewMode::Solo { config, .. } => {
             let mut session = Box::new(Session::new(track.clone(), config));
             session_ui::apply_test_start(&mut session);
             Drive::Solo(session)
         }
-        ViewMode::Race { config } => {
-            let mut race = Box::new(RaceSession::new(track.clone(), config));
+        ViewMode::Race { config, qualifying } => {
+            let mut race = Box::new(match qualifying {
+                Some(result) => RaceSession::new_from_qualifying(track.clone(), config, result),
+                None => RaceSession::new(track.clone(), config),
+            });
             race_ui::apply_test_start(&mut race);
             Drive::Race(race)
+        }
+        ViewMode::Qualifying { config } => {
+            let mut qualifying = Box::new(QualifyingSession::new(track.clone(), config));
+            qualifying_hook.start(&mut qualifying);
+            Drive::Qualifying(qualifying)
         }
     };
     let is_race = matches!(mode, ViewMode::Race { .. });
@@ -380,6 +446,7 @@ fn run_loop(
     let mut current = prev;
     let mut current_race = drive.race_snapshot();
     let mut prev_race = current_race;
+    let mut current_qualifying = drive.qualifying_snapshot();
     let audio = AudioSession::start(settings);
     audio.publish(current);
 
@@ -392,15 +459,34 @@ fn run_loop(
         mode.preset(),
         weather,
     );
-    if let ViewMode::Race { config } = mode {
-        view.set_title(format!(
-            "130R | {} | Quick Race | {} | {} | {} ({})",
-            session_ui::circuit_title(track),
-            config.preset.name(),
-            config.difficulty.label(),
-            player_name,
-            engine::roster::selected_team(config.team).name
-        ));
+    match mode {
+        ViewMode::Race { config, qualifying } => {
+            let mode_title = if qualifying.is_some() {
+                "Grand Prix"
+            } else {
+                "Quick Race"
+            };
+            view.set_title(format!(
+                "130R | {} | {} | {} | {} | {} ({})",
+                session_ui::circuit_title(track),
+                mode_title,
+                config.preset.name(),
+                config.difficulty.label(),
+                player_name,
+                engine::roster::selected_team(config.team).name
+            ));
+        }
+        ViewMode::Qualifying { config } => {
+            view.set_title(format!(
+                "130R | {} | Grand Prix Qualifying | {} | {} | {} ({})",
+                session_ui::circuit_title(track),
+                config.preset.name(),
+                config.difficulty.label(),
+                player_name,
+                engine::roster::selected_team(config.team).name
+            ));
+        }
+        ViewMode::Solo { .. } => {}
     }
     let input_layout = session_ui::layout_for(mode.preset());
     let hints = view.hints.clone();
@@ -452,7 +538,15 @@ fn run_loop(
                 car_mesh,
             );
         } else {
-            let _ = build_car(&rest_pose, &current, 0.0, 0.0, &mut instances, car_mesh);
+            let _ = build_car(
+                &rest_pose,
+                &current,
+                0.0,
+                0.0,
+                mode.team(),
+                &mut instances,
+                car_mesh,
+            );
         }
         let params = frame_params(
             &camera, &instances, car_count, focus, scene_time, weather, None,
@@ -474,6 +568,7 @@ fn run_loop(
             &mut view,
             &current,
             current_race.as_ref(),
+            current_qualifying.as_ref(),
             PauseState::Running,
             rig.mode(),
             bindings,
@@ -574,15 +669,23 @@ fn run_loop(
                 let actions = held.apply(Instant::now(), actions_pending);
                 actions_pending = ActionState::default();
                 drive.tick(actions);
-                if !is_race {
+                if is_solo {
                     actions_log.push(actions);
                 }
             }
             if due > 0 {
+                if let Drive::Qualifying(qualifying) = &mut drive {
+                    qualifying_hook.step(qualifying);
+                    let qualifying_snap = qualifying.snapshot();
+                    if qualifying_snap.phase == QualifyingPhase::Finished {
+                        break LoopEnd::QualifyingFinished(Box::new(qualifying_snap));
+                    }
+                }
                 prev = current;
                 current = drive.player_snapshot();
                 prev_race = current_race;
                 current_race = drive.race_snapshot();
+                current_qualifying = drive.qualifying_snapshot();
             }
             if let Some(race) = current_race.as_ref()
                 && race.phase.is_finished()
@@ -712,6 +815,7 @@ fn run_loop(
                 &current,
                 spin_rad,
                 flap_fraction,
+                mode.team(),
                 &mut instances,
                 car_mesh,
             );
@@ -722,6 +826,7 @@ fn run_loop(
             &mut view,
             &current,
             current_race.as_ref(),
+            current_qualifying.as_ref(),
             state,
             rig.mode(),
             bindings,
@@ -846,9 +951,12 @@ fn run_loop(
         let _ = std::fs::write(&path, stats);
     }
 
-    let (outcome, race_snapshot) = match end {
-        LoopEnd::Quit(outcome) => (outcome, None),
-        LoopEnd::RaceFinished(snapshot) => (SessionOutcome::QuitToMenu, Some(*snapshot)),
+    let (outcome, race_snapshot, qualifying_snapshot) = match end {
+        LoopEnd::Quit(outcome) => (outcome, None, None),
+        LoopEnd::RaceFinished(snapshot) => (SessionOutcome::QuitToMenu, Some(*snapshot), None),
+        LoopEnd::QualifyingFinished(snapshot) => {
+            (SessionOutcome::QuitToMenu, None, Some(*snapshot))
+        }
     };
     let log = match mode {
         ViewMode::Solo { track_id, config } => Some(InputLog {
@@ -861,12 +969,13 @@ fn run_loop(
             compound: config.weather.starting_compound(config.compound),
             actions: actions_log,
         }),
-        ViewMode::Race { .. } => None,
+        ViewMode::Race { .. } | ViewMode::Qualifying { .. } => None,
     };
     Ok(Some(ViewRun {
         outcome,
         log,
         race_snapshot,
+        qualifying_snapshot,
     }))
 }
 
@@ -966,6 +1075,7 @@ fn build_car(
     snapshot: &SessionSnapshot,
     spin_rad: f32,
     flap_fraction: f32,
+    team: u8,
     instances: &mut Vec<Instance>,
     car_mesh: &CarMesh,
 ) -> CarVisual {
@@ -981,7 +1091,7 @@ fn build_car(
         wheel_spin_rad: spin_rad,
         front_flap_rad: front_corner + (front_straight - front_corner) * flap_fraction,
         rear_flap_rad: rear_corner + (rear_straight - rear_corner) * flap_fraction,
-        palette: team_palette(0, true),
+        palette: team_palette(usize::from(team), true),
     };
     instances.clear();
     instances.push(Instance::default());
@@ -1050,6 +1160,7 @@ fn compose_hud(
     view: &mut View,
     snapshot: &SessionSnapshot,
     race: Option<&RaceSnapshot>,
+    qualifying: Option<&QualifyingSnapshot>,
     state: PauseState,
     camera: engine::profile::Camera,
     bindings: &Bindings,
@@ -1061,10 +1172,11 @@ fn compose_hud(
     bottom_out: &mut String,
 ) {
     view.grid.clear();
-    match race {
-        Some(race) if race.phase.is_racing() => view.draw_race_hud(race),
-        Some(race) => view.draw_start_hud(race),
-        None => view.draw_hud(snapshot),
+    match (race, qualifying) {
+        (Some(race), _) if race.phase.is_racing() => view.draw_race_hud(race),
+        (Some(race), _) => view.draw_start_hud(race),
+        (None, Some(qualifying)) => view.draw_qualifying_hud(qualifying),
+        (None, None) => view.draw_hud(snapshot),
     }
     if snapshot.mfd.open && state == PauseState::Running {
         view.draw_mfd_status(snapshot, layout.rows - 2, layout.rows - 1);

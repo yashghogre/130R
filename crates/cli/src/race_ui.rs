@@ -1,7 +1,8 @@
-//! Quick Race screens: the Textmode race view, the shared results screen and
-//! the glue that runs a race in the 3D view or Textmode. The simulation runs
-//! at the fixed 500 Hz tick behind an accumulator; rendering only reads
-//! `RaceSnapshot`s.
+//! Quick Race and Grand Prix screens: the Textmode race and Qualifying views,
+//! the shared results and classification screens and the glue that runs a
+//! race in the 3D view or Textmode. The simulation runs at the fixed 500 Hz
+//! tick behind an accumulator; rendering only reads `RaceSnapshot`s and
+//! `QualifyingSnapshot`s.
 
 use std::f64::consts::PI;
 use std::io::{self, Write};
@@ -16,14 +17,17 @@ use engine::RACE_CAR_COUNT;
 use engine::input::{Action, ActionState, Bindings, Layout};
 use engine::log::TrackId;
 use engine::profile::Settings;
-use engine::race::{RaceConfig, RaceSession, RaceSnapshot};
+use engine::qualifying::{
+    QualifyingPhase, QualifyingResult, QualifyingSession, QualifyingSnapshot,
+};
+use engine::race::{RaceConfig, RaceSession, RaceSnapshot, official_lap_count};
 use engine::roster::selected_team;
 use engine::session::{Pose, interpolate_pose};
 use engine::sim::TickAccumulator;
 use engine::track::TrackGeometry;
 
 use crate::audio_out::AudioSession;
-use crate::caps::{self, DisplayPath, EnvHints};
+use crate::caps::{self, Capability, DisplayPath, EnvHints};
 use crate::keyboard::{HeldKeys, HoldMode, KeyboardEnhancement};
 use crate::session_ui::{
     self, PauseState, SessionOutcome, View, circuit_title, draw_panel, key_label, layout_for,
@@ -57,15 +61,237 @@ pub fn run(
     let path = caps::chosen_display(&capability, settings.display_override);
     let keyboard = KeyboardEnhancement::enable();
     let layout = layout_for(config.preset);
-    let outcome = match path {
+    let outcome = match race_phase(
+        &track,
+        None,
+        config,
+        bindings,
+        settings,
+        player_name,
+        path,
+        &capability,
+        hold_mode,
+        layout,
+    ) {
+        Ok(PhaseEnd::Finished(snapshot)) => show_race_results(
+            &snapshot,
+            &track,
+            player_name,
+            "Quick Race - Results",
+            "Press Enter to return to the main menu.",
+        ),
+        Ok(PhaseEnd::Quit(outcome)) => Ok(outcome),
+        Err(err) => Err(err),
+    };
+    drop(keyboard);
+    outcome
+}
+
+/// Runs one Grand Prix on `track_id` until the player returns to the menu or
+/// quits the app: Qualifying (3D view or Textmode), the Qualifying
+/// classification, the race from the Qualifying grid on the same Weather
+/// preset, starting Compounds, Race distance, AI difficulty and team, then
+/// the race results and the Qualifying classification.
+pub fn run_grand_prix(
+    track_id: TrackId,
+    config: RaceConfig,
+    bindings: &Bindings,
+    settings: &Settings,
+    player_name: &str,
+) -> Result<SessionOutcome, String> {
+    let track = load_track(track_id)?;
+    let hints = EnvHints::from_env();
+    let active_probe = settings.display_override != engine::profile::DisplayOverride::Textmode;
+    let capability = caps::detect(&hints, active_probe);
+    let hold_mode = HoldMode::from_release_reporting(capability.reports_key_release());
+    let path = caps::chosen_display(&capability, settings.display_override);
+    let keyboard = KeyboardEnhancement::enable();
+    let outcome = grand_prix_flow(
+        &track,
+        config,
+        bindings,
+        settings,
+        player_name,
+        path,
+        &capability,
+        hold_mode,
+    );
+    drop(keyboard);
+    outcome
+}
+
+/// How a Grand Prix phase ended: quit to the menu or the app, or finished.
+enum PhaseEnd<T> {
+    Quit(SessionOutcome),
+    Finished(T),
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the Grand Prix flow needs the track, config, controls, settings, display path, capability and hold mode"
+)]
+fn grand_prix_flow(
+    track: &TrackGeometry,
+    config: RaceConfig,
+    bindings: &Bindings,
+    settings: &Settings,
+    player_name: &str,
+    path: DisplayPath,
+    capability: &Capability,
+    hold_mode: HoldMode,
+) -> Result<SessionOutcome, String> {
+    let layout = layout_for(config.preset);
+    // 1. Qualifying: one out-lap and one timed flying lap.
+    let qualifying = match qualifying_phase(
+        track,
+        config,
+        bindings,
+        settings,
+        player_name,
+        path,
+        capability,
+        hold_mode,
+    )? {
+        PhaseEnd::Quit(outcome) => return Ok(outcome),
+        PhaseEnd::Finished(snapshot) => snapshot,
+    };
+    // 2. Qualifying classification before the race; Enter starts the race.
+    let lines = qualifying_lines(
+        &qualifying.result,
+        &config,
+        track,
+        player_name,
+        "Press Enter to start the race.",
+    );
+    match show_lines(&lines)? {
+        ScreenExit::Next => {}
+        ScreenExit::QuitToMenu => return Ok(SessionOutcome::QuitToMenu),
+        ScreenExit::QuitApp => return Ok(SessionOutcome::QuitApp),
+    }
+    // 3. The race from the Qualifying grid with the same session options.
+    let race_snapshot = match race_phase(
+        track,
+        Some(&qualifying.result),
+        config,
+        bindings,
+        settings,
+        player_name,
+        path,
+        capability,
+        hold_mode,
+        layout,
+    )? {
+        PhaseEnd::Quit(outcome) => return Ok(outcome),
+        PhaseEnd::Finished(snapshot) => snapshot,
+    };
+    // 4. Race classification, then the Qualifying classification again.
+    let lines = results_lines(
+        &race_snapshot,
+        track,
+        player_name,
+        "Grand Prix - Results",
+        "Press Enter for the Qualifying classification.",
+    );
+    match show_lines(&lines)? {
+        ScreenExit::Next => {}
+        ScreenExit::QuitToMenu => return Ok(SessionOutcome::QuitToMenu),
+        ScreenExit::QuitApp => return Ok(SessionOutcome::QuitApp),
+    }
+    let lines = qualifying_lines(
+        &qualifying.result,
+        &config,
+        track,
+        player_name,
+        "Press Enter to return to the main menu.",
+    );
+    match show_lines(&lines)? {
+        ScreenExit::QuitApp => return Ok(SessionOutcome::QuitApp),
+        ScreenExit::Next | ScreenExit::QuitToMenu => {}
+    }
+    Ok(SessionOutcome::QuitToMenu)
+}
+
+/// Runs the Qualifying session of a Grand Prix in the 3D view or Textmode.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Qualifying needs the track, config, controls, settings, player name, display path, capability and hold mode"
+)]
+fn qualifying_phase(
+    track: &TrackGeometry,
+    config: RaceConfig,
+    bindings: &Bindings,
+    settings: &Settings,
+    player_name: &str,
+    path: DisplayPath,
+    capability: &Capability,
+    hold_mode: HoldMode,
+) -> Result<PhaseEnd<QualifyingSnapshot>, String> {
+    match path {
         DisplayPath::ThreeDView => {
-            match view3d::run_race(&track, config, bindings, &capability, settings, player_name) {
-                View3dOutcome::RaceFinished(_outcome, Some(snapshot)) => {
-                    show_results(&snapshot, &track, layout, player_name)
+            match view3d::run_qualifying(track, config, bindings, capability, settings, player_name)
+            {
+                View3dOutcome::QualifyingFinished(_, Some(snapshot)) => {
+                    Ok(PhaseEnd::Finished(*snapshot))
                 }
-                View3dOutcome::RaceFinished(outcome, None) => Ok(outcome),
-                View3dOutcome::FallbackToTextmode => run_textmode(
-                    &track,
+                View3dOutcome::QualifyingFinished(outcome, None) => Ok(PhaseEnd::Quit(outcome)),
+                View3dOutcome::FallbackToTextmode => run_qualifying_textmode(
+                    track,
+                    config,
+                    bindings,
+                    settings,
+                    layout_for(config.preset),
+                    player_name,
+                    hold_mode,
+                ),
+                _ => Err("the 3D view returned an unexpected outcome for Qualifying".to_string()),
+            }
+        }
+        DisplayPath::Textmode { .. } => run_qualifying_textmode(
+            track,
+            config,
+            bindings,
+            settings,
+            layout_for(config.preset),
+            player_name,
+            hold_mode,
+        ),
+    }
+}
+
+/// Runs a race (Quick Race when `qualifying` is `None`, otherwise the Grand
+/// Prix race from the Qualifying grid) in the 3D view or Textmode.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the race phase needs the track, optional Qualifying grid, config, controls, settings, player name, display path, capability, hold mode and layout"
+)]
+fn race_phase(
+    track: &TrackGeometry,
+    qualifying: Option<&QualifyingResult>,
+    config: RaceConfig,
+    bindings: &Bindings,
+    settings: &Settings,
+    player_name: &str,
+    path: DisplayPath,
+    capability: &Capability,
+    hold_mode: HoldMode,
+    layout: Layout,
+) -> Result<PhaseEnd<RaceSnapshot>, String> {
+    match path {
+        DisplayPath::ThreeDView => {
+            match view3d::run_race(
+                track,
+                config,
+                qualifying,
+                bindings,
+                capability,
+                settings,
+                player_name,
+            ) {
+                View3dOutcome::RaceFinished(_, Some(snapshot)) => Ok(PhaseEnd::Finished(*snapshot)),
+                View3dOutcome::RaceFinished(outcome, None) => Ok(PhaseEnd::Quit(outcome)),
+                View3dOutcome::FallbackToTextmode => run_race_textmode(
+                    track,
+                    qualifying,
                     config,
                     bindings,
                     settings,
@@ -73,11 +299,12 @@ pub fn run(
                     player_name,
                     hold_mode,
                 ),
-                View3dOutcome::Finished(outcome, _) => Ok(outcome),
+                _ => Err("the 3D view returned an unexpected outcome for the race".to_string()),
             }
         }
-        DisplayPath::Textmode { .. } => run_textmode(
-            &track,
+        DisplayPath::Textmode { .. } => run_race_textmode(
+            track,
+            qualifying,
             config,
             bindings,
             settings,
@@ -85,9 +312,64 @@ pub fn run(
             player_name,
             hold_mode,
         ),
-    };
-    drop(keyboard);
-    outcome
+    }
+}
+
+/// Debug-build terminal test hooks for Qualifying (compiled out of release
+/// builds): `130R_QUALIFY_SHORT=1` places the player 70 m before the line for
+/// the out-lap and again when the flying lap starts, so a full Grand Prix runs
+/// in a few seconds; with `130R_QUALIFY_INVALID=1` the flying-lap start is
+/// 9.5 m right of the Monza main straight, off the track, so Track limits
+/// invalidate the lap.
+pub(crate) struct QualifyingTestHook {
+    short: bool,
+    invalid: bool,
+    flying_placed: bool,
+}
+
+impl QualifyingTestHook {
+    pub(crate) fn from_env() -> Self {
+        #[cfg(debug_assertions)]
+        {
+            Self {
+                short: std::env::var_os("130R_QUALIFY_SHORT").is_some(),
+                invalid: std::env::var_os("130R_QUALIFY_INVALID").is_some(),
+                flying_placed: false,
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            Self {
+                short: false,
+                invalid: false,
+                flying_placed: false,
+            }
+        }
+    }
+
+    /// Places the player near the line for the out-lap when the hook is on.
+    pub(crate) fn start(&mut self, qualifying: &mut QualifyingSession) {
+        if self.short {
+            place_before_line(qualifying, 70.0, 0.0);
+        }
+    }
+
+    /// On the first flying-lap frame, places the player near the line again
+    /// (off the track when the invalid hook is on).
+    pub(crate) fn step(&mut self, qualifying: &mut QualifyingSession) {
+        if self.short && !self.flying_placed && qualifying.phase() == QualifyingPhase::FlyingLap {
+            self.flying_placed = true;
+            let d_m = if self.invalid { -9.5 } else { 0.0 };
+            place_before_line(qualifying, 70.0, d_m);
+        }
+    }
+}
+
+/// Places the player's car `distance_m` before the start/finish line at
+/// lateral offset `d_m`, rolling at 80 km/h in third gear.
+fn place_before_line(qualifying: &mut QualifyingSession, distance_m: f64, d_m: f64) {
+    let length = qualifying.track().length_m();
+    qualifying.place_player(length - distance_m, d_m, 0.0, 80.0 / 3.6, 3);
 }
 
 /// Debug-build diagnostic hooks for the terminal tests: `130R_RACE_FINAL_LAP`
@@ -102,10 +384,17 @@ pub(crate) fn apply_test_start(race: &mut RaceSession) {
     let _ = race;
 }
 
-fn race_title(track: &TrackGeometry, config: &RaceConfig, player_name: &str) -> String {
+/// Title of the shared race HUD for `mode_title` ("Quick Race" or "Grand Prix").
+fn race_title(
+    track: &TrackGeometry,
+    config: &RaceConfig,
+    player_name: &str,
+    mode_title: &str,
+) -> String {
     format!(
-        "130R | {} | Quick Race | {} | {} | {} ({})",
+        "130R | {} | {} | {} | {} | {} ({})",
         circuit_title(track),
+        mode_title,
         config.preset.name(),
         config.difficulty.label(),
         player_name,
@@ -120,19 +409,28 @@ enum TextmodeEnd {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "the Textmode race runner needs the track, race, controls, settings and hold mode"
+    reason = "the Textmode race runner needs the track, Qualifying grid, config, controls, settings, layout, player name and hold mode"
 )]
-fn run_textmode(
+fn run_race_textmode(
     track: &TrackGeometry,
+    qualifying: Option<&QualifyingResult>,
     config: RaceConfig,
     bindings: &Bindings,
     settings: &Settings,
     layout: Layout,
     player_name: &str,
     hold_mode: HoldMode,
-) -> Result<SessionOutcome, String> {
-    let mut race = RaceSession::new(track.clone(), config);
+) -> Result<PhaseEnd<RaceSnapshot>, String> {
+    let mut race = match qualifying {
+        Some(result) => RaceSession::new_from_qualifying(track.clone(), config, result),
+        None => RaceSession::new(track.clone(), config),
+    };
     apply_test_start(&mut race);
+    let mode_title = if qualifying.is_some() {
+        "Grand Prix"
+    } else {
+        "Quick Race"
+    };
     match run_text_loop(
         track,
         &config,
@@ -142,15 +440,16 @@ fn run_textmode(
         player_name,
         &mut race,
         hold_mode,
+        mode_title,
     )? {
-        TextmodeEnd::Quit(outcome) => Ok(outcome),
-        TextmodeEnd::Finished(snapshot) => show_results(&snapshot, track, layout, player_name),
+        TextmodeEnd::Quit(outcome) => Ok(PhaseEnd::Quit(outcome)),
+        TextmodeEnd::Finished(snapshot) => Ok(PhaseEnd::Finished(*snapshot)),
     }
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "the Textmode race loop needs the track, race config, input, settings, layout, player name, race state and hold mode"
+    reason = "the Textmode race loop needs the track, race config, input, settings, layout, player name, race state, hold mode and mode title"
 )]
 fn run_text_loop(
     track: &TrackGeometry,
@@ -161,6 +460,7 @@ fn run_text_loop(
     player_name: &str,
     race: &mut RaceSession,
     hold_mode: HoldMode,
+    mode_title: &str,
 ) -> Result<TextmodeEnd, String> {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 30));
     let mut view = View::new(
@@ -171,7 +471,7 @@ fn run_text_loop(
         config.preset,
         config.weather,
     );
-    view.set_title(race_title(track, config, player_name));
+    view.set_title(race_title(track, config, player_name, mode_title));
     let mut state = PauseState::Running;
     let mut held = HeldKeys::new(hold_mode);
     let mut pending = ActionState::default();
@@ -263,6 +563,180 @@ fn run_text_loop(
     Ok(end)
 }
 
+/// Runs the Qualifying session in Textmode until the flying lap is complete
+/// or the player quits.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the Textmode Qualifying runner needs the track, config, controls, settings, layout, player name and hold mode"
+)]
+fn run_qualifying_textmode(
+    track: &TrackGeometry,
+    config: RaceConfig,
+    bindings: &Bindings,
+    settings: &Settings,
+    layout: Layout,
+    player_name: &str,
+    hold_mode: HoldMode,
+) -> Result<PhaseEnd<QualifyingSnapshot>, String> {
+    let mut qualifying = QualifyingSession::new(track.clone(), config);
+    let mut hook = QualifyingTestHook::from_env();
+    hook.start(&mut qualifying);
+    let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 30));
+    let mut view = View::new(
+        track,
+        cols as usize,
+        rows as usize,
+        bindings,
+        config.preset,
+        config.weather,
+    );
+    view.set_title(format!(
+        "130R | {} | Grand Prix Qualifying | {} | {} | {} ({})",
+        circuit_title(track),
+        config.preset.name(),
+        config.difficulty.label(),
+        player_name,
+        selected_team(config.team).name
+    ));
+    let mut state = PauseState::Running;
+    let mut held = HeldKeys::new(hold_mode);
+    let mut pending = ActionState::default();
+    let mut accumulator = TickAccumulator::new();
+    let frame_budget = Duration::from_nanos(1_000_000_000 / RENDER_FPS);
+    let max_gap_ns = MAX_FRAME_GAP_MS * 1_000_000;
+    let mut last_frame = Instant::now();
+    let mut prev = qualifying.snapshot();
+    let mut current = prev;
+    let audio = AudioSession::start(settings);
+    audio.publish(current.player);
+
+    let end = loop {
+        let frame_start = Instant::now();
+        let mut quit: Option<SessionOutcome> = None;
+        while event::poll(Duration::ZERO).map_err(|err| format!("terminal error: {err}"))? {
+            match event::read().map_err(|err| format!("terminal error: {err}"))? {
+                Event::Key(key) => {
+                    if key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        quit = Some(SessionOutcome::QuitApp);
+                        break;
+                    }
+                    if let Some(result) = session_ui::handle_key(
+                        &key,
+                        &mut state,
+                        bindings,
+                        layout,
+                        &mut held,
+                        &mut pending,
+                        &mut || {},
+                    ) {
+                        quit = Some(result);
+                        break;
+                    }
+                }
+                Event::Resize(new_cols, new_rows) if new_cols > 0 && new_rows > 0 => {
+                    view.resize(track, new_cols as usize, new_rows as usize);
+                }
+                Event::FocusLost => held.clear(),
+                _ => {}
+            }
+        }
+        if let Some(outcome) = quit {
+            break PhaseEnd::Quit(outcome);
+        }
+
+        if state == PauseState::Running {
+            let now = Instant::now();
+            let elapsed_ns = now
+                .saturating_duration_since(last_frame)
+                .as_nanos()
+                .min(u128::from(max_gap_ns)) as u64;
+            last_frame = now;
+            let due = accumulator.frame(elapsed_ns);
+            for _ in 0..due {
+                let actions = held.apply(Instant::now(), pending);
+                pending = ActionState::default();
+                qualifying.tick(actions);
+            }
+            if due > 0 {
+                hook.step(&mut qualifying);
+                prev = current;
+                current = qualifying.snapshot();
+            }
+            audio.publish(current.player);
+        } else {
+            last_frame = Instant::now();
+            audio.publish(current.player);
+        }
+
+        if current.phase.is_finished() {
+            break PhaseEnd::Finished(current);
+        }
+        let alpha = if state == PauseState::Running {
+            accumulator.alpha()
+        } else {
+            0.0
+        };
+        draw_qualifying_textmode(&mut view, &prev, &current, alpha, state, bindings, layout)
+            .map_err(|err| format!("terminal error: {err}"))?;
+
+        let spent = frame_start.elapsed();
+        if spent < frame_budget {
+            thread::sleep(frame_budget - spent);
+        }
+    };
+    drop(audio);
+    Ok(end)
+}
+
+/// Draws one Textmode Qualifying frame: the circuit map with the player's car,
+/// the Qualifying HUD and pause panels.
+fn draw_qualifying_textmode(
+    view: &mut View,
+    prev: &QualifyingSnapshot,
+    current: &QualifyingSnapshot,
+    alpha: f64,
+    state: PauseState,
+    bindings: &Bindings,
+    layout: Layout,
+) -> io::Result<()> {
+    view.grid.clear();
+    view.map.blit(&mut view.grid);
+    let player_pose = interpolate_pose(&prev.player, &current.player, alpha);
+    view.map.draw_car(&mut view.grid, &player_pose);
+    view.map.draw_pit_box(&mut view.grid, &current.player);
+    view.draw_qualifying_hud(current);
+    let footer = view.grid.rows().saturating_sub(1);
+    let hints = view.hints.clone();
+    view.grid.put_str(1, footer, &hints, INK_DIM, false);
+    match state {
+        PauseState::Running => {}
+        PauseState::Paused => {
+            let lines = [
+                "Qualifying clock frozen.".to_string(),
+                String::new(),
+                format!("{}  Resume", key_label(bindings, layout, Action::Pause)),
+                "Q    Quit session".to_string(),
+            ];
+            draw_panel(&mut view.grid, " PAUSED ", &lines);
+        }
+        PauseState::ConfirmQuit => {
+            let lines = [
+                "Your Qualifying time will be lost.".to_string(),
+                String::new(),
+                "Y    Quit to main menu".to_string(),
+                "N    Keep driving".to_string(),
+            ];
+            draw_panel(&mut view.grid, " Quit session? ", &lines);
+        }
+    }
+    view.grid.render(view.colour, &mut view.output);
+    let mut out = io::stdout().lock();
+    out.write_all(view.output.as_bytes())?;
+    out.flush()
+}
+
 /// Interpolates one AI car pose between two race snapshots.
 pub(crate) fn interpolate_car_pose(
     prev: &engine::RaceCarSnapshot,
@@ -346,20 +820,21 @@ fn format_race_time(ms: u64) -> String {
     format!("{}:{:02}.{:03}", ms / 60_000, (ms / 1_000) % 60, ms % 1_000)
 }
 
-/// Lines of the results screen: finishing order, times or gaps and best laps.
+/// Lines of the race results screen: finishing order, times or gaps, best
+/// laps, Tyres, stops and penalties. `title` is "Quick Race - Results" or
+/// "Grand Prix - Results"; `footer_hint` says what Enter does next.
 pub(crate) fn results_lines(
     snapshot: &RaceSnapshot,
     track: &TrackGeometry,
     player_name: &str,
+    title: &str,
+    footer_hint: &str,
 ) -> Vec<String> {
     let player_team = snapshot.cars[0].team_name;
     // 24 lines at most (3 header lines + 20 rows + footer), so the whole
     // 20-car classification fits a 24-row terminal without scrolling.
     let mut lines = vec![
-        format!(
-            "  130R - Quick Race - Results   Player: {}   Team: {}",
-            player_name, player_team
-        ),
+        format!("  130R - {title}   Player: {player_name}   Team: {player_team}"),
         format!(
             "  Circuit: {}   Race distance: {} ({} laps)   AI difficulty: {}   Weather: {}",
             circuit_title(track),
@@ -426,21 +901,88 @@ pub(crate) fn results_lines(
             format_race_time(ms)
         ));
     }
-    footer.push_str("Press Enter to return to the main menu.");
+    footer.push_str(footer_hint);
     lines.push(footer);
     lines
 }
 
-/// Draws the results screen in the whole terminal (after the 3D view image
-/// has been removed, if one was showing) and waits for Enter/Esc.
-fn show_results(
+/// Lines of the Qualifying classification screen: grid order, driver, team
+/// and flying-lap time (`NO TIME` when the player's flying lap was
+/// invalidated). 24 lines at most, like the race results.
+fn qualifying_lines(
+    result: &QualifyingResult,
+    config: &RaceConfig,
+    track: &TrackGeometry,
+    player_name: &str,
+    footer_hint: &str,
+) -> Vec<String> {
+    let player_team = selected_team(config.team).name;
+    let total_laps = config
+        .distance
+        .laps(official_lap_count(&track.pack().circuit));
+    let mut lines = vec![
+        format!(
+            "  130R - Grand Prix - Qualifying classification   Player: {player_name}   Team: {player_team}"
+        ),
+        format!(
+            "  Circuit: {}   Race distance: {} ({total_laps} laps)   AI difficulty: {}   Weather: {}",
+            circuit_title(track),
+            config.distance.label(),
+            config.difficulty.label(),
+            config.weather.label()
+        ),
+        format!("  {:<4} {:<16} {:<22} {}", "GRID", "DRIVER", "TEAM", "TIME"),
+    ];
+    for entry in &result.entries {
+        let name = if entry.is_player {
+            player_name
+        } else {
+            entry.name
+        };
+        let time = match entry.time_ms {
+            Some(ms) => format_race_time(ms),
+            None => "NO TIME".to_string(),
+        };
+        let marker = if entry.is_player { ">" } else { " " };
+        lines.push(format!(
+            "{marker} {:<4} {:<16} {:<22} {}",
+            entry.position, name, entry.team_name, time
+        ));
+    }
+    lines.push(format!("  {footer_hint}"));
+    lines
+}
+
+/// What the player chose on a full-screen results or classification screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenExit {
+    /// Enter: move on to the next screen.
+    Next,
+    /// Esc or Q: back to the main menu.
+    QuitToMenu,
+    /// Ctrl-C: quit the app.
+    QuitApp,
+}
+
+/// Draws the Quick Race results screen and returns to the menu or quits.
+fn show_race_results(
     snapshot: &RaceSnapshot,
     track: &TrackGeometry,
-    _layout: Layout,
     player_name: &str,
+    title: &str,
+    footer_hint: &str,
 ) -> Result<SessionOutcome, String> {
-    let lines = results_lines(snapshot, track, player_name);
-    draw_text_lines(&lines).map_err(|err| format!("terminal error: {err}"))?;
+    let lines = results_lines(snapshot, track, player_name, title, footer_hint);
+    Ok(match show_lines(&lines)? {
+        ScreenExit::QuitApp => SessionOutcome::QuitApp,
+        ScreenExit::Next | ScreenExit::QuitToMenu => SessionOutcome::QuitToMenu,
+    })
+}
+
+/// Draws a results or classification screen in the whole terminal (after the
+/// 3D view image has been removed, if one was showing) and waits for a key.
+fn show_lines(lines: &[String]) -> Result<ScreenExit, String> {
+    draw_text_lines(lines).map_err(|err| format!("terminal error: {err}"))?;
     loop {
         let event = event::read().map_err(|err| format!("terminal error: {err}"))?;
         if let Event::Key(key) = event {
@@ -448,11 +990,12 @@ fn show_results(
                 continue;
             }
             if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                return Ok(SessionOutcome::QuitApp);
+                return Ok(ScreenExit::QuitApp);
             }
             match key.code {
-                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
-                    return Ok(SessionOutcome::QuitToMenu);
+                KeyCode::Enter => return Ok(ScreenExit::Next),
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    return Ok(ScreenExit::QuitToMenu);
                 }
                 _ => {}
             }
