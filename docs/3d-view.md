@@ -156,6 +156,31 @@ session starts (inside the menu's raw-mode terminal guard):
   compact street circuits (packs with a harbour) get a tighter, finer 480 m,
   192×192-cell skirt with gentler ground undulation and muted
   stone-and-garden colour so hillsides do not bury quays or landmarks.
+- **Grandstand clearance**: every grandstand footprint is checked against the
+  road ribbon by `validate_scenery` before a pack loads, using one shared
+  footprint definition in `engine::track` (`GRANDSTAND_*` constants and
+  `grandstand_footprint`). It covers the full building including the
+  cantilever roof overhang in the anchor frame (`anchor_frame`): seating block
+  `GRANDSTAND_WIDTH_M` = 30 m wide across the track and `GRANDSTAND_DEPTH_M`
+  = 13 m deep; roof half-width `GRANDSTAND_ROOF_HALF_WIDTH_M` = 16 m (32 m
+  across), `GRANDSTAND_ROOF_DEPTH_M` = 15.5 m deep, from
+  `GRANDSTAND_ROOF_FRONT_Z_M` = −0.75 m (overhang toward the track) to
+  `GRANDSTAND_ROOF_BACK_Z_M` = 14.75 m (back overhang); `push_grandstand`
+  builds its roof and seating from the same constants. The validator tests
+  the rotated rectangle against every centreline segment's road strip (left
+  and right tarmac edges from `width_profile`, two triangles per segment,
+  plan view so curves and banking are covered) and rejects any footprint that
+  overlaps the ribbon or comes closer than `GRANDSTAND_TRACK_CLEARANCE_M` =
+  2.0 m to the tarmac edge, naming the anchor and the station range. The
+  tightest shipped stand, Monaco's Tabac, clears by 2.27 m. Buddh's
+  `t3_grandstand` used to sit at s = 700 m, lateral −28 m on the inside of
+  Turn 3, where the straight building cut back through the road over
+  s = 639.95–667.95 m; it now sits at lateral +28 m on the outside of Turn 3
+  (20.13 m from the tarmac with the roof included), and `t8_grandstand` moved
+  from lateral −28 m to −24 m (9.20 m from the T13 tarmac edge, up from
+  5.20 m). The new gallery frame
+  `docs/screenshots/3d-view/34-buddh-turn-3-chase.png` shows the moved stand
+  clear of the road from the Turn 3 entry.
 - **Walls follow the true barrier curve**: `push_barriers` starts from the
   3 m base station step and recursively subdivides a span whenever the chord
   between stations cuts more than the 1.2 cm target inside the true barrier
@@ -334,7 +359,7 @@ cargo run --release -p cli -- gallery --out docs/screenshots/3d-view
 # optional: --width 960 --height 540 (default 960×540)
 ```
 
-Writes 53 scripted 960×540 PNG frames with no terminal, one set per shipped
+Writes 54 scripted 960×540 PNG frames with no terminal, one set per shipped
 circuit:
 
 - **Monza** (files 01–10): main straight (Chase, T-cam, Cockpit), Variante del
@@ -345,14 +370,14 @@ circuit:
   Degner, Hairpin, Spoon, the back straight in Straight Mode, the overpass
   from the upper deck and from the lower road underneath, 130R, the Casio
   Triangle chicane, a 20-car grid pack and a Heavy rain variant.
-- **Buddh** (files 25–33): main straight (Chase, T-cam, Cockpit), the long
+- **Buddh** (files 25–34): main straight (Chase, T-cam, Cockpit), the long
   T3–T4 back straight in Straight Mode, Turn 4 at the end of the back straight,
-  the banked Turn 10–12 complex (Chase and T-cam), the final Turn 16 and a
-  20-car grid pack.
-- **COTA** (files 34–41): main straight climb (Chase, T-cam, Cockpit), the
+  the banked Turn 10–12 complex (Chase and T-cam), the final Turn 16, a
+  20-car grid pack and the Turn 3 corner entry with its grandstand.
+- **COTA** (files 35–42): main straight climb (Chase, T-cam, Cockpit), the
   Turn 1 hill, the Esses, the T11–12 back straight in Straight Mode, the
   stadium section with the observation tower, and Turn 20.
-- **Monaco** (files 42–53): the harbour straight in Chase, T-cam and Cockpit
+- **Monaco** (files 43–54): the harbour straight in Chase, T-cam and Cockpit
   (harbour basin, yachts, pit wall), Casino Square, the Fairmont hairpin,
   tunnel entry, tunnel interior in Cockpit, tunnel exit in T-cam, the Nouvelle
   Chicane, the Swimming Pool section, La Rascasse and a Heavy rain variant.

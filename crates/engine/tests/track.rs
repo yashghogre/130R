@@ -16,6 +16,14 @@ use engine::track::BarrierKind;
 use engine::track::CenterlineSamples;
 use engine::track::Direction;
 use engine::track::FeatureSpan;
+use engine::track::GRANDSTAND_DEPTH_M;
+use engine::track::GRANDSTAND_ROOF_BACK_Z_M;
+use engine::track::GRANDSTAND_ROOF_CENTRE_Z_M;
+use engine::track::GRANDSTAND_ROOF_DEPTH_M;
+use engine::track::GRANDSTAND_ROOF_FRONT_Z_M;
+use engine::track::GRANDSTAND_ROOF_HALF_WIDTH_M;
+use engine::track::GRANDSTAND_TRACK_CLEARANCE_M;
+use engine::track::GRANDSTAND_WIDTH_M;
 use engine::track::GRID_SLOT_COUNT;
 use engine::track::LENGTH_TARGET_PCT;
 use engine::track::LENGTH_TOLERANCE_PCT;
@@ -27,6 +35,7 @@ use engine::track::TRACK_PACK_FORMAT;
 use engine::track::TrackError;
 use engine::track::TrackPack;
 use engine::track::Zone;
+use engine::track::grandstand_footprint;
 
 struct TempDir(PathBuf);
 
@@ -2886,4 +2895,210 @@ fn validator_rejects_folded_inside_barrier_offsets() {
             .any(|problem| problem.contains("folded inside offset")),
         "expected a folded inside offset problem, got {problems:?}"
     );
+}
+
+fn relocate_grandstand(pack: &mut TrackPack, label: &str, s_m: f64, lateral_m: f64) {
+    let samples = CenterlineSamples::new(&pack.centerline);
+    let frame = samples.at_s(s_m);
+    let anchor = pack
+        .scenery_anchors
+        .iter_mut()
+        .find(|anchor| anchor.label == label)
+        .expect("grandstand anchor exists");
+    anchor.s_m = s_m;
+    anchor.lateral_m = lateral_m;
+    anchor.x = frame.x + frame.left_x * lateral_m;
+    anchor.z = frame.z + frame.left_z * lateral_m;
+}
+
+fn point_to_segment_distance(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dz = b[1] - a[1];
+    let length_squared = dx * dx + dz * dz;
+    let t = if length_squared > 0.0 {
+        (((point[0] - a[0]) * dx + (point[1] - a[1]) * dz) / length_squared).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (point[0] - (a[0] + dx * t)).hypot(point[1] - (a[1] + dz * t))
+}
+
+/// Minimum plan-view gap between a stand footprint boundary and the tarmac
+/// edges, from the two polyline endpoints of each road segment. Valid for
+/// stands that do not cross or overlap the ribbon.
+fn footprint_clearance_m(pack: &TrackPack, footprint: &[[f64; 2]; 4]) -> f64 {
+    let samples = CenterlineSamples::new(&pack.centerline);
+    let frames = samples.frames();
+    let count = frames.len();
+    let length_m = samples.length_m();
+    let edges = [
+        (footprint[0], footprint[1]),
+        (footprint[1], footprint[2]),
+        (footprint[2], footprint[3]),
+        (footprint[3], footprint[0]),
+    ];
+    let mut best = f64::INFINITY;
+    for index in 0..count {
+        let a = frames[index];
+        let b = frames[(index + 1) % count];
+        let sa = a.s_m;
+        let sb = if index + 1 == count {
+            b.s_m + length_m
+        } else {
+            b.s_m
+        };
+        let (left_a, right_a) = pack.width_profile.sample(sa, length_m);
+        let (left_b, right_b) = pack.width_profile.sample(sb, length_m);
+        for (d_a, d_b) in [(left_a, left_b), (-right_a, -right_b)] {
+            let p0 = [a.x + a.left_x * d_a, a.z + a.left_z * d_a];
+            let p1 = [b.x + b.left_x * d_b, b.z + b.left_z * d_b];
+            for (e0, e1) in edges {
+                best = best
+                    .min(point_to_segment_distance(p0, e0, e1))
+                    .min(point_to_segment_distance(p1, e0, e1))
+                    .min(point_to_segment_distance(e0, p0, p1))
+                    .min(point_to_segment_distance(e1, p0, p1));
+            }
+        }
+    }
+    best
+}
+
+#[test]
+fn validator_rejects_the_old_buddh_turn_3_grandstand_placement() {
+    // The shared footprint covers the widest parts: roof half-width and the
+    // front/back roof overhang around the seating block.
+    assert_eq!(GRANDSTAND_WIDTH_M, 30.0);
+    assert_eq!(GRANDSTAND_DEPTH_M, 13.0);
+    assert_eq!(GRANDSTAND_ROOF_HALF_WIDTH_M, 16.0);
+    assert_eq!(GRANDSTAND_ROOF_DEPTH_M, 15.5);
+    assert_eq!(GRANDSTAND_ROOF_CENTRE_Z_M, 7.0);
+    assert_eq!(GRANDSTAND_ROOF_FRONT_Z_M, -0.75);
+    assert_eq!(GRANDSTAND_ROOF_BACK_Z_M, 14.75);
+
+    let mut pack = load_buddh();
+    relocate_grandstand(&mut pack, "t3_grandstand", 700.0, -28.0);
+    let problems = pack
+        .validate()
+        .expect_err("the old Turn 3 placement overlaps the track");
+    let message = problems
+        .iter()
+        .find(|problem| problem.contains("t3_grandstand"))
+        .unwrap_or_else(|| panic!("expected a t3_grandstand problem, got {problems:?}"));
+    assert!(
+        message.contains("footprint overlaps the track ribbon"),
+        "{message}"
+    );
+    assert!(message.contains("s = 639.95–667.95 m"), "{message}");
+    assert!(message.contains("2.0 m clearance"), "{message}");
+    // The anchor point itself is far outside the track at its own station.
+    let (_, right_width) = pack.width_profile.sample(700.0, pack.centerline.length_m);
+    assert!(
+        28.0 > right_width + GRANDSTAND_TRACK_CLEARANCE_M,
+        "the anchor point was never on the track at s = 700 m (right width {right_width:.2} m)"
+    );
+    assert!(
+        !problems
+            .iter()
+            .any(|problem| problem.contains("sits on the track surface")),
+        "{problems:?}"
+    );
+    // On the outside of Turn 3 the same station passes validation.
+    relocate_grandstand(&mut pack, "t3_grandstand", 700.0, 28.0);
+    assert_eq!(pack.validate(), Ok(()));
+}
+
+#[test]
+fn validator_rejects_grandstand_roof_overhang_and_clearance_violations() {
+    let mut pack = load_monza();
+    let length_m = pack.centerline.length_m;
+    let (_, right_width) = pack.width_profile.sample(230.0, length_m);
+
+    // The anchor sits 0.25 m outside the tarmac edge (off the track), but the
+    // roof front overhang reaches 0.75 m toward the track and clips the road.
+    relocate_grandstand(&mut pack, "main_grandstand_1", 230.0, -(right_width + 0.25));
+    let problems = pack
+        .validate()
+        .expect_err("the roof overhang clips the road");
+    let message = problems
+        .iter()
+        .find(|problem| problem.contains("main_grandstand_1"))
+        .unwrap_or_else(|| panic!("expected a main_grandstand_1 problem, got {problems:?}"));
+    assert!(
+        message.contains("footprint overlaps the track ribbon"),
+        "{message}"
+    );
+    assert!(
+        !problems
+            .iter()
+            .any(|problem| problem.contains("sits on the track surface")),
+        "the anchor point itself is outside the track width: {problems:?}"
+    );
+
+    // No overlap, but the roof front edge is about 1.74 m from the tarmac:
+    // below the 2.0 m minimum, so the stand is still rejected.
+    relocate_grandstand(&mut pack, "main_grandstand_1", 230.0, -(right_width + 2.5));
+    let problems = pack
+        .validate()
+        .expect_err("clearance below 2 m is rejected");
+    let message = problems
+        .iter()
+        .find(|problem| problem.contains("main_grandstand_1"))
+        .unwrap_or_else(|| panic!("expected a main_grandstand_1 problem, got {problems:?}"));
+    assert!(message.contains("footprint comes within"), "{message}");
+    assert!(
+        message.contains("needs 2.0 m clearance from the tarmac edge"),
+        "{message}"
+    );
+
+    // 2.25 m between the roof front edge and the tarmac edge passes.
+    relocate_grandstand(&mut pack, "main_grandstand_1", 230.0, -(right_width + 3.0));
+    assert_eq!(pack.validate(), Ok(()));
+}
+
+#[test]
+fn every_shipped_grandstand_footprint_clears_the_tarmac_by_the_minimum_margin() {
+    let expected = [
+        ("buddh", 14usize),
+        ("cota", 8),
+        ("monaco", 6),
+        ("monza", 8),
+        ("suzuka", 15),
+    ];
+    for (circuit, expected_count) in expected {
+        let pack = TrackPack::load(&shipped_tracks_dir().join(format!("{circuit}.json")))
+            .expect("shipped pack loads and validates");
+        let samples = CenterlineSamples::new(&pack.centerline);
+        let mut count = 0;
+        let mut tightest = (f64::INFINITY, String::new());
+        for anchor in &pack.scenery_anchors {
+            if anchor.kind != SceneryKind::Grandstand {
+                continue;
+            }
+            count += 1;
+            let footprint = grandstand_footprint(&samples, anchor.s_m, anchor.lateral_m);
+            let clearance = footprint_clearance_m(&pack, &footprint);
+            assert!(
+                clearance >= GRANDSTAND_TRACK_CLEARANCE_M,
+                "{circuit} grandstand `{}` clears the tarmac by only {clearance:.2} m",
+                anchor.label
+            );
+            if clearance < tightest.0 {
+                tightest = (clearance, anchor.label.clone());
+            }
+        }
+        assert_eq!(count, expected_count, "{circuit} grandstand count");
+        assert!(
+            tightest.0 >= GRANDSTAND_TRACK_CLEARANCE_M,
+            "{circuit} tightest stand `{}` is {:.2} m from the tarmac",
+            tightest.1,
+            tightest.0
+        );
+        // The largest valid stand placement is checked above; the tightest
+        // shipped stand (Monaco Tabac) stays above the 2 m margin.
+        if circuit == "monaco" {
+            assert_eq!(tightest.1, "tabac_grandstand");
+            assert!((tightest.0 - 2.27).abs() < 0.02, "{:.3}", tightest.0);
+        }
+    }
 }

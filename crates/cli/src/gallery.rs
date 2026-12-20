@@ -195,8 +195,9 @@ fn scenes() -> Vec<Scene<'static>> {
             .wet()
             .speed(210.0),
         // Buddh: all three cameras on the start/finish straight, the long
-        // T3-T4 back straight, the Turn 4 braking zone, the banked Turn 10-12
-        // complex, the final Turn 16 and a full grid under the gantry.
+        // T3-T4 back straight, the Turn 3 corner entry with its grandstand,
+        // the Turn 4 braking zone, the banked Turn 10-12 complex, the final
+        // Turn 16 and a full grid under the gantry.
         Scene::new(
             Buddh,
             "25-buddh-main-straight-chase.png",
@@ -239,40 +240,41 @@ fn scenes() -> Vec<Scene<'static>> {
         Scene::new(Buddh, "31-buddh-banked-curves-tcam.png", 3450.0, 0.5, Tcam).speed(200.0),
         Scene::new(Buddh, "32-buddh-turn-16-chase.png", 4660.0, -1.8, Chase).speed(100.0),
         Scene::new(Buddh, "33-buddh-pack-grid-chase.png", 0.0, 0.0, Chase).grid(11),
+        Scene::new(Buddh, "34-buddh-turn-3-chase.png", 640.0, 0.0, Chase).speed(95.0),
         // COTA: all three cameras on the main straight, the Turn 1 hill,
         // the Esses, the T11-T12 back straight, the stadium section and the
         // final Turn 20.
-        Scene::new(Cota, "34-cota-main-straight-chase.png", 140.0, -1.6, Chase).speed(220.0),
-        Scene::new(Cota, "35-cota-main-straight-tcam.png", 140.0, -1.6, Tcam).speed(220.0),
+        Scene::new(Cota, "35-cota-main-straight-chase.png", 140.0, -1.6, Chase).speed(220.0),
+        Scene::new(Cota, "36-cota-main-straight-tcam.png", 140.0, -1.6, Tcam).speed(220.0),
         Scene::new(
             Cota,
-            "36-cota-main-straight-cockpit.png",
+            "37-cota-main-straight-cockpit.png",
             140.0,
             -1.6,
             Cockpit,
         )
         .speed(220.0),
-        Scene::new(Cota, "37-cota-turn-1-hill-chase.png", 305.0, 2.0, Chase).speed(96.0),
-        Scene::new(Cota, "38-cota-esses-chase.png", 1130.0, 1.5, Chase).speed(150.0),
-        Scene::new(Cota, "39-cota-back-straight-chase.png", 2700.0, -1.2, Chase)
+        Scene::new(Cota, "38-cota-turn-1-hill-chase.png", 305.0, 2.0, Chase).speed(96.0),
+        Scene::new(Cota, "39-cota-esses-chase.png", 1130.0, 1.5, Chase).speed(150.0),
+        Scene::new(Cota, "40-cota-back-straight-chase.png", 2700.0, -1.2, Chase)
             .straight()
             .speed(318.0),
         Scene::new(
             Cota,
-            "40-cota-stadium-section-chase.png",
+            "41-cota-stadium-section-chase.png",
             4035.0,
             -1.0,
             Chase,
         )
         .speed(148.0),
-        Scene::new(Cota, "41-cota-turn-20-chase.png", 5018.0, 1.0, Chase).speed(104.0),
+        Scene::new(Cota, "42-cota-turn-20-chase.png", 5018.0, 1.0, Chase).speed(104.0),
         // Monaco: each camera along the harbour straight, then the signature
         // sections (Casino Square, hairpin, tunnel, chicane, pool, Rascasse).
-        Scene::new(Monaco, "42-monaco-harbour-chase.png", 105.0, -1.8, Chase).speed(185.0),
-        Scene::new(Monaco, "43-monaco-harbour-tcam.png", 105.0, -1.8, Tcam).speed(185.0),
+        Scene::new(Monaco, "43-monaco-harbour-chase.png", 105.0, -1.8, Chase).speed(185.0),
+        Scene::new(Monaco, "44-monaco-harbour-tcam.png", 105.0, -1.8, Tcam).speed(185.0),
         Scene::new(
             Monaco,
-            "44-monaco-harbour-cockpit.png",
+            "45-monaco-harbour-cockpit.png",
             105.0,
             -1.8,
             Cockpit,
@@ -280,34 +282,34 @@ fn scenes() -> Vec<Scene<'static>> {
         .speed(185.0),
         Scene::new(
             Monaco,
-            "45-monaco-casino-square-chase.png",
+            "46-monaco-casino-square-chase.png",
             835.0,
             1.0,
             Chase,
         )
         .speed(95.0),
-        Scene::new(Monaco, "46-monaco-hairpin-chase.png", 1225.0, -1.0, Chase).speed(55.0),
+        Scene::new(Monaco, "47-monaco-hairpin-chase.png", 1225.0, -1.0, Chase).speed(55.0),
         Scene::new(
             Monaco,
-            "47-monaco-tunnel-entry-chase.png",
+            "48-monaco-tunnel-entry-chase.png",
             1545.0,
             0.0,
             Chase,
         )
         .speed(225.0),
-        Scene::new(Monaco, "48-monaco-tunnel-cockpit.png", 1700.0, 0.5, Cockpit).speed(240.0),
-        Scene::new(Monaco, "49-monaco-tunnel-exit-tcam.png", 1870.0, 0.0, Tcam).speed(250.0),
+        Scene::new(Monaco, "49-monaco-tunnel-cockpit.png", 1700.0, 0.5, Cockpit).speed(240.0),
+        Scene::new(Monaco, "50-monaco-tunnel-exit-tcam.png", 1870.0, 0.0, Tcam).speed(250.0),
         Scene::new(
             Monaco,
-            "50-monaco-nouvelle-chicane-chase.png",
+            "51-monaco-nouvelle-chicane-chase.png",
             2075.0,
             1.5,
             Chase,
         )
         .speed(100.0),
-        Scene::new(Monaco, "51-monaco-piscine-chase.png", 2545.0, -1.0, Chase).speed(110.0),
-        Scene::new(Monaco, "52-monaco-rascasse-chase.png", 2880.0, 1.0, Chase).speed(75.0),
-        Scene::new(Monaco, "53-monaco-heavy-rain-chase.png", 300.0, 1.0, Chase)
+        Scene::new(Monaco, "52-monaco-piscine-chase.png", 2545.0, -1.0, Chase).speed(110.0),
+        Scene::new(Monaco, "53-monaco-rascasse-chase.png", 2880.0, 1.0, Chase).speed(75.0),
+        Scene::new(Monaco, "54-monaco-heavy-rain-chase.png", 300.0, 1.0, Chase)
             .wet()
             .speed(140.0),
     ]
@@ -540,6 +542,7 @@ mod tests {
             "buddh-main-straight-tcam",
             "buddh-main-straight-cockpit",
             "buddh-back-straight",
+            "buddh-turn-3",
             "buddh-banked-curves",
         ] {
             assert!(

@@ -9,7 +9,9 @@
 //! circuit.
 
 use engine::track::{
-    BarrierKind, FeatureSpan, RunOffSurface, SceneryKind, Side, TrackGeometry, TrackPack,
+    BarrierKind, FeatureSpan, GRANDSTAND_DEPTH_M, GRANDSTAND_ROOF_CENTRE_Z_M,
+    GRANDSTAND_ROOF_DEPTH_M, GRANDSTAND_ROOF_HALF_WIDTH_M, GRANDSTAND_WIDTH_M, RunOffSurface,
+    SceneryKind, Side, TrackGeometry, TrackPack,
 };
 
 use super::car::WHEEL_POSITIONS;
@@ -1538,8 +1540,11 @@ fn push_landmark(mesh: &mut Mesh, frame: &Mat4, index: usize) {
 }
 
 fn push_grandstand(mesh: &mut Mesh, frame: &Mat4, index: usize) {
-    let width = 30.0f32;
-    let depth = 13.0f32;
+    let width = GRANDSTAND_WIDTH_M as f32;
+    let depth = GRANDSTAND_DEPTH_M as f32;
+    let roof_half_width = GRANDSTAND_ROOF_HALF_WIDTH_M as f32;
+    let roof_centre_z = GRANDSTAND_ROOF_CENTRE_Z_M as f32;
+    let roof_depth = GRANDSTAND_ROOF_DEPTH_M as f32;
     let concrete = rgb(0.62, 0.63, 0.65);
     let crowd: [[f32; 3]; 8] = [
         rgb(0.86, 0.20, 0.18),
@@ -1612,15 +1617,19 @@ fn push_grandstand(mesh: &mut Mesh, frame: &Mat4, index: usize) {
     let roof = roof_colours[index % roof_colours.len()];
     mesh.push_box_transformed(
         &frame
-            .mul(&Mat4::translation(Vec3::new(0.0, 9.2, depth * 0.5 + 0.5)))
-            .mul(&Mat4::scaling(Vec3::new(width + 2.0, 0.35, depth + 2.5))),
+            .mul(&Mat4::translation(Vec3::new(0.0, 9.2, roof_centre_z)))
+            .mul(&Mat4::scaling(Vec3::new(
+                roof_half_width * 2.0,
+                0.35,
+                roof_depth,
+            ))),
         roof,
         S,
     );
     mesh.push_box_transformed(
         &frame
             .mul(&Mat4::translation(Vec3::new(0.0, 8.85, 0.9)))
-            .mul(&Mat4::scaling(Vec3::new(width + 2.0, 0.45, 0.3))),
+            .mul(&Mat4::scaling(Vec3::new(roof_half_width * 2.0, 0.45, 0.3))),
         rgb(0.20, 0.22, 0.26),
         S,
     );
@@ -2193,13 +2202,17 @@ fn push_trees(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
 #[cfg(test)]
 mod tests {
     use super::{
-        BARRIER_MAX_STEP_M, HARBOUR_WATER_Y, ROAD_SURFACE_LIFT_M, bank_rise, barrier_plan_point,
-        barrier_stations, build_scenery, car_ground_pose, elevation_at, harbour_frames, hash01,
-        inside_harbour, station_list, subtract_span_openings,
+        BARRIER_MAX_STEP_M, HARBOUR_WATER_Y, ROAD_SURFACE_LIFT_M, anchor_frame, bank_rise,
+        barrier_plan_point, barrier_stations, build_scenery, car_ground_pose, elevation_at,
+        harbour_frames, hash01, inside_harbour, station_list, subtract_span_openings,
     };
     use crate::render::car::{CarVisual, WHEEL_POSITIONS, team_palette};
     use crate::render::math::Vec3;
-    use engine::track::{BarrierKind, TrackGeometry, TrackPack};
+    use engine::track::{
+        BarrierKind, GRANDSTAND_ROOF_BACK_Z_M, GRANDSTAND_ROOF_FRONT_Z_M,
+        GRANDSTAND_ROOF_HALF_WIDTH_M, GRANDSTAND_TRACK_CLEARANCE_M, SceneryKind, TrackGeometry,
+        TrackPack, grandstand_footprint,
+    };
 
     fn shipped(circuit: &str) -> TrackGeometry {
         let path = format!(
@@ -2701,6 +2714,87 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    fn point_segment_distance(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+        let dx = b[0] - a[0];
+        let dz = b[1] - a[1];
+        let length_squared = dx * dx + dz * dz;
+        let t = if length_squared > 0.0 {
+            (((point[0] - a[0]) * dx + (point[1] - a[1]) * dz) / length_squared).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (point[0] - (a[0] + dx * t)).hypot(point[1] - (a[1] + dz * t))
+    }
+
+    /// Plan-view gap between a stand footprint boundary and the tarmac edges,
+    /// valid for stands that clear the road without crossing or overlap.
+    fn tarmac_clearance_m(track: &TrackGeometry, footprint: &[[f64; 2]; 4]) -> f64 {
+        let frames = track.samples().frames();
+        let count = frames.len();
+        let length = track.length_m();
+        let mut best = f64::INFINITY;
+        for index in 0..count {
+            let a = frames[index];
+            let b = frames[(index + 1) % count];
+            let (left_a, right_a) = track.width_at(a.s_m);
+            let next_s = if index + 1 == count { length } else { b.s_m };
+            let (left_b, right_b) = track.width_at(next_s);
+            for (d_a, d_b) in [(left_a, left_b), (-right_a, -right_b)] {
+                let p0 = [a.x + a.left_x * d_a, a.z + a.left_z * d_a];
+                let p1 = [b.x + b.left_x * d_b, b.z + b.left_z * d_b];
+                for corner in 0..4 {
+                    let e0 = footprint[corner];
+                    let e1 = footprint[(corner + 1) % 4];
+                    best = best
+                        .min(point_segment_distance(p0, e0, e1))
+                        .min(point_segment_distance(p1, e0, e1))
+                        .min(point_segment_distance(e0, p0, p1))
+                        .min(point_segment_distance(e1, p0, p1));
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn grandstand_anchor_frames_match_the_footprint_and_clear_the_tarmac() {
+        for circuit in ["monza", "suzuka", "buddh", "cota", "monaco"] {
+            let track = shipped(circuit);
+            let mut grandstands = 0usize;
+            for anchor in &track.pack().scenery_anchors {
+                if anchor.kind != SceneryKind::Grandstand {
+                    continue;
+                }
+                grandstands += 1;
+                let frame = anchor_frame(&track, anchor.s_m, anchor.lateral_m);
+                let corners = grandstand_footprint(track.samples(), anchor.s_m, anchor.lateral_m);
+                let local = [
+                    (-GRANDSTAND_ROOF_HALF_WIDTH_M, GRANDSTAND_ROOF_FRONT_Z_M),
+                    (GRANDSTAND_ROOF_HALF_WIDTH_M, GRANDSTAND_ROOF_FRONT_Z_M),
+                    (GRANDSTAND_ROOF_HALF_WIDTH_M, GRANDSTAND_ROOF_BACK_Z_M),
+                    (-GRANDSTAND_ROOF_HALF_WIDTH_M, GRANDSTAND_ROOF_BACK_Z_M),
+                ];
+                for (index, (x, z)) in local.into_iter().enumerate() {
+                    let world = frame.transform_point(Vec3::new(x as f32, 0.0, z as f32));
+                    let dx = f64::from(world.x) - corners[index][0];
+                    let dz = f64::from(world.z) - corners[index][1];
+                    assert!(
+                        dx.hypot(dz) < 0.01,
+                        "{circuit} `{}` corner {index} drifts between anchor_frame and the engine footprint by {dx:.4}, {dz:.4} m",
+                        anchor.label
+                    );
+                }
+                let clearance = tarmac_clearance_m(&track, &corners);
+                assert!(
+                    clearance >= GRANDSTAND_TRACK_CLEARANCE_M,
+                    "{circuit} grandstand `{}` clears the tarmac by only {clearance:.2} m",
+                    anchor.label
+                );
+            }
+            assert!(grandstands > 0, "{circuit} has no grandstands");
         }
     }
 }
