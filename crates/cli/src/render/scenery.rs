@@ -1,9 +1,10 @@
-//! Procedural Monza scenery generated from the track pack.
+//! Procedural circuit scenery generated from any track pack.
 //!
 //! Everything here is static geometry built once per session from the track
 //! pack data: road ribbon with elevation, edge lines, kerbs, run-off, barriers,
 //! pit lane and boxes, start gantry with five lamps, grandstands, pit building,
-//! trees, marshal posts, big screens, trackside boards and the terrain skirt.
+//! trees, marshal posts, big screens, towers, trackside boards and the terrain
+//! skirt.
 
 use engine::track::{BarrierKind, RunOffSurface, SceneryKind, Side, TrackGeometry, TrackPack};
 
@@ -121,8 +122,8 @@ fn edge_widths(track: &TrackGeometry, s_m: f64) -> (f64, f64) {
     track.width_at(s_m)
 }
 
-/// Builds the complete static Monza scenery mesh.
-pub fn build_monza(track: &TrackGeometry) -> Mesh {
+/// Builds the complete static scenery mesh for `track`.
+pub fn build_scenery(track: &TrackGeometry) -> Mesh {
     let mut mesh = Mesh::new();
     let pack = track.pack();
     let length = track.length_m();
@@ -618,6 +619,7 @@ fn push_anchors(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
             SceneryKind::TreeCluster => push_tree_cluster(mesh, &frame, index),
             SceneryKind::MarshalPost => push_marshal_post(mesh, &frame, index),
             SceneryKind::BigScreen => push_big_screen(mesh, &frame),
+            SceneryKind::Tower => push_tower(mesh, &frame),
         }
     }
 }
@@ -915,6 +917,70 @@ fn push_big_screen(mesh: &mut Mesh, frame: &Mat4) {
     }
 }
 
+fn push_tower(mesh: &mut Mesh, frame: &Mat4) {
+    let concrete = rgb(0.82, 0.83, 0.85);
+    let steel = rgb(0.90, 0.33, 0.10);
+    let glass = rgb(0.10, 0.18, 0.30);
+    let white = rgb(0.94, 0.94, 0.92);
+    // The tower stands just behind the anchor point, away from the track.
+    let base_z = 9.0f32;
+    // Podium pavilion at ground level.
+    mesh.push_box_transformed(
+        &frame
+            .mul(&Mat4::translation(Vec3::new(0.0, 1.6, base_z)))
+            .mul(&Mat4::scaling(Vec3::new(14.0, 3.2, 10.0))),
+        concrete,
+        S,
+    );
+    mesh.push_box_transformed(
+        &frame
+            .mul(&Mat4::translation(Vec3::new(0.0, 3.4, base_z)))
+            .mul(&Mat4::scaling(Vec3::new(15.0, 0.45, 11.0))),
+        white,
+        S,
+    );
+    // Tapered octagonal shaft, built along +z then rotated upright.
+    let shaft_rings = [
+        LoftRing::new(0.0, 0.0, 0.0, 3.6, 3.6).chamfer(0.92),
+        LoftRing::new(18.0, 0.0, 0.0, 2.7, 2.7).chamfer(0.92),
+        LoftRing::new(31.0, 0.0, 0.0, 2.1, 2.1).chamfer(0.92),
+    ];
+    let mut shaft = Mesh::new();
+    shaft.push_loft(&shaft_rings, steel, S);
+    let upright = frame
+        .mul(&Mat4::translation(Vec3::new(0.0, 3.6, base_z)))
+        .mul(&Mat4::rotation_x(-std::f32::consts::FRAC_PI_2));
+    mesh.append_transformed(&shaft, &upright);
+    // Glass observation deck with a wide white roof ring.
+    let deck_rings = [
+        LoftRing::new(0.0, 0.0, 0.0, 6.4, 6.4).chamfer(0.92),
+        LoftRing::new(2.2, 0.0, 0.0, 9.2, 9.2).chamfer(0.92),
+        LoftRing::new(4.4, 0.0, 0.0, 8.4, 8.4).chamfer(0.92),
+    ];
+    let mut deck = Mesh::new();
+    deck.push_loft(&deck_rings, glass, S);
+    let deck_model = frame
+        .mul(&Mat4::translation(Vec3::new(0.0, 34.0, base_z)))
+        .mul(&Mat4::rotation_x(-std::f32::consts::FRAC_PI_2));
+    mesh.append_transformed(&deck, &deck_model);
+    let roof_rings = [
+        LoftRing::new(0.0, 0.0, 0.0, 9.6, 9.6).chamfer(0.92),
+        LoftRing::new(0.7, 0.0, 0.0, 9.8, 9.8).chamfer(0.92),
+    ];
+    let mut roof = Mesh::new();
+    roof.push_loft(&roof_rings, white, S);
+    let roof_model = frame
+        .mul(&Mat4::translation(Vec3::new(0.0, 38.4, base_z)))
+        .mul(&Mat4::rotation_x(-std::f32::consts::FRAC_PI_2));
+    mesh.append_transformed(&roof, &roof_model);
+    // Spire with a red beacon at the top.
+    let spire_base = frame.transform_point(Vec3::new(0.0, 39.1, base_z));
+    let spire_top = frame.transform_point(Vec3::new(0.0, 52.0, base_z));
+    mesh.push_beam(spire_base, spire_top, 0.30, steel, S);
+    let beacon = frame.transform_point(Vec3::new(0.0, 52.4, base_z));
+    mesh.push_box(beacon, Vec3::new(0.55, 0.55, 0.55), rgb(1.0, 0.10, 0.06), S);
+}
+
 fn push_boards(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack, length: f64) {
     let colours = [
         rgb(0.88, 0.12, 0.10),
@@ -958,17 +1024,29 @@ fn push_boards(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack, length:
     }
 }
 
-fn terrain_height(track: &TrackGeometry, x: f64, z: f64, s: f64, d: f64) -> f32 {
-    let base = elevation_at(track, s) as f64;
+fn terrain_height(track: &TrackGeometry, x: f64, z: f64, s: f64, d: f64, clearance: f64) -> f32 {
+    let mut base = elevation_at(track, s) as f64;
     let dist = d.abs();
+    if dist < clearance {
+        // Drop the skirt to the lowest road within one grid cell so a coarse
+        // terrain cell never rises over a nearby hairpin or steep hill section.
+        let radius2 = clearance * clearance;
+        for frame in track.samples().frames() {
+            let dx = x - frame.x;
+            let dz = z - frame.z;
+            if dx * dx + dz * dz <= radius2 {
+                base = base.min(elevation_at(track, frame.s_m) as f64);
+            }
+        }
+    }
     let rolling = ((x * 0.0041).sin() * 0.6
         + (z * 0.0037).cos() * 0.5
         + (x * 0.011 + z * 0.007).sin() * 0.25)
         * 3.2
-        * smoothstep(38.0, 150.0, dist);
+        * smoothstep(clearance, 150.0, dist);
     let hills = smoothstep(180.0, 1300.0, dist)
         * (14.0 + 10.0 * (x * 0.0019 + z * 0.0023).sin() + 6.0 * (x * 0.0041 - z * 0.0033).cos());
-    let offset = -0.35 - 0.25 * smoothstep(0.0, 30.0, dist);
+    let offset = -0.45 - 0.25 * smoothstep(0.0, 30.0, dist);
     (base + offset + rolling + hills) as f32
 }
 
@@ -995,6 +1073,7 @@ fn push_terrain(mesh: &mut Mesh, track: &TrackGeometry) {
     let cells = 96usize;
     let step_x = (max_x - min_x) / cells as f64;
     let step_z = (max_z - min_z) / cells as f64;
+    let clearance = step_x.hypot(step_z) + 3.0;
     let side = cells + 1;
     let mut heights = vec![0.0f32; side * side];
     for iz in 0..side {
@@ -1002,7 +1081,7 @@ fn push_terrain(mesh: &mut Mesh, track: &TrackGeometry) {
             let x = min_x + ix as f64 * step_x;
             let z = min_z + iz as f64 * step_z;
             let point = track.project(x, z);
-            heights[iz * side + ix] = terrain_height(track, x, z, point.s, point.d);
+            heights[iz * side + ix] = terrain_height(track, x, z, point.s, point.d, clearance);
         }
     }
     for iz in 0..cells {
@@ -1030,6 +1109,21 @@ fn push_terrain(mesh: &mut Mesh, track: &TrackGeometry) {
     }
 }
 
+/// Clearance outside the centreline needed for trees at `s_m` on `side`: past
+/// the local barrier, and never closer than 24 m so the pit lane and run-off
+/// stay clear.
+fn tree_clearance_m(track: &TrackGeometry, s_m: f64, side: Side) -> f64 {
+    let length = track.length_m();
+    let s = s_m.rem_euclid(length);
+    track
+        .pack()
+        .barriers
+        .iter()
+        .filter(|barrier| barrier.side == side)
+        .find(|barrier| s >= barrier.start_s_m && s <= barrier.end_s_m)
+        .map_or(24.0, |barrier| barrier.offset_m.max(22.0) + 2.0)
+}
+
 fn push_trees(mesh: &mut Mesh, track: &TrackGeometry) {
     let length = track.length_m() as f32;
     // Deterministic scatter of park trees beyond the barriers, rejected when a
@@ -1043,7 +1137,8 @@ fn push_trees(mesh: &mut Mesh, track: &TrackGeometry) {
         let x = frame.x + frame.left_x * (side * lateral) as f64;
         let z = frame.z + frame.left_z * (side * lateral) as f64;
         let projected = track.project(x, z);
-        if projected.d.abs() < 24.0 {
+        let tree_side = if side > 0.0 { Side::Left } else { Side::Right };
+        if projected.d.abs() < tree_clearance_m(track, projected.s, tree_side) {
             continue;
         }
         let base = Vec3::new(x as f32, elevation_at(track, projected.s) - 0.3, z as f32);
@@ -1057,7 +1152,7 @@ fn push_trees(mesh: &mut Mesh, track: &TrackGeometry) {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_monza, elevation_at, hash01, station_list};
+    use super::{build_scenery, elevation_at, hash01, station_list};
     use engine::track::{TrackGeometry, TrackPack};
 
     fn monza() -> TrackGeometry {
@@ -1066,10 +1161,16 @@ mod tests {
         TrackGeometry::new(pack)
     }
 
+    fn cota() -> TrackGeometry {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/tracks/cota.json");
+        let pack = TrackPack::load(std::path::Path::new(path)).expect("COTA pack loads");
+        TrackGeometry::new(pack)
+    }
+
     #[test]
     fn monza_scenery_builds_within_the_triangle_budget() {
         let track = monza();
-        let mesh = build_monza(&track);
+        let mesh = build_scenery(&track);
         let triangles = mesh.triangle_count();
         assert!(
             triangles > 20_000 && triangles < 140_000,
@@ -1085,6 +1186,44 @@ mod tests {
                 .iter()
                 .all(|v| v.normal.iter().all(|c| c.is_finite()))
         );
+    }
+
+    #[test]
+    fn cota_scenery_builds_generically_with_elevation_trees_and_a_tower() {
+        let track = cota();
+        let mesh = build_scenery(&track);
+        let triangles = mesh.triangle_count();
+        assert!(
+            triangles > 20_000 && triangles < 140_000,
+            "unexpected COTA scenery triangle count {triangles}"
+        );
+        assert!(
+            mesh.vertices
+                .iter()
+                .all(|v| v.pos.iter().all(|c| c.is_finite()))
+        );
+        assert!(
+            mesh.vertices
+                .iter()
+                .all(|v| v.normal.iter().all(|c| c.is_finite()))
+        );
+        // The observation tower is the tallest mesh feature on the circuit.
+        let highest = mesh
+            .vertices
+            .iter()
+            .map(|v| v.pos[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            highest > 45.0 && highest < 80.0,
+            "tower height should stand above the 40 m hill: {highest:.1}"
+        );
+        // Turn 1 is the highest point of the COTA elevation profile used by
+        // the road ribbon, well above the Turn 12 low point.
+        let crest = elevation_at(&track, 390.0);
+        let low = elevation_at(&track, 3484.0);
+        let start = elevation_at(&track, 0.0);
+        assert!(crest > 39.5 && low < 0.5, "crest {crest}, low {low}");
+        assert!(crest - start > 15.0, "Turn 1 climb from the start line");
     }
 
     #[test]

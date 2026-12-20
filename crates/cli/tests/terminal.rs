@@ -771,6 +771,8 @@ fn contains_heading_arrow(screen: &str) -> bool {
 fn enter_monza_session(session: &mut TerminalSession) {
     session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
     session.send(b"\r");
+    session.wait_for_screen(&["Time Trial - Circuit", "Monza", "COTA"]);
+    session.send(b"\r");
     session.wait_for_screen(&[
         "130R | Monza | Time Trial | Advanced",
         "SPEED",
@@ -1005,6 +1007,97 @@ fn a_menu_session_records_a_log_that_replays_headlessly_on_monza() {
     );
     let stdout = String::from_utf8(first.stdout).expect("utf-8 replay output");
     assert!(stdout.contains("track: monza"), "stdout: {stdout}");
+    assert!(
+        stdout.contains(&format!("ticks: {}", saved.tick_count())),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("history_hash: 0x"), "stdout: {stdout}");
+}
+
+#[test]
+fn menu_time_trial_lists_cota_and_records_a_replayable_cota_log() {
+    let dir = TempDir::new("cota-log");
+    seed_profile(dir.path(), "Yash");
+    let path = std::env::temp_dir().join(format!("130r-cota-pty-{}.bin", std::process::id()));
+    let _ = fs::remove_file(&path);
+    let path_text = path.to_str().expect("temp path is UTF-8").to_string();
+    let config_dir = dir.path().to_str().expect("utf-8 temp config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config_dir),
+        ("130R_SESSION_LOG", &path_text),
+    ]);
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Time Trial - Circuit", "Monza", "COTA", "Esc back"]);
+
+    // Esc backs out of the circuit picker to the main menu.
+    session.send(ESC);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+
+    // Down selects COTA and Enter starts its Time Trial session.
+    session.send(b"\r");
+    session.wait_for_screen(&["Time Trial - Circuit", "Monza", "COTA"]);
+    session.send(DOWN);
+    session.wait_for_screen(&["> COTA"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R | COTA | Time Trial | Advanced",
+        "SPEED",
+        "GEAR",
+        "LAP 1",
+        "CURRENT 0:00.000",
+        "Esc pause",
+    ]);
+    let screen = session.parser.screen().contents();
+    assert!(
+        screen.contains('█') && screen.contains('▓') && contains_heading_arrow(&screen),
+        "the Textmode map should draw the COTA track, gate lines and car; screen:\n{screen}"
+    );
+
+    session.send(&[b'w'; 12]);
+    session.wait_until("COTA speed above zero", |screen| {
+        hud_speed_kmh(screen).is_some_and(|speed| speed > 0.0)
+    });
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    assert!(path.exists(), "the COTA session should save its input log");
+    let saved = engine::InputLog::load(&path).expect("load the COTA session log");
+    assert_eq!(saved.track, engine::TrackId::Cota);
+    assert!(saved.tick_count() > 0);
+    assert!(
+        saved.actions.iter().any(|action| action.throttle()),
+        "the throttle key should be logged as a canonical action"
+    );
+
+    let first = Command::new(env!("CARGO_BIN_EXE_130r"))
+        .args(["replay", &path_text])
+        .output()
+        .expect("run 130r replay on the COTA log");
+    let second = Command::new(env!("CARGO_BIN_EXE_130r"))
+        .args(["replay", &path_text])
+        .output()
+        .expect("run 130r replay again");
+    let _ = fs::remove_file(&path);
+    assert!(
+        first.status.success(),
+        "COTA replay failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        first.stdout, second.stdout,
+        "COTA replay must be deterministic"
+    );
+    let stdout = String::from_utf8(first.stdout).expect("utf-8 replay output");
+    assert!(stdout.contains("track: cota"), "stdout: {stdout}");
     assert!(
         stdout.contains(&format!("ticks: {}", saved.tick_count())),
         "stdout: {stdout}"

@@ -1,10 +1,13 @@
 //! Developer-only authoring tool for production track packs.
 //!
-//! It reads the reviewed OpenStreetMap draft (`data/tracks/drafts/monza.json`)
-//! and writes `data/tracks/monza.json` from the draft centreline plus the
-//! curated Monza metadata in `monza.rs`. The generated pack is validated with
-//! the public library validator before it is written.
+//! It reads a reviewed OpenStreetMap draft (`data/tracks/drafts/<circuit>.json`)
+//! and writes `data/tracks/<circuit>.json` from the draft centreline plus the
+//! curated metadata in the circuit module (`monza.rs` or `cota.rs`). The
+//! generated pack is validated with the public library validator before it is
+//! written.
 
+mod common;
+mod cota;
 mod monza;
 mod racing_line;
 
@@ -15,8 +18,19 @@ use std::process::ExitCode;
 
 use serde::Deserialize;
 
-const DEFAULT_DRAFT: &str = "data/tracks/drafts/monza.json";
-const DEFAULT_OUT: &str = "data/tracks/monza.json";
+/// Supported circuits: key, default draft path and default output path.
+const CIRCUITS: &[(&str, &str, &str)] = &[
+    (
+        "monza",
+        "data/tracks/drafts/monza.json",
+        "data/tracks/monza.json",
+    ),
+    (
+        "cota",
+        "data/tracks/drafts/cota.json",
+        "data/tracks/cota.json",
+    ),
+];
 
 #[derive(Debug, Deserialize)]
 pub struct Draft {
@@ -76,35 +90,56 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<String, String> {
-    let mut draft_path = PathBuf::from(DEFAULT_DRAFT);
-    let mut out_path = PathBuf::from(DEFAULT_OUT);
+    let mut circuit = "monza".to_string();
+    let mut draft_override: Option<PathBuf> = None;
+    let mut out_override: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--circuit" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--circuit needs monza or cota".to_string())?;
+                if !CIRCUITS.iter().any(|&(key, _, _)| key == value) {
+                    return Err(format!("unknown circuit `{value}`; expected monza or cota"));
+                }
+                circuit = value;
+            }
             "--draft" => {
                 let value = args
                     .next()
                     .ok_or_else(|| "--draft needs a path".to_string())?;
-                draft_path = PathBuf::from(value);
+                draft_override = Some(PathBuf::from(value));
             }
             "--out" => {
                 let value = args
                     .next()
                     .ok_or_else(|| "--out needs a path".to_string())?;
-                out_path = PathBuf::from(value);
+                out_override = Some(PathBuf::from(value));
             }
             other => {
                 return Err(format!(
-                    "unknown argument `{other}`; usage: track-author [--draft <path>] [--out <path>]"
+                    "unknown argument `{other}`; usage: track-author [--circuit monza|cota] [--draft <path>] [--out <path>]"
                 ));
             }
         }
     }
+    let (_, default_draft, default_out) = CIRCUITS
+        .iter()
+        .find(|&&(key, _, _)| key == circuit)
+        .copied()
+        .expect("circuit was checked against CIRCUITS");
+    let draft_path = draft_override.unwrap_or_else(|| PathBuf::from(default_draft));
+    let out_path = out_override.unwrap_or_else(|| PathBuf::from(default_out));
     let draft_text = fs::read_to_string(&draft_path)
         .map_err(|err| format!("could not read {}: {err}", draft_path.display()))?;
     let draft: Draft = serde_json::from_str(&draft_text)
         .map_err(|err| format!("could not parse {}: {err}", draft_path.display()))?;
-    let pack = monza::build(&draft);
+    let pack = match circuit.as_str() {
+        "monza" => monza::build(&draft),
+        "cota" => cota::build(&draft),
+        other => return Err(format!("unknown circuit `{other}`")),
+    };
     pack.validate().map_err(|problems| {
         format!(
             "generated pack failed validation:\n  {}",

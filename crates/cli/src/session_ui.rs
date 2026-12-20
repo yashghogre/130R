@@ -1,11 +1,11 @@
-//! Textmode session view: the main-menu Time Trial session on Monza with the
-//! fixed 500 Hz simulation behind an accumulator, interpolated rendering, HUD,
-//! pause and quit confirmation.
+//! Textmode session view: the main-menu Time Trial session with the fixed
+//! 500 Hz simulation behind an accumulator, interpolated rendering, HUD, pause
+//! and quit confirmation.
 
 use std::env;
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,40 +50,70 @@ pub(crate) enum PauseState {
     ConfirmQuit,
 }
 
-/// Finds the shipped Monza track pack: `130R_TRACK_PATH` when set, then common
+/// A shipped circuit selectable from the menus and replay command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Circuit {
+    pub track_id: TrackId,
+    /// File name stem under `data/tracks/`.
+    pub key: &'static str,
+    /// Display name shown in menus and the session HUD title.
+    pub name: &'static str,
+}
+
+/// Shipped circuits in menu order. The first entry is the default.
+pub const CIRCUITS: &[Circuit] = &[
+    Circuit {
+        track_id: TrackId::Monza,
+        key: "monza",
+        name: "Monza",
+    },
+    Circuit {
+        track_id: TrackId::Cota,
+        key: "cota",
+        name: "COTA",
+    },
+];
+
+/// Returns the shipped circuit recorded under `track_id`, if any.
+pub fn circuit_for(track_id: TrackId) -> Option<Circuit> {
+    CIRCUITS.iter().copied().find(|c| c.track_id == track_id)
+}
+
+/// Finds a shipped track pack: `130R_TRACK_PATH` when set, then common
 /// working-directory and executable-relative locations in the source tree.
-fn monza_path() -> Result<PathBuf, String> {
+fn track_path(circuit: &Circuit) -> Result<PathBuf, String> {
     if let Some(path) = env::var_os("130R_TRACK_PATH") {
         return Ok(PathBuf::from(path));
     }
+    let file = format!("{}.json", circuit.key);
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join("data/tracks/monza.json"));
-        candidates.push(cwd.join("../../data/tracks/monza.json"));
+        candidates.push(cwd.join("data/tracks").join(&file));
+        candidates.push(cwd.join("../../data/tracks").join(&file));
     }
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        candidates.push(dir.join("../../data/tracks/monza.json"));
-        candidates.push(dir.join("data/tracks/monza.json"));
+        candidates.push(dir.join("../../data/tracks").join(&file));
+        candidates.push(dir.join("data/tracks").join(&file));
     }
-    candidates.push(PathBuf::from(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../data/tracks/monza.json"
-    )));
+    candidates.push(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/tracks")
+            .join(&file),
+    );
     for candidate in &candidates {
         if candidate.is_file() {
             return Ok(candidate.clone());
         }
     }
-    Err(
-        "could not find data/tracks/monza.json; run from the repository or set 130R_TRACK_PATH"
-            .to_string(),
-    )
+    Err(format!(
+        "could not find data/tracks/{file}; run from the repository or set 130R_TRACK_PATH"
+    ))
 }
 
-pub fn load_monza() -> Result<TrackGeometry, String> {
-    let path = monza_path()?;
+pub fn load_track(circuit: &Circuit) -> Result<TrackGeometry, String> {
+    let path = track_path(circuit)?;
     let pack = TrackPack::load(&path).map_err(|err| err.to_string())?;
     Ok(TrackGeometry::new(pack))
 }
@@ -127,11 +157,16 @@ fn edge_bit(action: Action) -> Option<u16> {
     }
 }
 
-/// Runs the interactive Monza Time Trial session until the player confirms
-/// quitting to the menu or presses Ctrl-C. Picks the 3D view or Textmode from
-/// the terminal's capabilities and the Player profile's display setting.
-pub fn run(bindings: &Bindings, settings: &Settings) -> Result<SessionOutcome, String> {
-    let track = load_monza()?;
+/// Runs the interactive Time Trial session on `circuit` until the player
+/// confirms quitting to the menu or presses Ctrl-C. Picks the 3D view or
+/// Textmode from the terminal's capabilities and the Player profile's display
+/// setting.
+pub fn run(
+    bindings: &Bindings,
+    settings: &Settings,
+    circuit: Circuit,
+) -> Result<SessionOutcome, String> {
+    let track = load_track(&circuit)?;
     let config = SessionConfig {
         preset: Preset::Advanced,
         calibration: SteeringCalibration::X,
@@ -148,7 +183,7 @@ pub fn run(bindings: &Bindings, settings: &Settings) -> Result<SessionOutcome, S
     let keyboard = KeyboardEnhancement::enable();
     let outcome = match path {
         DisplayPath::ThreeDView => {
-            match crate::view3d::run(&track, config, bindings, &capability, settings) {
+            match crate::view3d::run(&track, config, bindings, &capability, settings, circuit) {
                 crate::view3d::View3dOutcome::Finished(outcome, log) => Ok((outcome, log)),
                 crate::view3d::View3dOutcome::FallbackToTextmode => {
                     // Terminal refused every frame medium or no GPU: the same
@@ -158,6 +193,7 @@ pub fn run(bindings: &Bindings, settings: &Settings) -> Result<SessionOutcome, S
                         Session::new(track.clone(), config),
                         config,
                         bindings,
+                        circuit,
                     )
                 }
             }
@@ -169,6 +205,7 @@ pub fn run(bindings: &Bindings, settings: &Settings) -> Result<SessionOutcome, S
                 Session::new(track.clone(), config),
                 config,
                 bindings,
+                circuit,
             )
         }
     };
@@ -189,9 +226,10 @@ fn run_loop(
     mut session: Session,
     config: SessionConfig,
     bindings: &Bindings,
+    circuit: Circuit,
 ) -> LoopExit {
     let (cols, rows) = terminal::size().unwrap_or((120, 30));
-    let mut view = View::new(track, cols as usize, rows as usize, bindings);
+    let mut view = View::new(track, cols as usize, rows as usize, bindings, circuit.name);
     let mut state = PauseState::Running;
     let mut held = HeldKeys::new();
     let mut pending = ActionState::default();
@@ -278,7 +316,7 @@ fn run_loop(
         calibration: config.calibration,
         substeps: config.substeps,
         seed: config.seed,
-        track: TrackId::Monza,
+        track: circuit.track_id,
         actions: actions_log,
     };
     Ok((outcome, log))
@@ -350,6 +388,7 @@ pub(crate) struct View {
     pub(crate) colour: ColourMode,
     pub(crate) output: String,
     scratch: String,
+    title: String,
     pub(crate) hints: String,
     pause_lines: [String; 4],
     confirm_lines: [String; 4],
@@ -361,6 +400,7 @@ impl View {
         cols: usize,
         rows: usize,
         bindings: &Bindings,
+        circuit_name: &str,
     ) -> Self {
         let mut hints = String::new();
         let _ = write!(
@@ -384,6 +424,7 @@ impl View {
             colour: ColourMode::detect(),
             output: String::with_capacity(cols.max(1) * rows.max(1) * 8),
             scratch: String::with_capacity(128),
+            title: format!("130R | {circuit_name} | Time Trial | Advanced"),
             hints,
             pause_lines: [
                 "Session clock frozen.".to_string(),
@@ -440,13 +481,7 @@ impl View {
         let grid = &mut self.grid;
         let scratch = &mut self.scratch;
 
-        grid.put_str(
-            1,
-            0,
-            "130R | Monza | Time Trial | Advanced",
-            INK_ACCENT,
-            true,
-        );
+        grid.put_str(1, 0, &self.title, INK_ACCENT, true);
 
         // Row 1: speed, gear, RPM, pedals, aero and Boost.
         let mut col = put_fmt(grid, scratch, 1, 1, INK_LABEL, false, format_args!("SPEED"));

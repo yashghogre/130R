@@ -1,6 +1,7 @@
-# 3D view: renderer, Kitty presenter, Monza scene, cameras and doctor
+# 3D view: renderer, Kitty presenter, circuit scenes, cameras and doctor
 
-The 3D view streams GPU-rendered frames of Monza into Ghostty 1.4+ or kitty.
+The 3D view streams GPU-rendered frames of the selected circuit (Monza or
+COTA from the Time Trial circuit picker) into Ghostty 1.4+ or kitty.
 The same code runs everywhere else in **Textmode**. Both paths drive the same
 fixed 500 Hz simulation and produce the same session input log. Decision
 record: [ADR 0001](adr/0001-kitty-graphics-3d-primary.md); transport and
@@ -78,16 +79,20 @@ session starts (inside the menu's raw-mode terminal guard):
   marker colour. Flap angle eases between Corner Mode and Straight Mode.
   Roughly 2.5k triangles per car. Team liveries come from 10 fictional colour
   sets; the player's car carries a bright yellow marker.
-- **Monza scenery from the track pack** (`scenery.rs`): road ribbon with
+- **Circuit scenery from the track pack** (`scenery.rs`): every mesh is
+  generated from the loaded pack, whichever circuit it is. Road ribbon with
   elevation, white edge lines, checkered start/finish band, sector lines,
   grid marks, red/white kerbs, run-off (asphalt, gravel, grass), pit wall,
   concrete walls, guardrails and tyre barriers with sponsor bands, pit lane
   ribbon with edge lines and 20 painted pit boxes, start gantry with five red
-  lamps, 8 grandstands (stepped tiers, spectator blocks, cantilever roof),
-  pit building with 20 garage bays facing the pit lane, tree clusters, park
-  trees scattered away from the circuit, marshal posts with flags, two big
-  screens, fictional trackside boards and a 96×96-cell terrain skirt with
-  rolling hills and distant ridges.
+  lamps, grandstands (stepped tiers, spectator blocks, cantilever roof), pit
+  building with 20 garage bays facing the pit lane, tree clusters, park trees
+  scattered past the local barriers, marshal posts with flags, big screens,
+  towers (the COTA observation tower), fictional trackside boards and a
+  96×96-cell terrain skirt with rolling hills and distant ridges. The terrain
+  corners near the track are dropped to the lowest road within one grid cell,
+  so the skirt follows COTA's 40 m elevation change and never covers the road
+  at the Turn 1 crest or the hairpins.
 - **Shading** (`render/mod.rs` WGSL): sky gradient with sun glow and cloud
   bands, directional sunlight + hemispheric ambient, 3×3 PCF shadow map,
   a specular/fresnel highlight on car paint, distance fog, and wet mode
@@ -127,12 +132,18 @@ cargo run --release -p cli -- gallery --out docs/screenshots/3d-view
 # optional: --width 960 --height 540 (default 960×540)
 ```
 
-Writes 10 scripted 960×540 PNG frames with no terminal: Monza main straight
-(Chase, T-cam, Cockpit), Variante del Rettifilo, Curva Grande in Straight Mode,
-Parabolica, car close-up in Corner and Straight Mode, a 20-car grid pack with
-the player's car marked, and a Heavy rain variant. Committed samples live in
-[`docs/screenshots/3d-view/`](screenshots/3d-view/). They are visual review
-aids, not pass/fail tests.
+Writes 18 scripted 960×540 PNG frames with no terminal:
+
+- **Monza** (files 01–10): main straight (Chase, T-cam, Cockpit), Variante del
+  Rettifilo, Curva Grande in Straight Mode, Parabolica, car close-up in Corner
+  and Straight Mode, a 20-car grid pack with the player's car marked, and a
+  Heavy rain variant.
+- **COTA** (files 11–18): main straight climb (Chase, T-cam, Cockpit), the
+  Turn 1 hill, the Esses, the T11–12 back straight in Straight Mode, the
+  stadium section with the observation tower, and Turn 20.
+
+Committed samples live in [`docs/screenshots/3d-view/`](screenshots/3d-view/).
+They are visual review aids, not pass/fail tests.
 
 ## Frame measurements in real terminals
 
@@ -190,9 +201,9 @@ is frames presented ÷ wall seconds.
   end to end; only the framing has unit tests. They are best effort.
 - Linux/Vulkan and Windows were not run. Windows starts on Textmode because
   local-media and probe code paths are Unix-gated.
-- Heavy rain, the 20-car pack in motion, and the other four circuits are
+- Heavy rain, the 20-car pack in motion, and the other three circuits are
   represented only in the gallery/offscreen renders; the live session is the
-  Monza Dry Time Trial.
+  Dry Time Trial on Monza or COTA.
 
 ## Diagnostic environment variables
 

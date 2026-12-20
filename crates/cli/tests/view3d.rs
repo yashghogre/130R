@@ -359,6 +359,8 @@ fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
 fn enter_time_trial(session: &mut PtyTerminal) {
     session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
     session.send(b"\r");
+    session.wait_for_screen(&["Time Trial - Circuit", "Monza", "COTA"]);
+    session.send(b"\r");
 }
 
 #[test]

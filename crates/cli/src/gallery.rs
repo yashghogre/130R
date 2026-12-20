@@ -12,9 +12,9 @@ use crate::render::camera::{CameraPose, CameraRig, CarPose};
 use crate::render::car::{CarMesh, CarVisual, INSTANCES_PER_CAR, push_car_instances, team_palette};
 use crate::render::math::Vec3;
 use crate::render::png::encode_png;
-use crate::render::scenery::{build_monza, elevation_at};
+use crate::render::scenery::{build_scenery, elevation_at};
 use crate::render::{FrameParams, Instance, Renderer};
-use crate::session_ui::load_monza;
+use crate::session_ui::{CIRCUITS, load_track};
 
 /// Default gallery frame size: the default 3D view resolution tier.
 pub const DEFAULT_WIDTH: u32 = 960;
@@ -44,7 +44,7 @@ struct Scene<'a> {
     grid_player: Option<usize>,
 }
 
-fn scenes() -> Vec<Scene<'static>> {
+fn monza_scenes() -> Vec<Scene<'static>> {
     vec![
         Scene {
             file: "01-monza-main-straight-chase.png",
@@ -149,6 +149,98 @@ fn scenes() -> Vec<Scene<'static>> {
     ]
 }
 
+fn cota_scenes() -> Vec<Scene<'static>> {
+    vec![
+        Scene {
+            file: "11-cota-main-straight-chase.png",
+            s_m: 140.0,
+            lateral_m: -1.6,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 220.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "12-cota-main-straight-tcam.png",
+            s_m: 140.0,
+            lateral_m: -1.6,
+            camera: Camera::Tcam,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 220.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "13-cota-main-straight-cockpit.png",
+            s_m: 140.0,
+            lateral_m: -1.6,
+            camera: Camera::Cockpit,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 220.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "14-cota-turn-1-hill-chase.png",
+            s_m: 305.0,
+            lateral_m: 2.0,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 96.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "15-cota-esses-chase.png",
+            s_m: 1130.0,
+            lateral_m: 1.5,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 150.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "16-cota-back-straight-chase.png",
+            s_m: 2700.0,
+            lateral_m: -1.2,
+            camera: Camera::Chase,
+            straight_mode: true,
+            wet: false,
+            speed_kmh: 318.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "17-cota-stadium-section-chase.png",
+            s_m: 4035.0,
+            lateral_m: -1.0,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 148.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "18-cota-turn-20-chase.png",
+            s_m: 5018.0,
+            lateral_m: 1.0,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 104.0,
+            grid_player: None,
+        },
+    ]
+}
+
+fn scenes(circuit_key: &str) -> Vec<Scene<'static>> {
+    match circuit_key {
+        "cota" => cota_scenes(),
+        _ => monza_scenes(),
+    }
+}
+
 /// Car pose on the track at station `s_m` and lateral offset `lateral_m`.
 pub fn pose_on_track(track: &TrackGeometry, s_m: f64, lateral_m: f64) -> CarPose {
     let frame = track.frame(s_m);
@@ -219,12 +311,10 @@ fn close_up_camera(pose: &CarPose, aspect: f32) -> CameraPose {
     CameraPose::look_at(eye, target, 36.0f32.to_radians(), aspect)
 }
 
-/// Renders every gallery scene into `out_dir` at `width`×`height`.
+/// Renders every gallery scene for every shipped circuit into `out_dir` at
+/// `width`×`height`.
 pub fn render_gallery(out_dir: &Path, width: u32, height: u32) -> Result<Vec<PathBuf>, String> {
-    let track = load_monza()?;
-    let world = build_monza(&track);
     let car_mesh = CarMesh::build();
-    let mut renderer = Renderer::new(width, height, &world, &car_mesh)?;
     fs::create_dir_all(out_dir).map_err(|err| {
         format!(
             "could not create gallery directory {}: {err}",
@@ -235,50 +325,57 @@ pub fn render_gallery(out_dir: &Path, width: u32, height: u32) -> Result<Vec<Pat
     let aspect = width as f32 / height as f32;
     let mut written = Vec::new();
     let mut pixels: Vec<u8> = Vec::new();
-    for (index, scene) in scenes().into_iter().enumerate() {
-        let (instances, camera, focus) = match scene.grid_player {
-            Some(player_slot) => {
-                let pack = grid_pack(&track, player_slot);
-                let pose = pack_player_pose(&track, player_slot);
-                let rig = CameraRig::new(Camera::Chase);
-                let camera = rig.pose_now(&pose, 0.0, aspect);
-                let mut instances = vec![Instance::default()];
-                for (_, visual, _) in &pack {
-                    push_car_instances(&mut instances, &car_mesh, visual);
+    let mut scene_index = 0usize;
+    for circuit in CIRCUITS {
+        let track = load_track(circuit)?;
+        let world = build_scenery(&track);
+        let mut renderer = Renderer::new(width, height, &world, &car_mesh)?;
+        for scene in scenes(circuit.key) {
+            let (instances, camera, focus) = match scene.grid_player {
+                Some(player_slot) => {
+                    let pack = grid_pack(&track, player_slot);
+                    let pose = pack_player_pose(&track, player_slot);
+                    let rig = CameraRig::new(Camera::Chase);
+                    let camera = rig.pose_now(&pose, 0.0, aspect);
+                    let mut instances = vec![Instance::default()];
+                    for (_, visual, _) in &pack {
+                        push_car_instances(&mut instances, &car_mesh, visual);
+                    }
+                    debug_assert_eq!(instances.len(), 1 + pack.len() * INSTANCES_PER_CAR);
+                    (instances, camera, pose.position)
                 }
-                debug_assert_eq!(instances.len(), 1 + pack.len() * INSTANCES_PER_CAR);
-                (instances, camera, pose.position)
-            }
-            None => {
-                let pose = pose_on_track(&track, scene.s_m, scene.lateral_m);
-                let palette = team_palette(0, true);
-                let visual = visual_from_pose(&pose, palette, scene.straight_mode, 1.15);
-                let mut instances = vec![Instance::default()];
-                push_car_instances(&mut instances, &car_mesh, &visual);
-                let speed_mps = (scene.speed_kmh / 3.6) as f32;
-                let camera = if scene.file.contains("close-up") {
-                    close_up_camera(&pose, aspect)
-                } else {
-                    let rig = CameraRig::new(scene.camera);
-                    rig.pose_now(&pose, speed_mps, aspect)
-                };
-                (instances, camera, pose.position)
-            }
-        };
-        let params = scene_params(
-            &camera,
-            &instances,
-            (instances.len() - 1) / INSTANCES_PER_CAR,
-            focus,
-            scene.wet,
-            index as f32 * 0.5,
-        );
-        renderer.render_sync(&params, &mut pixels)?;
-        let png = encode_png(width, height, &pixels)?;
-        let path = out_dir.join(scene.file);
-        fs::write(&path, png)
-            .map_err(|err| format!("could not write {}: {err}", path.display()))?;
-        written.push(path);
+                None => {
+                    let pose = pose_on_track(&track, scene.s_m, scene.lateral_m);
+                    let palette = team_palette(0, true);
+                    let visual = visual_from_pose(&pose, palette, scene.straight_mode, 1.15);
+                    let mut instances = vec![Instance::default()];
+                    push_car_instances(&mut instances, &car_mesh, &visual);
+                    let speed_mps = (scene.speed_kmh / 3.6) as f32;
+                    let camera = if scene.file.contains("close-up") {
+                        close_up_camera(&pose, aspect)
+                    } else {
+                        let rig = CameraRig::new(scene.camera);
+                        rig.pose_now(&pose, speed_mps, aspect)
+                    };
+                    (instances, camera, pose.position)
+                }
+            };
+            let params = scene_params(
+                &camera,
+                &instances,
+                (instances.len() - 1) / INSTANCES_PER_CAR,
+                focus,
+                scene.wet,
+                scene_index as f32 * 0.5,
+            );
+            renderer.render_sync(&params, &mut pixels)?;
+            let png = encode_png(width, height, &pixels)?;
+            let path = out_dir.join(scene.file);
+            fs::write(&path, png)
+                .map_err(|err| format!("could not write {}: {err}", path.display()))?;
+            written.push(path);
+            scene_index += 1;
+        }
     }
     Ok(written)
 }
@@ -289,7 +386,7 @@ fn pack_player_pose(track: &TrackGeometry, player_slot: usize) -> CarPose {
     pose_on_track(track, slot.s_m, slot.lateral_m)
 }
 
-/// Places all 20 cars on the Monza grid; the player's car uses team 0 and the
+/// Places all 20 cars on the grid; the player's car uses team 0 and the
 /// bright marker colour, the other 19 use the other fictional team liveries.
 fn grid_pack(track: &TrackGeometry, player_slot: usize) -> Vec<(CarPose, CarVisual, usize)> {
     let pack = track.pack();

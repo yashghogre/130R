@@ -21,6 +21,7 @@ pub enum TrackId {
     #[default]
     TestTrack,
     Monza,
+    Cota,
 }
 
 impl TrackId {
@@ -28,6 +29,7 @@ impl TrackId {
         match self {
             TrackId::TestTrack => "test track",
             TrackId::Monza => "monza",
+            TrackId::Cota => "cota",
         }
     }
 
@@ -35,6 +37,7 @@ impl TrackId {
         match self {
             TrackId::TestTrack => 0,
             TrackId::Monza => 1,
+            TrackId::Cota => 2,
         }
     }
 
@@ -42,6 +45,7 @@ impl TrackId {
         match value {
             0 => Some(TrackId::TestTrack),
             1 => Some(TrackId::Monza),
+            2 => Some(TrackId::Cota),
             _ => None,
         }
     }

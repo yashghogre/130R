@@ -14,7 +14,7 @@ use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use crossterm::terminal;
 use engine::AeroMode;
 use engine::input::{ActionState, Bindings};
-use engine::log::{InputLog, TrackId};
+use engine::log::InputLog;
 use engine::profile::Settings;
 use engine::session::{Session, SessionConfig, SessionSnapshot, interpolate_pose};
 use engine::sim::TickAccumulator;
@@ -29,9 +29,9 @@ use crate::render::car::{
     CarMesh, CarVisual, INSTANCES_PER_CAR, WHEEL_RADIUS_M, push_car_instances, team_palette,
 };
 use crate::render::math::Vec3;
-use crate::render::scenery::{build_monza, elevation_at};
+use crate::render::scenery::{build_scenery, elevation_at};
 use crate::render::{FrameParams, Instance, Renderer};
-use crate::session_ui::{self, PauseState, SessionOutcome, View};
+use crate::session_ui::{self, Circuit, PauseState, SessionOutcome, View};
 use crate::textmode::{INK_ACCENT, INK_DIM};
 use crate::tier::{self, AdaptiveResolution};
 use engine::profile::ResolutionTier;
@@ -161,8 +161,9 @@ pub fn run(
     bindings: &Bindings,
     capability: &Capability,
     settings: &Settings,
+    circuit: Circuit,
 ) -> View3dOutcome {
-    match run_inner(track, config, bindings, capability, settings) {
+    match run_inner(track, config, bindings, capability, settings, circuit) {
         Ok(Some((outcome, log))) => View3dOutcome::Finished(outcome, log),
         Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
     }
@@ -174,6 +175,7 @@ fn run_inner(
     bindings: &Bindings,
     capability: &Capability,
     settings: &Settings,
+    circuit: Circuit,
 ) -> Result<Option<(SessionOutcome, InputLog)>, String> {
     // A freshly opened terminal window can report a zero size for a few
     // milliseconds; wait briefly for a usable size before giving up.
@@ -188,7 +190,7 @@ fn run_inner(
     }
 
     crate::debug_log::log("3D view: building scenery mesh");
-    let world = build_monza(track);
+    let world = build_scenery(track);
     let car_mesh = CarMesh::build();
     crate::debug_log::log("3D view: scenery built; creating renderer");
     let initial_dims = tier::dims(settings.resolution_tier);
@@ -205,6 +207,7 @@ fn run_inner(
         config,
         bindings,
         settings,
+        circuit,
         &car_mesh,
         &mut renderer,
         &mut presenter,
@@ -235,6 +238,7 @@ fn run_loop(
     config: SessionConfig,
     bindings: &Bindings,
     settings: &Settings,
+    circuit: Circuit,
     car_mesh: &CarMesh,
     renderer: &mut Renderer,
     presenter: &mut Presenter,
@@ -249,7 +253,7 @@ fn run_loop(
     let mut prev = session.snapshot();
     let mut current = prev;
 
-    let mut view = View::new(track, layout.cols, layout.rows, bindings);
+    let mut view = View::new(track, layout.cols, layout.rows, bindings, circuit.name);
     let hints = view.hints.clone();
     let mut top_rows = layout.top_rows();
     let mut bottom_rows = layout.bottom_rows();
@@ -626,7 +630,7 @@ fn run_loop(
         calibration: config.calibration,
         substeps: config.substeps,
         seed: config.seed,
-        track: TrackId::Monza,
+        track: circuit.track_id,
         actions: actions_log,
     };
     Ok(Some((outcome, log)))
