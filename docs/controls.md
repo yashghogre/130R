@@ -9,10 +9,10 @@ Medium). Quick Race uses the same two schemes and asks for the circuit, scheme,
 Race distance (Short, Standard or Full), AI difficulty (Rookie, Pro, Expert,
 Legend), Weather preset, starting Compound in Dry and grid slot (default last).
 The choices fix the key layout, the assist flags, the tyres and what the 3D
-view and Textmode draw for that session. The Time Trial scheme picker starts
-on **Beginner**; **Advanced** is one Down press away. Every default key is
-rebindable in **Settings → Key bindings**; the Arrow layout keeps the same
-non-driving keys.
+view and Textmode draw for that session. The scheme pickers in Time Trial and
+Quick Race start on **Beginner**; **Advanced** is one selection away. Every
+default key is rebindable in **Settings → Key bindings**; the Arrow layout
+keeps the same non-driving keys.
 The simulation stays deterministic: all of these controls are canonical
 `ActionState` bits logged per tick (`130RLOG4`, four bytes per tick, plus the
 Weather preset and starting Compound in the header). Compounds, Tyre wear and

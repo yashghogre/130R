@@ -2466,7 +2466,7 @@ fn quick_race_setup_lists_and_changes_every_option() {
         "Circuit",
         "Monza",
         "Scheme",
-        "Advanced",
+        "Beginner",
         "Race distance",
         "Short",
         "3 laps",
@@ -2524,12 +2524,12 @@ fn quick_race_setup_lists_and_changes_every_option() {
     session.send(DOWN);
     session.send(LEFT);
     session.wait_for_screen(&["5 of 6 (grid)"]);
-    // Scheme: Advanced -> Beginner (move from row 6 Grid slot to row 1).
+    // Scheme: Beginner -> Advanced (move from row 6 Grid slot to row 1).
     for _ in 0..5 {
         session.send(UP);
     }
-    session.send(LEFT);
-    session.wait_for_screen(&["Beginner", "aids on, full racing line, WASD plus Boost"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Advanced", "aids off, full 2026 controls"]);
 
     // Back to Dry (Heavy rain -> Dry wraps around) brings the dry Compound
     // picker back; Soft can be chosen.
@@ -2563,10 +2563,13 @@ fn quick_race_beginner_textmode_shows_lights_race_hud_and_results() {
         ("130R_RACE_SEED", "130"),
     ]);
     open_quick_race_setup(&mut session);
-    // Scheme row: Advanced -> Beginner so the assisted launch works with W.
+    // The Scheme row defaults to Beginner, so the assisted launch works with W.
     session.send(DOWN);
-    session.send(LEFT);
-    session.wait_for_screen(&["Beginner"]);
+    session.wait_for_screen(&[
+        "Scheme",
+        "Beginner",
+        "aids on, full racing line, WASD plus Boost",
+    ]);
     // Enter starts the race from any row.
     session.send(b"\r");
 
@@ -2811,7 +2814,10 @@ fn quick_race_advanced_reset_shows_penalty_notice_and_results_penalty() {
         ("130R_RACE_SEED", "130"),
     ]);
     open_quick_race_setup(&mut session);
-    // Default scheme is Advanced. Enter starts the race from any row.
+    // Switch the Scheme row from its Beginner default to Advanced. Enter starts the race from any row.
+    session.send(DOWN);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Advanced", "aids off, full 2026 controls"]);
     session.send(b"\r");
 
     // Hold the clutch (S) and half throttle (F) through the start sequence

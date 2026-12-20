@@ -1469,7 +1469,7 @@ fn three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results() {
     env.push(("130R_RACE_SEED", "130"));
     let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
 
-    // Main menu -> Quick Race setup -> start (Advanced scheme by default).
+    // Main menu -> Quick Race setup -> switch the Scheme row to Advanced -> start.
     session.wait_for_screen(&[
         "Player profile: Yash",
         "Time Trial",
@@ -1491,6 +1491,10 @@ fn three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results() {
         "6 of 6 (last)",
         "Enter start race",
     ]);
+    // The Scheme row defaults to Beginner; move down to it and switch to Advanced.
+    session.send(b"\x1b[B");
+    session.send(b"\x1b[C");
+    session.wait_for_screen(&["Advanced", "aids off, full 2026 controls"]);
     session.send(b"\r");
 
     session.wait_for_raw("first race 3D view frame", |raw| {

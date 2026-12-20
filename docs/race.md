@@ -27,7 +27,7 @@ Esc goes back. The Player profile name is shown on the setup, HUD and results.
 | Row | Choices | Default |
 | --- | --- | --- |
 | Circuit | Monza, Buddh, COTA, Suzuka, Monaco | Monza |
-| Scheme | Beginner, Advanced | Advanced |
+| Scheme | Beginner, Advanced | Beginner |
 | Race distance | Short (3 laps), Standard (5 laps), Full (official lap count) | Short |
 | AI difficulty | Rookie, Pro, Expert, Legend | Pro |
 | Weather preset | Dry, Light rain, Heavy rain | Dry |

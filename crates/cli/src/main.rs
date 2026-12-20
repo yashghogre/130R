@@ -142,7 +142,8 @@ impl Default for QuickRaceChoices {
     fn default() -> Self {
         Self {
             track_index: 0,
-            scheme_index: 1,
+            // Beginner is the default; Advanced is one Right press away.
+            scheme_index: 0,
             distance_index: 0,
             difficulty_index: 1,
             weather_index: 0,
