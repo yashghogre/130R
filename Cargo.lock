@@ -226,6 +226,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "one30r-track-author"
+version = "0.1.0"
+dependencies = [
+ "one30r-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "one30r-track-import"
 version = "0.1.0"
 

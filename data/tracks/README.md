@@ -9,7 +9,9 @@ Overpass API.
 This folder is a derivative database of OpenStreetMap data and is kept separate
 from the game code (MIT OR Apache-2.0). Keep the attribution and ODbL terms
 with any copy or redistribution of these files. Official Formula 1 / FIA maps
-and satellite imagery were not used.
+and satellite imagery were not used, traced or consulted. The TUM racetrack
+database (LGPL-3.0) was not used; any future pack that uses it must credit the
+licence and attribution in its `provenance` block.
 
 ## Drafts
 
@@ -26,3 +28,153 @@ Regenerate from the repository root:
 ```sh
 cargo run -p one30r-track-import
 ```
+
+## Production packs
+
+`*.json` directly in this folder (currently `monza.json`) are shipped track
+packs (`130r.track-pack/1`). They are loaded and validated through the public
+library API (`one30r_core::track::TrackPack::load`), and the CI test
+`every_shipped_track_pack_passes_validation` in
+`crates/one30r-core/tests/track.rs` validates every shipped pack.
+
+`monza.json` is generated from the reviewed draft plus curated Monza metadata
+by the developer-only authoring tool. The tool validates the pack with the
+public validator before writing it:
+
+```sh
+cargo run -p one30r-track-author
+```
+
+The command reads `data/tracks/drafts/monza.json` and overwrites
+`data/tracks/monza.json`; pass `--draft <path>` / `--out <path>` to use other
+paths. The committed file is the reviewed output and is tracked data.
+
+### Schema (`130r.track-pack/1`)
+
+All lengths are metres, angles are degrees, speeds are km/h and time is
+seconds. Top-level fields:
+
+- `format`: `"130r.track-pack/1"`.
+- `circuit`, `name`, `official_length_m`: circuit id, display name and the
+  official lap length the validator measures against (Monza 5793.0 m).
+- `provenance`: source, source URL, query, OSM snapshot timestamp, `license`
+  (ODbL 1.0) and `attribution`, flags
+  `official_f1_fia_maps_or_satellite_imagery_used` (must be false) and
+  `tum_racetrack_database_used` (if true, `tum_license` and `tum_attribution`
+  are required), importer and authoring tool versions, the draft path it was
+  built from, and `field_sources`: a map from section name to whether that
+  section is sourced or estimated.
+- `geometry`: units and axes (`x` east, `z` north, `y` up), direction of
+  travel (`clockwise` / `counter_clockwise`), winding signed area, projection
+  origin latitude and longitude, the lateral-offset convention and notes.
+- `centerline`: `closed` flag, spline name, `length_m`, and `points` as
+  `[x, z]` pairs. The closing segment from the last point back to the first
+  is implicit; every segment (including closing) must be 2–5 m long.
+- `start_finish`: station `s_m` (0), `x`, `z`, and `heading_deg`.
+- `sectors`: exactly three contiguous sectors numbered 1, 2, 3 tiling
+  `[0, length_m]`; sectors 2 and 3 begin at the sector boundaries.
+- `corners`: named corner complexes with `turns` label (`T1-2`, `T3`, …),
+  public corner name, and entry/apex/exit stations.
+- `width_profile`: `source` and `anchors` (`s_m`, `left_m`, `right_m`),
+  interpolated linearly and wrapping from the last anchor back to the first.
+  The track-limit boundary is the centreline offset by this profile.
+- `elevation_profile`: `source`, `published_range_m`, and `anchors`
+  (`s_m`, `y_m`) starting at 0 and closing at the lap length with the same
+  height; the anchor range must match `published_range_m` within 0.5 m.
+- `grid_slots`: 20 slots (`slot` 1–20, `s_m`, `lateral_m`, `x`, `z`), slot 1
+  closest to the start/finish line, stations decreasing with slot number.
+- `pit_lane`: `entry_s_m`, `exit_s_m`, `speed_limit_kmh`, `side`,
+  `lane_offset_m` (centre of the pit lane on that side, beyond the track
+  edge), `path` (`[x, z]` points from entry to exit) and `boxes` (20 boxes
+  with `slot`, `s_m`, `x`, `z`). If `exit_s_m < entry_s_m` the pit lane
+  wraps past the start/finish line.
+- `straight_mode_zones`: named station intervals (`name`, `start_s_m`,
+  `end_s_m`), listed in ascending start order and non-overlapping. An
+  interval with `end_s_m < start_s_m` wraps across the start/finish line
+  (used by Monza's `start_finish` zone).
+- `overtake`: `detection_s_m`/`detection_x`/`detection_z` and
+  `activation_s_m`/`activation_x`/`activation_z` for Overtake Mode.
+- `kerbs`: kerb strips (`corner`, `start_s_m`, `end_s_m`, `side`, `width_m`);
+  ordered and non-overlapping per side.
+- `run_off`: run-off areas (`corner`, `start_s_m`, `end_s_m`, `side`,
+  `surface` = `asphalt`/`gravel`/`grass`, `width_m`); ordered and
+  non-overlapping per side.
+- `barriers`: segments (`name`, `start_s_m`, `end_s_m`, `side`, `offset_m`,
+  `kind` = `pit_wall`/`concrete_wall`/`guardrail`/`tyre_barrier`). Barriers
+  on each side cover `[0, length_m]` in order without gaps or overlaps, and
+  sit outside the track edge.
+- `track_limit_boundary`: `definition`, `left` and `right` world points, one
+  per centreline point, equal to the centreline offset by `width_profile`.
+- `racing_line`: `method`, `source`, `lateral_margin_m`, `offset_m` and
+  `speed_kmh` (one value per centreline point), and `speed_model` with the
+  acceleration limits and `estimated_lap_time_s` it was derived from.
+  Offsets keep `|d|` inside the track width minus `lateral_margin_m`, and the
+  lap time recomputed from the offsets and speeds must match
+  `estimated_lap_time_s` within 0.5 s.
+- `scenery_anchors`: 3D-view anchors (`kind`, `label`, `s_m`, `lateral_m`,
+  `x`, `z`); all kinds except `start_gantry` sit off the track surface.
+- `features`: `bridges` and `tunnels` spans (`name`, `start_s_m`, `end_s_m`,
+  `clearance_m`); both empty for Monza.
+
+### Geometry and direction conventions
+
+- `x` is east metres, `z` is north metres, `y` is elevation up metres. This
+  was confirmed against the draft projection (`x_axis: east`, `z_axis:
+  north`) and the Monza draft start direction (heading about 83.6° from east
+  towards north, i.e. north-northeast up the main straight).
+- `s` is arc length in metres from the start/finish line at the first
+  centreline point `(0, 0)`, wrapping at the lap length.
+- A lateral offset `d` is positive to the left of the direction of travel
+  and negative to the right. The left normal is `(-tangent_z, tangent_x)`.
+- Monza runs clockwise seen from above: the signed area in the `x-z` plane is
+  negative (about −970,221 m²), and the validator rejects a pack whose
+  declared direction disagrees with the winding of its centreline.
+- `heading_deg` is measured from `+x` (east) towards `+z` (north).
+
+### Validation
+
+`TrackPack::validate` collects every problem it finds and the loader reports
+them joined together. It rejects:
+
+- unclosed centrelines (`closed: false`, a closing segment outside 2–5 m, or
+  a spacing jump between consecutive points);
+- lap lengths outside ±1 % of `official_length_m` (0.5 % is the tighter
+  design target; Monza is +0.068 %) and a stored `length_m` that does not
+  match the points;
+- missing metadata: absent JSON fields, empty sections, wrong counts (grid
+  slots, pit boxes, sectors), empty or short arrays, missing attribution or
+  field sources;
+- unordered or overlapping zones: Straight Mode zones (including across the
+  start/finish wrap), sectors, corners, kerbs, run-off, barriers and bridge
+  or tunnel spans;
+- inconsistent geometry: direction and axes, start/finish position and
+  heading, width profile, elevation range, grid/Pit/Overtake/scenery
+  coordinates against the centreline, track-limit boundary, racing-line
+  corridor and lap time, barriers clearing the track edge, and pit-lane
+  offset, boxes and path.
+
+### Monza pack: sourced versus estimated
+
+Sourced values are marked `sourced` or `OpenStreetMap` in
+`provenance.field_sources`; everything hand-authored or computed is marked
+`estimated`:
+
+- **Sourced**: centreline geometry and OSM provenance (OpenStreetMap relation
+  284565 via Overpass, snapshot `2026-12-17T08:39:16Z`, ODbL 1.0, ©
+  OpenStreetMap contributors); start/finish node 1828499259; the four 2026
+  Straight Mode zones (start/finish, T3–4, T7–8, T10–11) and the Overtake
+  Mode placement (detection just before Turn 11 entry, activation on Turn 11
+  exit) from 2026 Italian Grand Prix track-map reporting; the 80 km/h
+  pit-lane limit from the 2026 pit-lane rule.
+- **Estimated (hand-authored in `crates/one30r-track-author/src/monza.rs`)**:
+  track widths, elevation anchors (spanning the published ~12.8 m change, not
+  surveyed), sector boundaries, corner stations, 20 grid slots, pit entry,
+  exit, lane path and 20 boxes, kerb and run-off placement and widths,
+  barrier offsets and kinds, scenery anchors, and the station boundaries of
+  the zones and Overtake points.
+- **Estimated (computed)**: track-limit boundary (centreline offset by the
+  width profile); racing line (minimum-curvature elastic band clamped to the
+  track width minus 0.6 m); speed profile (steady-state corner limit from
+  the line curvature with assumed 35 m/s² lateral, 30 m/s² braking and
+  11 m/s² acceleration limits, 340 km/h top speed). The model is a baseline
+  for the AI, not measured telemetry.

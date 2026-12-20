@@ -1,0 +1,2056 @@
+//! Production track pack: data model, loader and validator.
+//!
+//! A track pack is one JSON document (`130r.track-pack/1`) with provenance, a
+//! closed centreline in local metres, and the metadata the simulation, rules,
+//! AI and 3D view need. Every section states its source in
+//! `provenance.field_sources`: OpenStreetMap data is ODbL 1.0, anything
+//! hand-authored or derived is marked as estimated.
+//!
+//! Geometry conventions: `x` is east metres, `z` is north metres and `y` is
+//! elevation up metres. A lateral offset `d` is positive to the left of the
+//! direction of travel (left normal = `(-tangent_z, tangent_x)`) and negative
+//! to the right. `s` is arc length in metres from the start/finish line
+//! (`s = 0` at the first centreline point) and wraps at the lap length.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde::Serialize;
+
+/// Schema identifier written to and understood by this build.
+pub const TRACK_PACK_FORMAT: &str = "130r.track-pack/1";
+/// Hard lap-length tolerance against the official figure, in percent.
+pub const LENGTH_TOLERANCE_PCT: f64 = 1.0;
+/// Tighter design target for lap length, in percent.
+pub const LENGTH_TARGET_PCT: f64 = 0.5;
+/// Allowed centreline point spacing, in metres (spec: 2–5 m).
+pub const MIN_SPACING_M: f64 = 2.0;
+/// Allowed centreline point spacing, in metres (spec: 2–5 m).
+pub const MAX_SPACING_M: f64 = 5.0;
+/// Smallest allowed track half-width anchor value, in metres.
+pub const MIN_HALF_WIDTH_M: f64 = 2.0;
+/// Largest allowed track half-width anchor value, in metres.
+pub const MAX_HALF_WIDTH_M: f64 = 25.0;
+/// Number of grid slots every pack ships.
+pub const GRID_SLOT_COUNT: usize = 20;
+/// Number of pit boxes every pack ships.
+pub const PIT_BOX_COUNT: usize = 20;
+/// Number of timing sectors every pack ships.
+pub const SECTOR_COUNT: usize = 3;
+/// Allowed difference between the elevation profile range and the published
+/// range, in metres.
+pub const ELEVATION_RANGE_TOLERANCE_M: f64 = 0.5;
+/// Minimum lateral clearance between a grid slot and the track edge, in metres.
+pub const GRID_EDGE_MARGIN_M: f64 = 0.5;
+/// Minimum clearance between the pit lane centre and the track edge, in metres.
+pub const PIT_LANE_EDGE_MARGIN_M: f64 = 1.0;
+/// Minimum clearance between a barrier and the track edge, in metres.
+pub const BARRIER_EDGE_MARGIN_M: f64 = 0.25;
+
+impl fmt::Display for Side {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Anything that stops a track pack from loading.
+#[derive(Debug)]
+pub enum TrackError {
+    Io { path: PathBuf, source: io::Error },
+    Invalid { path: PathBuf, message: String },
+}
+
+impl fmt::Display for TrackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TrackError::Io { path, source } => write!(
+                f,
+                "could not read the track pack at {}: {source}",
+                path.display()
+            ),
+            TrackError::Invalid { path, message } => write!(
+                f,
+                "the track pack at {} is not valid: {message}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TrackError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            TrackError::Io { source, .. } => Some(source),
+            TrackError::Invalid { .. } => None,
+        }
+    }
+}
+
+/// One shipped circuit (`130r.track-pack/1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackPack {
+    pub format: String,
+    pub circuit: String,
+    pub name: String,
+    pub official_length_m: f64,
+    pub provenance: Provenance,
+    pub geometry: Geometry,
+    pub centerline: Centerline,
+    pub start_finish: StartFinish,
+    pub sectors: Vec<Sector>,
+    pub corners: Vec<Corner>,
+    pub width_profile: WidthProfile,
+    pub elevation_profile: ElevationProfile,
+    pub grid_slots: Vec<GridSlot>,
+    pub pit_lane: PitLane,
+    pub straight_mode_zones: Vec<Zone>,
+    pub overtake: Overtake,
+    pub kerbs: Vec<Kerb>,
+    pub run_off: Vec<RunOff>,
+    pub barriers: Vec<Barrier>,
+    pub track_limit_boundary: TrackLimitBoundary,
+    pub racing_line: RacingLine,
+    pub scenery_anchors: Vec<SceneryAnchor>,
+    pub features: Features,
+}
+
+/// Provenance, licences and per-section source labels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Provenance {
+    pub source: String,
+    pub source_url: String,
+    pub queried_via: String,
+    pub osm_base_timestamp: String,
+    pub license: String,
+    pub license_url: String,
+    pub attribution: String,
+    pub official_f1_fia_maps_or_satellite_imagery_used: bool,
+    pub tum_racetrack_database_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tum_license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tum_attribution: Option<String>,
+    pub importer: String,
+    pub authoring_tool: String,
+    pub draft: String,
+    pub field_sources: BTreeMap<String, String>,
+}
+
+/// Direction the cars travel around the closed centreline seen from above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    #[serde(rename = "clockwise")]
+    Clockwise,
+    #[serde(rename = "counter_clockwise")]
+    CounterClockwise,
+}
+
+impl Direction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Direction::Clockwise => "clockwise",
+            Direction::CounterClockwise => "counter-clockwise",
+        }
+    }
+}
+
+/// Coordinate frame and direction notes for the local metre grid.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Geometry {
+    pub units: String,
+    pub x_axis: String,
+    pub z_axis: String,
+    pub y_axis: String,
+    pub direction_of_travel: Direction,
+    pub signed_area_m2: f64,
+    pub origin_lat_deg: f64,
+    pub origin_lon_deg: f64,
+    pub lateral_convention: String,
+    pub notes: Vec<String>,
+}
+
+/// Closed centreline resampled every 2–5 m; the closing segment from the last
+/// point back to the first is implicit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Centerline {
+    pub closed: bool,
+    pub spline: String,
+    pub length_m: f64,
+    pub points: Vec<[f64; 2]>,
+}
+
+/// Start/finish line at `s = 0`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartFinish {
+    pub s_m: f64,
+    pub x: f64,
+    pub z: f64,
+    /// Direction of travel in degrees measured from `+x` (east) towards `+z`
+    /// (north).
+    pub heading_deg: f64,
+}
+
+/// One of the three timing sectors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sector {
+    pub sector: u8,
+    pub start_s_m: f64,
+    pub end_s_m: f64,
+}
+
+/// Named corner complex with entry, apex and exit stations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Corner {
+    pub turns: String,
+    pub name: String,
+    pub entry_s_m: f64,
+    pub apex_s_m: f64,
+    pub exit_s_m: f64,
+}
+
+/// Track half-widths at stations along the lap; linear between anchors and
+/// wrapping from the last anchor back to the first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WidthProfile {
+    pub source: String,
+    pub anchors: Vec<WidthAnchor>,
+}
+
+/// Left and right track half-widths at one station.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WidthAnchor {
+    pub s_m: f64,
+    pub left_m: f64,
+    pub right_m: f64,
+}
+
+/// Elevation anchors along the lap; the first and last anchors close the loop.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElevationProfile {
+    pub source: String,
+    /// Published elevation change of the circuit, in metres.
+    pub published_range_m: f64,
+    pub anchors: Vec<ElevationAnchor>,
+}
+
+/// Elevation above the local reference plane at one station.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElevationAnchor {
+    pub s_m: f64,
+    pub y_m: f64,
+}
+
+/// One grid slot; slot 1 is pole position, closest to the start/finish line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GridSlot {
+    pub slot: u8,
+    pub s_m: f64,
+    pub lateral_m: f64,
+    pub x: f64,
+    pub z: f64,
+}
+
+/// Pit lane geometry, speed limit and boxes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PitLane {
+    /// Station where the pit lane leaves the track.
+    pub entry_s_m: f64,
+    /// Station where the pit lane rejoins the track. When this is smaller than
+    /// `entry_s_m` the lane wraps past the start/finish line.
+    pub exit_s_m: f64,
+    pub speed_limit_kmh: f64,
+    pub side: Side,
+    /// Lateral offset of the pit lane centre from the centreline, on `side`.
+    pub lane_offset_m: f64,
+    pub path: Vec<[f64; 2]>,
+    pub boxes: Vec<PitBox>,
+}
+
+/// One pit box on the pit lane centre.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PitBox {
+    pub slot: u8,
+    pub s_m: f64,
+    pub x: f64,
+    pub z: f64,
+}
+
+/// Side of the track relative to the direction of travel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    #[serde(rename = "left")]
+    Left,
+    #[serde(rename = "right")]
+    Right,
+}
+
+impl Side {
+    pub fn label(self) -> &'static str {
+        match self {
+            Side::Left => "left",
+            Side::Right => "right",
+        }
+    }
+}
+
+/// A station interval on the lap; `end_s_m < start_s_m` means it wraps across
+/// the start/finish line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Zone {
+    pub name: String,
+    pub start_s_m: f64,
+    pub end_s_m: f64,
+}
+
+/// Overtake Mode detection and activation stations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Overtake {
+    pub detection_s_m: f64,
+    pub detection_x: f64,
+    pub detection_z: f64,
+    pub activation_s_m: f64,
+    pub activation_x: f64,
+    pub activation_z: f64,
+}
+
+/// Kerb strip beside the track.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Kerb {
+    pub corner: String,
+    pub start_s_m: f64,
+    pub end_s_m: f64,
+    pub side: Side,
+    pub width_m: f64,
+}
+
+/// Surface of a run-off area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOffSurface {
+    #[serde(rename = "asphalt")]
+    Asphalt,
+    #[serde(rename = "gravel")]
+    Gravel,
+    #[serde(rename = "grass")]
+    Grass,
+}
+
+/// Run-off area beyond the track edge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunOff {
+    pub corner: String,
+    pub start_s_m: f64,
+    pub end_s_m: f64,
+    pub side: Side,
+    pub surface: RunOffSurface,
+    pub width_m: f64,
+}
+
+/// Kind of barrier or wall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarrierKind {
+    #[serde(rename = "pit_wall")]
+    PitWall,
+    #[serde(rename = "concrete_wall")]
+    ConcreteWall,
+    #[serde(rename = "guardrail")]
+    Guardrail,
+    #[serde(rename = "tyre_barrier")]
+    TyreBarrier,
+}
+
+/// Barrier segment; `offset_m` is measured from the centreline outward on
+/// `side`. Barriers on each side cover the whole lap without gaps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Barrier {
+    pub name: String,
+    pub start_s_m: f64,
+    pub end_s_m: f64,
+    pub side: Side,
+    pub offset_m: f64,
+    pub kind: BarrierKind,
+}
+
+/// Track-limit boundary: the left and right track edges, one world point per
+/// centreline point, derived from the centreline and the width profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackLimitBoundary {
+    pub definition: String,
+    pub left: Vec<[f64; 2]>,
+    pub right: Vec<[f64; 2]>,
+}
+
+/// Racing line and target speed profile, one value per centreline point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RacingLine {
+    pub method: String,
+    pub source: String,
+    /// Clearance kept between the racing line and the track edge, in metres.
+    pub lateral_margin_m: f64,
+    pub offset_m: Vec<f64>,
+    pub speed_kmh: Vec<f64>,
+    pub speed_model: SpeedModel,
+}
+
+/// Assumed limits used to derive the speed profile (estimated, not measured).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeedModel {
+    pub max_lateral_accel_mps2: f64,
+    pub max_braking_decel_mps2: f64,
+    pub max_accel_mps2: f64,
+    pub top_speed_kmh: f64,
+    pub estimated_lap_time_s: f64,
+}
+
+/// Kind of scenery anchor for the 3D view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneryKind {
+    #[serde(rename = "grandstand")]
+    Grandstand,
+    #[serde(rename = "pit_building")]
+    PitBuilding,
+    #[serde(rename = "start_gantry")]
+    StartGantry,
+    #[serde(rename = "tree_cluster")]
+    TreeCluster,
+    #[serde(rename = "marshal_post")]
+    MarshalPost,
+    #[serde(rename = "big_screen")]
+    BigScreen,
+}
+
+/// Scenery object placed by station and signed lateral offset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneryAnchor {
+    pub kind: SceneryKind,
+    pub label: String,
+    pub s_m: f64,
+    pub lateral_m: f64,
+    pub x: f64,
+    pub z: f64,
+}
+
+/// Bridge and tunnel spans; Monza has none, Suzuka and Monaco use these.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Features {
+    pub bridges: Vec<FeatureSpan>,
+    pub tunnels: Vec<FeatureSpan>,
+}
+
+/// One bridge or tunnel on the lap.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeatureSpan {
+    pub name: String,
+    pub start_s_m: f64,
+    pub end_s_m: f64,
+    pub clearance_m: f64,
+}
+
+/// Arc-length frame at one centreline station.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    pub s_m: f64,
+    pub x: f64,
+    pub z: f64,
+    pub tangent_x: f64,
+    pub tangent_z: f64,
+    pub left_x: f64,
+    pub left_z: f64,
+}
+
+/// Arc-length parameterisation of a closed centreline. Point `i` sits at
+/// cumulative distance `s_m`; the last point connects back to the first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CenterlineSamples {
+    frames: Vec<Frame>,
+    length_m: f64,
+}
+
+fn finite_pair(point: [f64; 2]) -> bool {
+    point[0].is_finite() && point[1].is_finite()
+}
+
+/// Twice the signed area enclosed by the centreline in the `x-z` plane with
+/// `x` east and `z` north; negative means clockwise.
+fn signed_area_m2(points: &[[f64; 2]]) -> f64 {
+    let count = points.len();
+    let mut sum = 0.0;
+    for (index, a) in points.iter().enumerate() {
+        let b = points[(index + 1) % count];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    sum / 2.0
+}
+
+impl CenterlineSamples {
+    /// Samples tangents by central difference and accumulates arc length.
+    pub fn new(centerline: &Centerline) -> Self {
+        let points = &centerline.points;
+        let count = points.len();
+        if count == 0 {
+            return Self {
+                frames: Vec::new(),
+                length_m: 0.0,
+            };
+        }
+        let mut cumulative = Vec::with_capacity(count);
+        let mut total = 0.0;
+        for index in 0..count {
+            cumulative.push(total);
+            let next = points[(index + 1) % count];
+            total += (next[0] - points[index][0]).hypot(next[1] - points[index][1]);
+        }
+        let mut frames = Vec::with_capacity(count);
+        for index in 0..count {
+            let previous = points[(index + count - 1) % count];
+            let next = points[(index + 1) % count];
+            let dx = next[0] - previous[0];
+            let dz = next[1] - previous[1];
+            let norm = dx.hypot(dz);
+            let (tangent_x, tangent_z) = if norm > 0.0 {
+                (dx / norm, dz / norm)
+            } else {
+                (1.0, 0.0)
+            };
+            frames.push(Frame {
+                s_m: cumulative[index],
+                x: points[index][0],
+                z: points[index][1],
+                tangent_x,
+                tangent_z,
+                left_x: -tangent_z,
+                left_z: tangent_x,
+            });
+        }
+        Self {
+            frames,
+            length_m: total,
+        }
+    }
+
+    pub fn frames(&self) -> &[Frame] {
+        &self.frames
+    }
+
+    pub fn length_m(&self) -> f64 {
+        self.length_m
+    }
+
+    /// Interpolated frame at arc length `s_m`; wraps into `[0, length)`.
+    pub fn at_s(&self, s_m: f64) -> Frame {
+        if self.frames.is_empty() {
+            return Frame {
+                s_m: 0.0,
+                x: 0.0,
+                z: 0.0,
+                tangent_x: 1.0,
+                tangent_z: 0.0,
+                left_x: 0.0,
+                left_z: 1.0,
+            };
+        }
+        if self.length_m <= 0.0 {
+            return self.frames[0];
+        }
+        let s = s_m.rem_euclid(self.length_m);
+        let count = self.frames.len();
+        let next_index = self.frames.partition_point(|frame| frame.s_m <= s);
+        if next_index == 0 {
+            return self.frames[0];
+        }
+        let index = next_index - 1;
+        let next = (index + 1) % count;
+        let start = self.frames[index];
+        let end = self.frames[next];
+        let end_s = if next == 0 {
+            end.s_m + self.length_m
+        } else {
+            end.s_m
+        };
+        let span = end_s - start.s_m;
+        let t = if span > 0.0 {
+            ((s - start.s_m) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let tangent_x = start.tangent_x + (end.tangent_x - start.tangent_x) * t;
+        let tangent_z = start.tangent_z + (end.tangent_z - start.tangent_z) * t;
+        let norm = tangent_x.hypot(tangent_z);
+        let (tangent_x, tangent_z) = if norm > 0.0 {
+            (tangent_x / norm, tangent_z / norm)
+        } else {
+            (start.tangent_x, start.tangent_z)
+        };
+        Frame {
+            s_m: s,
+            x: start.x + (end.x - start.x) * t,
+            z: start.z + (end.z - start.z) * t,
+            tangent_x,
+            tangent_z,
+            left_x: -tangent_z,
+            left_z: tangent_x,
+        }
+    }
+}
+
+impl WidthProfile {
+    /// Left and right half-widths at `s_m`, interpolated linearly between
+    /// anchors and wrapping from the last anchor back to the first.
+    pub fn sample(&self, s_m: f64, length_m: f64) -> (f64, f64) {
+        let count = self.anchors.len();
+        if count == 0 || length_m <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let s = s_m.rem_euclid(length_m);
+        let next_index = self.anchors.partition_point(|anchor| anchor.s_m <= s);
+        let (start, end, start_shift, end_shift) = if next_index == 0 {
+            (&self.anchors[count - 1], &self.anchors[0], -length_m, 0.0)
+        } else if next_index == count {
+            (&self.anchors[count - 1], &self.anchors[0], 0.0, length_m)
+        } else {
+            (
+                &self.anchors[next_index - 1],
+                &self.anchors[next_index],
+                0.0,
+                0.0,
+            )
+        };
+        let start_s = start.s_m + start_shift;
+        let end_s = end.s_m + end_shift;
+        let span = end_s - start_s;
+        let t = if span > 0.0 {
+            ((s - start_s) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (
+            start.left_m + (end.left_m - start.left_m) * t,
+            start.right_m + (end.right_m - start.right_m) * t,
+        )
+    }
+}
+
+impl ElevationProfile {
+    /// Highest minus lowest elevation anchor, in metres.
+    pub fn range_m(&self) -> f64 {
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        for anchor in &self.anchors {
+            low = low.min(anchor.y_m);
+            high = high.max(anchor.y_m);
+        }
+        if low.is_finite() && high.is_finite() {
+            high - low
+        } else {
+            0.0
+        }
+    }
+}
+
+impl TrackPack {
+    /// Loads, parses and validates a track pack from `path`.
+    pub fn load(path: &Path) -> Result<Self, TrackError> {
+        let bytes = fs::read(path).map_err(|source| TrackError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let pack: TrackPack =
+            serde_json::from_slice(&bytes).map_err(|err| TrackError::Invalid {
+                path: path.to_path_buf(),
+                message: err.to_string(),
+            })?;
+        if let Err(problems) = pack.validate() {
+            return Err(TrackError::Invalid {
+                path: path.to_path_buf(),
+                message: problems.join("; "),
+            });
+        }
+        Ok(pack)
+    }
+
+    /// Checks every invariant and returns all problems found, or `Ok(())`.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut problems = Vec::new();
+        self.validate_header_and_provenance(&mut problems);
+        self.validate_geometry(&mut problems);
+        let samples = self.validate_centerline(&mut problems);
+        let Some(samples) = samples else {
+            return if problems.is_empty() {
+                Ok(())
+            } else {
+                Err(problems)
+            };
+        };
+        let length_m = samples.length_m();
+        self.validate_width_profile(length_m, &mut problems);
+        self.validate_elevation_profile(length_m, &mut problems);
+        self.validate_start_finish(&samples, &mut problems);
+        self.validate_sectors(length_m, &mut problems);
+        self.validate_corners(length_m, &mut problems);
+        self.validate_grid_slots(&samples, &mut problems);
+        self.validate_pit_lane(&samples, &mut problems);
+        self.validate_straight_mode_zones(length_m, &mut problems);
+        self.validate_overtake(&samples, &mut problems);
+        self.validate_kerbs(length_m, &mut problems);
+        self.validate_run_off(length_m, &mut problems);
+        self.validate_barriers(&samples, &mut problems);
+        self.validate_track_limit_boundary(&samples, &mut problems);
+        self.validate_racing_line(&samples, &mut problems);
+        self.validate_scenery(&samples, &mut problems);
+        self.validate_features(length_m, &mut problems);
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems)
+        }
+    }
+
+    fn validate_header_and_provenance(&self, problems: &mut Vec<String>) {
+        if self.format != TRACK_PACK_FORMAT {
+            problems.push(format!(
+                "unsupported track pack format `{}`, expected `{TRACK_PACK_FORMAT}`",
+                self.format
+            ));
+        }
+        if self.circuit.trim().is_empty() {
+            problems.push("missing metadata: circuit is empty".to_string());
+        }
+        if self.name.trim().is_empty() {
+            problems.push("missing metadata: name is empty".to_string());
+        }
+        if !self.official_length_m.is_finite() || self.official_length_m <= 0.0 {
+            problems.push(format!(
+                "missing metadata: official_length_m {:.2} must be a positive length",
+                self.official_length_m
+            ));
+        }
+        let p = &self.provenance;
+        if p.source.trim().is_empty()
+            || p.source_url.trim().is_empty()
+            || p.queried_via.trim().is_empty()
+            || p.osm_base_timestamp.trim().is_empty()
+            || p.importer.trim().is_empty()
+            || p.authoring_tool.trim().is_empty()
+            || p.draft.trim().is_empty()
+        {
+            problems.push(
+                "missing metadata: provenance source, query, timestamp, importer, authoring_tool or draft is empty"
+                    .to_string(),
+            );
+        }
+        if p.license.trim().is_empty() || !p.license.contains("ODbL") {
+            problems.push(format!(
+                "provenance licence `{}` must name ODbL for OpenStreetMap data",
+                p.license
+            ));
+        }
+        if p.license_url.trim().is_empty() {
+            problems.push("missing metadata: provenance license_url is empty".to_string());
+        }
+        if p.attribution.trim().is_empty() || !p.attribution.contains("OpenStreetMap") {
+            problems.push(
+                "provenance attribution is missing the OpenStreetMap credit (\"© OpenStreetMap contributors\")"
+                    .to_string(),
+            );
+        }
+        if p.official_f1_fia_maps_or_satellite_imagery_used {
+            problems.push(
+                "provenance says official F1/FIA maps or satellite imagery were used; they are not allowed"
+                    .to_string(),
+            );
+        }
+        if p.tum_racetrack_database_used {
+            let license_ok = p
+                .tum_license
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty());
+            let attribution_ok = p
+                .tum_attribution
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty());
+            if !license_ok || !attribution_ok {
+                problems.push(
+                    "provenance uses the TUM racetrack database but is missing the LGPL-3.0 licence or attribution"
+                        .to_string(),
+                );
+            }
+        }
+        if p.field_sources.is_empty() {
+            problems.push("missing metadata: provenance.field_sources is empty".to_string());
+        }
+        for (key, value) in &p.field_sources {
+            if value.trim().is_empty() {
+                problems.push(format!("provenance.field_sources[{key}] is empty"));
+            }
+        }
+    }
+
+    fn validate_geometry(&self, problems: &mut Vec<String>) {
+        let g = &self.geometry;
+        if g.units != "metres" {
+            problems.push(format!(
+                "geometry.units is `{}`, expected `metres`",
+                g.units
+            ));
+        }
+        if g.x_axis != "east" {
+            problems.push(format!(
+                "geometry.x_axis is `{}`, expected `east`",
+                g.x_axis
+            ));
+        }
+        if g.z_axis != "north" {
+            problems.push(format!(
+                "geometry.z_axis is `{}`, expected `north`",
+                g.z_axis
+            ));
+        }
+        if g.y_axis != "up" {
+            problems.push(format!("geometry.y_axis is `{}`, expected `up`", g.y_axis));
+        }
+        if g.lateral_convention.trim().is_empty() {
+            problems.push("missing metadata: geometry.lateral_convention is empty".to_string());
+        }
+        if g.notes.is_empty() || g.notes.iter().any(|note| note.trim().is_empty()) {
+            problems.push("missing metadata: geometry.notes is empty".to_string());
+        }
+        if !g.origin_lat_deg.is_finite() || !(-90.0..=90.0).contains(&g.origin_lat_deg) {
+            problems.push(format!(
+                "geometry.origin_lat_deg {:.4} is not a valid latitude",
+                g.origin_lat_deg
+            ));
+        }
+        if !g.origin_lon_deg.is_finite() || !(-180.0..=180.0).contains(&g.origin_lon_deg) {
+            problems.push(format!(
+                "geometry.origin_lon_deg {:.4} is not a valid longitude",
+                g.origin_lon_deg
+            ));
+        }
+    }
+
+    fn validate_centerline(&self, problems: &mut Vec<String>) -> Option<CenterlineSamples> {
+        let c = &self.centerline;
+        let mut usable = true;
+        if !c.closed {
+            problems.push("centerline is not closed: `closed` is false".to_string());
+            usable = false;
+        }
+        if c.spline.trim().is_empty() {
+            problems.push("missing metadata: centerline.spline is empty".to_string());
+        }
+        let count = c.points.len();
+        if count < 3 {
+            problems.push(format!(
+                "centerline needs at least 3 points to form a closed loop, found {count}"
+            ));
+            return None;
+        }
+        if !c.points.iter().all(|&point| finite_pair(point)) {
+            problems.push("centerline contains a non-finite coordinate".to_string());
+            return None;
+        }
+        for index in 0..count {
+            let a = c.points[index];
+            let b = c.points[(index + 1) % count];
+            let spacing = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let allowed = (MIN_SPACING_M..=MAX_SPACING_M).contains(&spacing);
+            if index + 1 == count {
+                if !allowed {
+                    problems.push(format!(
+                        "centerline is not closed: the closing segment from the last point back to the first is {spacing:.2} m, outside the allowed {MIN_SPACING_M:.1}–{MAX_SPACING_M:.1} m spacing"
+                    ));
+                    usable = false;
+                }
+            } else if !allowed {
+                problems.push(format!(
+                    "centerline spacing between points {index} and {} is {spacing:.2} m, outside the allowed {MIN_SPACING_M:.1}–{MAX_SPACING_M:.1} m",
+                    index + 1
+                ));
+                usable = false;
+            }
+        }
+        if !usable {
+            return None;
+        }
+        let samples = CenterlineSamples::new(c);
+        let length_m = samples.length_m();
+        if !c.length_m.is_finite() || (c.length_m - length_m).abs() > 0.1 {
+            problems.push(format!(
+                "centerline length_m {:.2} does not match the point geometry ({length_m:.2} m)",
+                c.length_m
+            ));
+        }
+        if self.official_length_m.is_finite() && self.official_length_m > 0.0 {
+            let delta_pct = (length_m - self.official_length_m) / self.official_length_m * 100.0;
+            if delta_pct.abs() > LENGTH_TOLERANCE_PCT {
+                problems.push(format!(
+                    "lap length {length_m:.2} m is {delta_pct:+.3} % from the official {:.1} m, outside tolerance (±{LENGTH_TOLERANCE_PCT:.1} %)",
+                    self.official_length_m
+                ));
+            }
+        }
+        let area = signed_area_m2(&c.points);
+        let actual_direction = if area < 0.0 {
+            Direction::Clockwise
+        } else {
+            Direction::CounterClockwise
+        };
+        if self.geometry.direction_of_travel != actual_direction {
+            problems.push(format!(
+                "geometry.direction_of_travel is {} but the centerline winds {} in the x-z plane (x east, z north)",
+                self.geometry.direction_of_travel.label(),
+                actual_direction.label()
+            ));
+        }
+        if !self.geometry.signed_area_m2.is_finite()
+            || (self.geometry.signed_area_m2 - area).abs() > 1.0
+        {
+            problems.push(format!(
+                "geometry.signed_area_m2 {:.1} does not match the centerline ({area:.1} m²)",
+                self.geometry.signed_area_m2
+            ));
+        }
+        Some(samples)
+    }
+
+    fn validate_width_profile(&self, length_m: f64, problems: &mut Vec<String>) {
+        let profile = &self.width_profile;
+        if profile.source.trim().is_empty() {
+            problems.push("missing metadata: width_profile.source is empty".to_string());
+        }
+        if profile.anchors.is_empty() {
+            problems.push("missing metadata: width_profile.anchors is empty".to_string());
+            return;
+        }
+        if profile.anchors[0].s_m.abs() > 1e-6 {
+            problems.push(format!(
+                "width_profile must start at s = 0 m, found {:.2} m",
+                profile.anchors[0].s_m
+            ));
+        }
+        let mut previous_s = f64::NEG_INFINITY;
+        for (index, anchor) in profile.anchors.iter().enumerate() {
+            if !anchor.s_m.is_finite() || !anchor.left_m.is_finite() || !anchor.right_m.is_finite()
+            {
+                problems.push(format!(
+                    "width_profile anchor {index} has a non-finite value"
+                ));
+                continue;
+            }
+            if anchor.s_m < 0.0 || anchor.s_m >= length_m {
+                problems.push(format!(
+                    "width_profile anchor {index} at s = {:.2} m is outside the lap [0, {length_m:.2})",
+                    anchor.s_m
+                ));
+            }
+            if anchor.s_m <= previous_s {
+                problems.push(format!(
+                    "width_profile anchors are not ordered: anchor {index} at s = {:.2} m follows s = {previous_s:.2} m",
+                    anchor.s_m
+                ));
+            }
+            previous_s = anchor.s_m;
+            if !(MIN_HALF_WIDTH_M..=MAX_HALF_WIDTH_M).contains(&anchor.left_m) {
+                problems.push(format!(
+                    "width_profile anchor {index} left_m {:.2} is outside {MIN_HALF_WIDTH_M:.1}–{MAX_HALF_WIDTH_M:.1} m",
+                    anchor.left_m
+                ));
+            }
+            if !(MIN_HALF_WIDTH_M..=MAX_HALF_WIDTH_M).contains(&anchor.right_m) {
+                problems.push(format!(
+                    "width_profile anchor {index} right_m {:.2} is outside {MIN_HALF_WIDTH_M:.1}–{MAX_HALF_WIDTH_M:.1} m",
+                    anchor.right_m
+                ));
+            }
+        }
+    }
+
+    fn validate_elevation_profile(&self, length_m: f64, problems: &mut Vec<String>) {
+        let profile = &self.elevation_profile;
+        if profile.source.trim().is_empty() {
+            problems.push("missing metadata: elevation_profile.source is empty".to_string());
+        }
+        if profile.anchors.len() < 2 {
+            problems.push(
+                "missing metadata: elevation_profile.anchors needs at least 2 anchors".to_string(),
+            );
+            return;
+        }
+        if !profile.published_range_m.is_finite() || profile.published_range_m <= 0.0 {
+            problems.push(format!(
+                "elevation_profile.published_range_m {:.2} must be a positive length",
+                profile.published_range_m
+            ));
+        }
+        if profile.anchors[0].s_m.abs() > 0.01 {
+            problems.push(format!(
+                "elevation_profile must start at s = 0 m, found {:.2} m",
+                profile.anchors[0].s_m
+            ));
+        }
+        let last = &profile.anchors[profile.anchors.len() - 1];
+        if (last.s_m - length_m).abs() > 0.05 {
+            problems.push(format!(
+                "elevation_profile must end at the lap length {length_m:.2} m, found {:.2} m",
+                last.s_m
+            ));
+        }
+        let mut previous_s = f64::NEG_INFINITY;
+        let mut finite_heights = true;
+        for (index, anchor) in profile.anchors.iter().enumerate() {
+            if !anchor.s_m.is_finite() || !anchor.y_m.is_finite() {
+                problems.push(format!(
+                    "elevation_profile anchor {index} has a non-finite value"
+                ));
+                finite_heights = false;
+                continue;
+            }
+            if anchor.s_m <= previous_s {
+                problems.push(format!(
+                    "elevation_profile anchors are not ordered: anchor {index} at s = {:.2} m follows s = {previous_s:.2} m",
+                    anchor.s_m
+                ));
+            }
+            previous_s = anchor.s_m;
+        }
+        if !finite_heights {
+            return;
+        }
+        let first = &profile.anchors[0];
+        if (first.y_m - last.y_m).abs() > 0.01 {
+            problems.push(format!(
+                "elevation_profile is not closed: start y {:.2} m differs from end y {:.2} m",
+                first.y_m, last.y_m
+            ));
+        }
+        let range_m = profile.range_m();
+        if profile.published_range_m.is_finite()
+            && profile.published_range_m > 0.0
+            && (range_m - profile.published_range_m).abs() > ELEVATION_RANGE_TOLERANCE_M
+        {
+            problems.push(format!(
+                "elevation range {range_m:.2} m does not match the published range {:.2} m (tolerance ±{ELEVATION_RANGE_TOLERANCE_M:.1} m)",
+                profile.published_range_m
+            ));
+        }
+    }
+
+    fn validate_start_finish(&self, samples: &CenterlineSamples, problems: &mut Vec<String>) {
+        let start = &self.start_finish;
+        if !start.s_m.is_finite() || start.s_m.abs() > 1e-6 {
+            problems.push(format!(
+                "start_finish.s_m {:.2} must be 0 (the first centreline point is the start/finish line)",
+                start.s_m
+            ));
+        }
+        let Some(first) = samples.frames().first() else {
+            return;
+        };
+        if (start.x - first.x).abs() > 0.01 || (start.z - first.z).abs() > 0.01 {
+            problems.push(format!(
+                "start_finish ({:.2}, {:.2}) does not match the first centreline point ({:.2}, {:.2})",
+                start.x, start.z, first.x, first.z
+            ));
+        }
+        if !start.x.is_finite() || !start.z.is_finite() || !start.heading_deg.is_finite() {
+            problems.push("start_finish has a non-finite value".to_string());
+            return;
+        }
+        let expected_heading = first.tangent_z.atan2(first.tangent_x).to_degrees();
+        let heading_diff =
+            ((start.heading_deg - expected_heading + 180.0).rem_euclid(360.0) - 180.0).abs();
+        if heading_diff > 0.5 {
+            problems.push(format!(
+                "start_finish.heading_deg {:.2} does not match the centreline direction {expected_heading:.2}°",
+                start.heading_deg
+            ));
+        }
+    }
+
+    fn validate_sectors(&self, length_m: f64, problems: &mut Vec<String>) {
+        if self.sectors.len() != SECTOR_COUNT {
+            problems.push(format!(
+                "missing metadata: sectors must contain {SECTOR_COUNT} sectors, found {}",
+                self.sectors.len()
+            ));
+            return;
+        }
+        for (index, sector) in self.sectors.iter().enumerate() {
+            if sector.sector as usize != index + 1 {
+                problems.push(format!(
+                    "sectors are not ordered: entry {} is numbered sector {}",
+                    index + 1,
+                    sector.sector
+                ));
+            }
+            if !sector.start_s_m.is_finite()
+                || !sector.end_s_m.is_finite()
+                || sector.start_s_m < 0.0
+                || sector.end_s_m > length_m + 0.01
+                || sector.end_s_m <= sector.start_s_m
+            {
+                problems.push(format!(
+                    "sector {} has an invalid interval {:.2}–{:.2} m (lap length {length_m:.2} m)",
+                    sector.sector, sector.start_s_m, sector.end_s_m
+                ));
+            }
+            if index == 0 && sector.start_s_m.abs() > 0.01 {
+                problems.push(format!(
+                    "sectors must start at s = 0 m, found {:.2} m",
+                    sector.start_s_m
+                ));
+            }
+            if index > 0 {
+                let previous = &self.sectors[index - 1];
+                if (sector.start_s_m - previous.end_s_m).abs() > 0.01 {
+                    problems.push(format!(
+                        "sectors are not contiguous: sector {} starts at {:.2} m but sector {} ends at {:.2} m",
+                        sector.sector, sector.start_s_m, previous.sector, previous.end_s_m
+                    ));
+                }
+            }
+        }
+        let last = &self.sectors[SECTOR_COUNT - 1];
+        if (last.end_s_m - length_m).abs() > 0.01 {
+            problems.push(format!(
+                "sectors do not cover the lap: sector {} ends at {:.2} m, lap length is {length_m:.2} m",
+                last.sector, last.end_s_m
+            ));
+        }
+    }
+
+    fn validate_corners(&self, length_m: f64, problems: &mut Vec<String>) {
+        if self.corners.is_empty() {
+            problems.push("missing metadata: corners is empty".to_string());
+            return;
+        }
+        let mut previous_exit: Option<(String, f64)> = None;
+        for corner in &self.corners {
+            if corner.turns.trim().is_empty() || corner.name.trim().is_empty() {
+                problems.push(format!(
+                    "corner `{}` `{}` is missing its turn label or name",
+                    corner.turns, corner.name
+                ));
+            }
+            let valid = corner.entry_s_m.is_finite()
+                && corner.apex_s_m.is_finite()
+                && corner.exit_s_m.is_finite()
+                && corner.entry_s_m >= 0.0
+                && corner.entry_s_m < corner.apex_s_m
+                && corner.apex_s_m < corner.exit_s_m
+                && corner.exit_s_m <= length_m + 0.01;
+            if !valid {
+                problems.push(format!(
+                    "corner {} ({}) needs 0 <= entry < apex < exit <= lap length {length_m:.2} m, found {:.1}/{:.1}/{:.1} m",
+                    corner.turns, corner.name, corner.entry_s_m, corner.apex_s_m, corner.exit_s_m
+                ));
+                continue;
+            }
+            if let Some((previous_turns, previous_exit_s)) = &previous_exit
+                && corner.entry_s_m < previous_exit_s - 0.01
+            {
+                problems.push(format!(
+                    "corners are not ordered: {} starts at {:.1} m before {previous_turns} ends at {previous_exit_s:.1} m",
+                    corner.turns, corner.entry_s_m
+                ));
+            }
+            previous_exit = Some((corner.turns.clone(), corner.exit_s_m));
+        }
+    }
+
+    fn validate_grid_slots(&self, samples: &CenterlineSamples, problems: &mut Vec<String>) {
+        if self.grid_slots.len() != GRID_SLOT_COUNT {
+            problems.push(format!(
+                "missing metadata: grid_slots must contain {GRID_SLOT_COUNT} slots, found {}",
+                self.grid_slots.len()
+            ));
+        }
+        let length_m = samples.length_m();
+        let mut previous_s = f64::INFINITY;
+        for (index, slot) in self.grid_slots.iter().enumerate() {
+            if slot.slot as usize != index + 1 {
+                problems.push(format!(
+                    "grid slots are not ordered: expected slot {} at position {}, found slot {}",
+                    index + 1,
+                    index,
+                    slot.slot
+                ));
+            }
+            if !slot.s_m.is_finite()
+                || !slot.lateral_m.is_finite()
+                || !slot.x.is_finite()
+                || !slot.z.is_finite()
+            {
+                problems.push(format!("grid slot {} has a non-finite value", slot.slot));
+                continue;
+            }
+            if slot.s_m <= 0.0 || slot.s_m >= length_m {
+                problems.push(format!(
+                    "grid slot {} at s = {:.2} m is outside the lap",
+                    slot.slot, slot.s_m
+                ));
+                continue;
+            }
+            if slot.s_m >= previous_s {
+                problems.push(format!(
+                    "grid slots are not ordered: slot {} at s = {:.2} m is not behind slot {} at s = {:.2} m",
+                    slot.slot,
+                    slot.s_m,
+                    index,
+                    previous_s
+                ));
+            }
+            previous_s = slot.s_m;
+            let (left_width, right_width) = self.width_profile.sample(slot.s_m, length_m);
+            if slot.lateral_m > left_width - GRID_EDGE_MARGIN_M
+                || slot.lateral_m < -(right_width - GRID_EDGE_MARGIN_M)
+            {
+                problems.push(format!(
+                    "grid slot {} at lateral {:.2} m is outside the track width minus {GRID_EDGE_MARGIN_M:.1} m (left {left_width:.2} m, right {right_width:.2} m)",
+                    slot.slot, slot.lateral_m
+                ));
+            }
+            let frame = samples.at_s(slot.s_m);
+            let expected_x = frame.x + frame.left_x * slot.lateral_m;
+            let expected_z = frame.z + frame.left_z * slot.lateral_m;
+            if (slot.x - expected_x).abs() > 0.05 || (slot.z - expected_z).abs() > 0.05 {
+                problems.push(format!(
+                    "grid slot {} at ({:.2}, {:.2}) does not match the centreline frame ({expected_x:.2}, {expected_z:.2})",
+                    slot.slot, slot.x, slot.z
+                ));
+            }
+        }
+    }
+
+    fn validate_pit_lane(&self, samples: &CenterlineSamples, problems: &mut Vec<String>) {
+        let pit = &self.pit_lane;
+        let length_m = samples.length_m();
+        if !pit.speed_limit_kmh.is_finite()
+            || pit.speed_limit_kmh <= 0.0
+            || pit.speed_limit_kmh > 120.0
+        {
+            problems.push(format!(
+                "pit_lane.speed_limit_kmh {:.1} is outside 1–120 km/h",
+                pit.speed_limit_kmh
+            ));
+        }
+        if !pit.lane_offset_m.is_finite() || pit.lane_offset_m <= 0.0 {
+            problems.push(format!(
+                "pit_lane.lane_offset_m {:.2} must be a positive offset on {:?}",
+                pit.lane_offset_m, pit.side
+            ));
+        }
+        if pit.path.len() < 8 {
+            problems.push(format!(
+                "missing metadata: pit_lane.path needs at least 8 points, found {}",
+                pit.path.len()
+            ));
+        } else {
+            let mut path_ok = true;
+            for (index, point) in pit.path.iter().enumerate() {
+                if !finite_pair(*point) {
+                    problems.push(format!("pit_lane.path point {index} is not finite"));
+                    path_ok = false;
+                    break;
+                }
+                let next = (index + 1) % pit.path.len();
+                let step = (pit.path[next][0] - point[0]).hypot(pit.path[next][1] - point[1]);
+                if index + 1 < pit.path.len() && step > 40.0 {
+                    problems.push(format!(
+                        "pit_lane.path step {index} is {step:.2} m long (maximum 40 m for a 10 m station step)"
+                    ));
+                    path_ok = false;
+                    break;
+                }
+            }
+            if path_ok && pit.lane_offset_m.is_finite() && pit.lane_offset_m > 0.0 {
+                let first = pit.path[0];
+                let last = pit.path[pit.path.len() - 1];
+                let (first_s, first_lateral) = nearest_lateral(samples, first);
+                let (last_s, last_lateral) = nearest_lateral(samples, last);
+                if first_lateral.abs()
+                    > width_on_side(&self.width_profile, first_s, length_m, pit.side) + 0.5
+                {
+                    problems.push(format!(
+                        "pit_lane.path must start on the track at entry, found lateral {first_lateral:.2} m at s = {first_s:.1} m"
+                    ));
+                }
+                if last_lateral.abs()
+                    > width_on_side(&self.width_profile, last_s, length_m, pit.side) + 0.5
+                {
+                    problems.push(format!(
+                        "pit_lane.path must rejoin the track at exit, found lateral {last_lateral:.2} m at s = {last_s:.1} m"
+                    ));
+                }
+                let mut max_signed = f64::NEG_INFINITY;
+                for point in &pit.path {
+                    let (_, lateral) = nearest_lateral(samples, *point);
+                    let signed = match pit.side {
+                        Side::Left => lateral,
+                        Side::Right => -lateral,
+                    };
+                    max_signed = max_signed.max(signed);
+                }
+                if max_signed < pit.lane_offset_m - 1.0 {
+                    problems.push(format!(
+                        "pit_lane.path reaches only {max_signed:.2} m on the {} side, short of the pit lane offset {:.2} m",
+                        pit.side, pit.lane_offset_m
+                    ));
+                }
+                if max_signed > pit.lane_offset_m + 5.0 {
+                    problems.push(format!(
+                        "pit_lane.path strays to {max_signed:.2} m on the {} side, beyond the pit lane offset {:.2} m",
+                        pit.side, pit.lane_offset_m
+                    ));
+                }
+            }
+        }
+        if pit.boxes.len() != PIT_BOX_COUNT {
+            problems.push(format!(
+                "missing metadata: pit_lane.boxes must contain {PIT_BOX_COUNT} boxes, found {}",
+                pit.boxes.len()
+            ));
+        }
+        let entry_ok =
+            pit.entry_s_m.is_finite() && pit.entry_s_m >= 0.0 && pit.entry_s_m < length_m;
+        let exit_ok = pit.exit_s_m.is_finite() && pit.exit_s_m >= 0.0 && pit.exit_s_m < length_m;
+        if !entry_ok || !exit_ok {
+            problems.push(format!(
+                "pit_lane entry_s_m {:.2} and exit_s_m {:.2} must both lie in [0, {length_m:.2})",
+                pit.entry_s_m, pit.exit_s_m
+            ));
+            return;
+        }
+        if (pit.entry_s_m - pit.exit_s_m).abs() < 1e-6 {
+            problems.push("pit_lane entry and exit are the same station".to_string());
+            return;
+        }
+        let end_unwrapped = if pit.exit_s_m <= pit.entry_s_m {
+            pit.exit_s_m + length_m
+        } else {
+            pit.exit_s_m
+        };
+        if pit.lane_offset_m.is_finite() && pit.lane_offset_m > 0.0 && entry_ok && exit_ok {
+            let mut max_width = f64::NEG_INFINITY;
+            let mut check_at = |s_m: f64| {
+                max_width =
+                    max_width.max(width_on_side(&self.width_profile, s_m, length_m, pit.side));
+            };
+            check_at(pit.entry_s_m);
+            check_at(pit.exit_s_m);
+            check_at(0.0);
+            for anchor in &self.width_profile.anchors {
+                let inside = if pit.exit_s_m <= pit.entry_s_m {
+                    anchor.s_m >= pit.entry_s_m || anchor.s_m <= pit.exit_s_m
+                } else {
+                    anchor.s_m >= pit.entry_s_m && anchor.s_m <= pit.exit_s_m
+                };
+                if inside {
+                    check_at(anchor.s_m);
+                }
+            }
+            if max_width.is_finite() && pit.lane_offset_m < max_width + PIT_LANE_EDGE_MARGIN_M {
+                problems.push(format!(
+                    "pit_lane.lane_offset_m {:.2} m does not clear the {} track edge along the pit lane (half-width up to {max_width:.2} m; needs at least {:.2} m)",
+                    pit.lane_offset_m,
+                    pit.side,
+                    max_width + PIT_LANE_EDGE_MARGIN_M
+                ));
+            }
+        }
+        let signed_lane = match pit.side {
+            Side::Left => pit.lane_offset_m,
+            Side::Right => -pit.lane_offset_m,
+        };
+        let mut previous = pit.entry_s_m;
+        for (index, pit_box) in pit.boxes.iter().enumerate() {
+            if pit_box.slot as usize != index + 1 {
+                problems.push(format!(
+                    "pit boxes are not ordered: expected box {} at position {}, found box {}",
+                    index + 1,
+                    index,
+                    pit_box.slot
+                ));
+            }
+            if !pit_box.s_m.is_finite() || !pit_box.x.is_finite() || !pit_box.z.is_finite() {
+                problems.push(format!("pit box {} has a non-finite value", pit_box.slot));
+                continue;
+            }
+            let unwrapped = if pit.exit_s_m <= pit.entry_s_m && pit_box.s_m < pit.exit_s_m {
+                pit_box.s_m + length_m
+            } else {
+                pit_box.s_m
+            };
+            if unwrapped <= pit.entry_s_m || unwrapped >= end_unwrapped {
+                problems.push(format!(
+                    "pit box {} at s = {:.2} m is outside the pit lane span {:.2}–{:.2} m",
+                    pit_box.slot, pit_box.s_m, pit.entry_s_m, end_unwrapped
+                ));
+                continue;
+            }
+            if unwrapped <= previous {
+                problems.push(format!(
+                    "pit boxes are not ordered: box {} at s = {:.2} m does not follow box start {previous:.2} m",
+                    pit_box.slot, pit_box.s_m
+                ));
+            }
+            previous = unwrapped;
+            let frame = samples.at_s(pit_box.s_m);
+            let expected_x = frame.x + frame.left_x * signed_lane;
+            let expected_z = frame.z + frame.left_z * signed_lane;
+            if (pit_box.x - expected_x).abs() > 0.05 || (pit_box.z - expected_z).abs() > 0.05 {
+                problems.push(format!(
+                    "pit box {} at ({:.2}, {:.2}) does not sit on the pit lane centre ({expected_x:.2}, {expected_z:.2})",
+                    pit_box.slot, pit_box.x, pit_box.z
+                ));
+            }
+        }
+    }
+
+    fn validate_straight_mode_zones(&self, length_m: f64, problems: &mut Vec<String>) {
+        if self.straight_mode_zones.is_empty() {
+            problems.push("missing metadata: straight_mode_zones is empty".to_string());
+            return;
+        }
+        let mut previous: Option<(&str, f64)> = None;
+        for zone in &self.straight_mode_zones {
+            if zone.name.trim().is_empty() {
+                problems.push("straight_mode_zones contains a zone with no name".to_string());
+            }
+            let valid = zone.start_s_m.is_finite()
+                && zone.end_s_m.is_finite()
+                && zone.start_s_m >= 0.0
+                && zone.start_s_m < length_m
+                && zone.end_s_m >= 0.0
+                && zone.end_s_m < length_m
+                && zone.start_s_m != zone.end_s_m;
+            if !valid {
+                problems.push(format!(
+                    "straight_mode_zones zone `{}` has an invalid interval {:.2}–{:.2} m (lap length {length_m:.2} m)",
+                    zone.name, zone.start_s_m, zone.end_s_m
+                ));
+                continue;
+            }
+            if let Some((previous_name, previous_start)) = previous
+                && zone.start_s_m < previous_start
+            {
+                problems.push(format!(
+                    "straight_mode_zones are not ordered: `{}` (start {:.1} m) comes after `{previous_name}` (start {previous_start:.1} m) but starts earlier",
+                    zone.name, zone.start_s_m
+                ));
+            }
+            previous = Some((&zone.name, zone.start_s_m));
+        }
+        for (index, a) in self.straight_mode_zones.iter().enumerate() {
+            for b in self.straight_mode_zones.iter().skip(index + 1) {
+                if let Some((overlap_start, overlap_end)) = overlap_on_lap(a, b, length_m) {
+                    problems.push(format!(
+                        "straight_mode_zones overlap: `{}` and `{}` both cover s = {overlap_start:.1}–{overlap_end:.1} m",
+                        a.name, b.name
+                    ));
+                }
+            }
+        }
+    }
+
+    fn validate_overtake(&self, samples: &CenterlineSamples, problems: &mut Vec<String>) {
+        let length_m = samples.length_m();
+        let overtake = &self.overtake;
+        let valid = |s_m: f64, x: f64, z: f64| {
+            s_m.is_finite() && x.is_finite() && z.is_finite() && s_m >= 0.0 && s_m < length_m
+        };
+        if !valid(
+            overtake.detection_s_m,
+            overtake.detection_x,
+            overtake.detection_z,
+        ) {
+            problems.push(format!(
+                "overtake detection point ({:.2}, {:.2}) at s = {:.2} m is invalid or outside the lap",
+                overtake.detection_x, overtake.detection_z, overtake.detection_s_m
+            ));
+        } else {
+            let frame = samples.at_s(overtake.detection_s_m);
+            if (overtake.detection_x - frame.x).abs() > 0.05
+                || (overtake.detection_z - frame.z).abs() > 0.05
+            {
+                problems.push(format!(
+                    "overtake detection point ({:.2}, {:.2}) does not match the centreline at s = {:.2} m",
+                    overtake.detection_x, overtake.detection_z, overtake.detection_s_m
+                ));
+            }
+        }
+        if !valid(
+            overtake.activation_s_m,
+            overtake.activation_x,
+            overtake.activation_z,
+        ) {
+            problems.push(format!(
+                "overtake activation point ({:.2}, {:.2}) at s = {:.2} m is invalid or outside the lap",
+                overtake.activation_x, overtake.activation_z, overtake.activation_s_m
+            ));
+        } else {
+            let frame = samples.at_s(overtake.activation_s_m);
+            if (overtake.activation_x - frame.x).abs() > 0.05
+                || (overtake.activation_z - frame.z).abs() > 0.05
+            {
+                problems.push(format!(
+                    "overtake activation point ({:.2}, {:.2}) does not match the centreline at s = {:.2} m",
+                    overtake.activation_x, overtake.activation_z, overtake.activation_s_m
+                ));
+            }
+        }
+        if overtake.detection_s_m.is_finite()
+            && overtake.activation_s_m.is_finite()
+            && (overtake.detection_s_m - overtake.activation_s_m).abs() < 1e-6
+        {
+            problems
+                .push("overtake detection and activation points are the same station".to_string());
+        }
+    }
+
+    fn validate_kerbs(&self, length_m: f64, problems: &mut Vec<String>) {
+        if self.kerbs.is_empty() {
+            problems.push("missing metadata: kerbs is empty".to_string());
+            return;
+        }
+        for kerb in &self.kerbs {
+            if kerb.corner.trim().is_empty() {
+                problems.push("kerbs contains a kerb with no corner label".to_string());
+            }
+            if !kerb.width_m.is_finite() || !(0.3..=3.0).contains(&kerb.width_m) {
+                problems.push(format!(
+                    "kerb at `{}` has width {:.2} m, outside 0.3–3.0 m",
+                    kerb.corner, kerb.width_m
+                ));
+            }
+        }
+        for side in [Side::Left, Side::Right] {
+            let spans: Vec<(&str, f64, f64)> = self
+                .kerbs
+                .iter()
+                .filter(|kerb| kerb.side == side)
+                .map(|kerb| (kerb.corner.as_str(), kerb.start_s_m, kerb.end_s_m))
+                .collect();
+            validate_ordered_spans("kerbs", side, &spans, length_m, problems);
+        }
+    }
+
+    fn validate_run_off(&self, length_m: f64, problems: &mut Vec<String>) {
+        if self.run_off.is_empty() {
+            problems.push("missing metadata: run_off is empty".to_string());
+            return;
+        }
+        for area in &self.run_off {
+            if area.corner.trim().is_empty() {
+                problems.push("run_off contains an area with no corner label".to_string());
+            }
+            if !area.width_m.is_finite() || !(2.0..=80.0).contains(&area.width_m) {
+                problems.push(format!(
+                    "run-off at `{}` has width {:.2} m, outside 2–80 m",
+                    area.corner, area.width_m
+                ));
+            }
+        }
+        for side in [Side::Left, Side::Right] {
+            let spans: Vec<(&str, f64, f64)> = self
+                .run_off
+                .iter()
+                .filter(|area| area.side == side)
+                .map(|area| (area.corner.as_str(), area.start_s_m, area.end_s_m))
+                .collect();
+            validate_ordered_spans("run_off", side, &spans, length_m, problems);
+        }
+    }
+
+    fn validate_barriers(&self, samples: &CenterlineSamples, problems: &mut Vec<String>) {
+        if self.barriers.is_empty() {
+            problems.push("missing metadata: barriers is empty".to_string());
+            return;
+        }
+        let length_m = samples.length_m();
+        for side in [Side::Left, Side::Right] {
+            let side_label = side.label();
+            let list: Vec<&Barrier> = self
+                .barriers
+                .iter()
+                .filter(|barrier| barrier.side == side)
+                .collect();
+            if list.is_empty() {
+                problems.push(format!(
+                    "missing metadata: barriers on the {side_label} side are missing"
+                ));
+                continue;
+            }
+            for (index, barrier) in list.iter().enumerate() {
+                if barrier.name.trim().is_empty() {
+                    problems.push(format!(
+                        "barriers on {side_label} contain an unnamed barrier"
+                    ));
+                }
+                let valid = barrier.start_s_m.is_finite()
+                    && barrier.end_s_m.is_finite()
+                    && barrier.start_s_m >= 0.0
+                    && barrier.end_s_m <= length_m + 0.01
+                    && barrier.end_s_m > barrier.start_s_m;
+                if !valid {
+                    problems.push(format!(
+                        "barrier `{}` on {side_label} has an invalid interval {:.2}–{:.2} m (lap length {length_m:.2} m)",
+                        barrier.name, barrier.start_s_m, barrier.end_s_m
+                    ));
+                    continue;
+                }
+                if index == 0 {
+                    if barrier.start_s_m.abs() > 0.01 {
+                        problems.push(format!(
+                            "barriers on {side_label} have a gap at the start: `{}` starts at {:.2} m instead of 0 m",
+                            barrier.name, barrier.start_s_m
+                        ));
+                    }
+                } else {
+                    let previous = list[index - 1];
+                    if barrier.start_s_m < previous.start_s_m - 0.01 {
+                        problems.push(format!(
+                            "barriers on {side_label} are not ordered: `{}` (start {:.2} m) comes after `{}` (start {:.2} m)",
+                            barrier.name, barrier.start_s_m, previous.name, previous.start_s_m
+                        ));
+                    } else if barrier.start_s_m < previous.end_s_m - 0.01 {
+                        problems.push(format!(
+                            "barriers on {side_label} overlap: `{}` starts at {:.2} m before `{}` ends at {:.2} m",
+                            barrier.name, barrier.start_s_m, previous.name, previous.end_s_m
+                        ));
+                    } else if barrier.start_s_m > previous.end_s_m + 0.01 {
+                        problems.push(format!(
+                            "barriers on {side_label} have a gap: `{}` starts at {:.2} m but `{}` ends at {:.2} m",
+                            barrier.name, barrier.start_s_m, previous.name, previous.end_s_m
+                        ));
+                    }
+                }
+                if index + 1 == list.len() && (barrier.end_s_m - length_m).abs() > 0.01 {
+                    problems.push(format!(
+                        "barriers on {side_label} end at {:.2} m instead of the lap length {length_m:.2} m",
+                        barrier.end_s_m
+                    ));
+                }
+                if !barrier.offset_m.is_finite()
+                    || barrier.offset_m <= 0.0
+                    || barrier.offset_m > 100.0
+                {
+                    problems.push(format!(
+                        "barrier `{}` on {side_label} has an invalid offset {:.2} m",
+                        barrier.name, barrier.offset_m
+                    ));
+                } else {
+                    let max_width = max_width_between(
+                        &self.width_profile,
+                        barrier.start_s_m,
+                        barrier.end_s_m,
+                        side,
+                        length_m,
+                    );
+                    if barrier.offset_m < max_width + BARRIER_EDGE_MARGIN_M {
+                        problems.push(format!(
+                            "barrier `{}` on {side_label} at offset {:.2} m does not clear the track edge (half-width up to {max_width:.2} m; needs at least {:.2} m)",
+                            barrier.name,
+                            barrier.offset_m,
+                            max_width + BARRIER_EDGE_MARGIN_M
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn validate_track_limit_boundary(
+        &self,
+        samples: &CenterlineSamples,
+        problems: &mut Vec<String>,
+    ) {
+        let boundary = &self.track_limit_boundary;
+        if boundary.definition.trim().is_empty() {
+            problems.push("missing metadata: track_limit_boundary.definition is empty".to_string());
+        }
+        let count = samples.frames().len();
+        let length_m = samples.length_m();
+        if boundary.left.len() != count || boundary.right.len() != count {
+            problems.push(format!(
+                "track_limit_boundary must have one left and one right point per centreline point ({count}), found {} left and {} right",
+                boundary.left.len(),
+                boundary.right.len()
+            ));
+            return;
+        }
+        let mut left_bad = 0;
+        let mut left_first = String::new();
+        let mut right_bad = 0;
+        let mut right_first = String::new();
+        for (index, frame) in samples.frames().iter().enumerate() {
+            let (left_width, right_width) = self.width_profile.sample(frame.s_m, length_m);
+            let expected_left = [
+                frame.x + frame.left_x * left_width,
+                frame.z + frame.left_z * left_width,
+            ];
+            let expected_right = [
+                frame.x - frame.left_x * right_width,
+                frame.z - frame.left_z * right_width,
+            ];
+            let left_point = boundary.left[index];
+            let right_point = boundary.right[index];
+            if !finite_pair(left_point)
+                || (left_point[0] - expected_left[0]).abs() > 0.05
+                || (left_point[1] - expected_left[1]).abs() > 0.05
+            {
+                left_bad += 1;
+                if left_first.is_empty() {
+                    left_first = format!(
+                        "first at index {index}: found ({:.2}, {:.2}), expected ({:.2}, {:.2})",
+                        left_point[0], left_point[1], expected_left[0], expected_left[1]
+                    );
+                }
+            }
+            if !finite_pair(right_point)
+                || (right_point[0] - expected_right[0]).abs() > 0.05
+                || (right_point[1] - expected_right[1]).abs() > 0.05
+            {
+                right_bad += 1;
+                if right_first.is_empty() {
+                    right_first = format!(
+                        "first at index {index}: found ({:.2}, {:.2}), expected ({:.2}, {:.2})",
+                        right_point[0], right_point[1], expected_right[0], expected_right[1]
+                    );
+                }
+            }
+        }
+        if left_bad > 0 {
+            problems.push(format!(
+                "track_limit_boundary left side differs from the centreline offset by width_profile at {left_bad} points ({left_first})"
+            ));
+        }
+        if right_bad > 0 {
+            problems.push(format!(
+                "track_limit_boundary right side differs from the centreline offset by width_profile at {right_bad} points ({right_first})"
+            ));
+        }
+    }
+
+    fn validate_racing_line(&self, samples: &CenterlineSamples, problems: &mut Vec<String>) {
+        let line = &self.racing_line;
+        let length_m = samples.length_m();
+        if line.method.trim().is_empty() {
+            problems.push("missing metadata: racing_line.method is empty".to_string());
+        }
+        if line.source.trim().is_empty() {
+            problems.push("missing metadata: racing_line.source is empty".to_string());
+        }
+        let count = samples.frames().len();
+        if !line.lateral_margin_m.is_finite() || !(0.1..=5.0).contains(&line.lateral_margin_m) {
+            problems.push(format!(
+                "racing_line.lateral_margin_m {:.2} is outside 0.1–5.0 m",
+                line.lateral_margin_m
+            ));
+        }
+        if line.offset_m.len() != count || line.speed_kmh.len() != count {
+            problems.push(format!(
+                "missing metadata: racing_line must have one offset and one speed per centreline point ({count}), found {} offsets and {} speeds",
+                line.offset_m.len(),
+                line.speed_kmh.len()
+            ));
+            return;
+        }
+        let mut outside_bad = 0;
+        let mut outside_first = String::new();
+        let mut speed_bad = 0;
+        let mut speed_first = String::new();
+        for (index, frame) in samples.frames().iter().enumerate() {
+            let offset = line.offset_m[index];
+            let (left_width, right_width) = self.width_profile.sample(frame.s_m, length_m);
+            let max_left = left_width - line.lateral_margin_m;
+            let max_right = -(right_width - line.lateral_margin_m);
+            if !offset.is_finite() || offset > max_left + 0.01 || offset < max_right - 0.01 {
+                outside_bad += 1;
+                if outside_first.is_empty() {
+                    outside_first = format!(
+                        "first at index {index}: offset {offset:.2} m, allowed {max_right:.2}–{max_left:.2} m"
+                    );
+                }
+            }
+            let speed = line.speed_kmh[index];
+            if !speed.is_finite() || speed <= 0.0 || speed > 400.0 {
+                speed_bad += 1;
+                if speed_first.is_empty() {
+                    speed_first = format!("first at index {index}: {speed:.2} km/h");
+                }
+            }
+        }
+        if outside_bad > 0 {
+            problems.push(format!(
+                "racing_line.offset_m leaves the track width minus the {:.2} m margin at {outside_bad} points ({outside_first})",
+                line.lateral_margin_m
+            ));
+        }
+        if speed_bad > 0 {
+            problems.push(format!(
+                "racing_line.speed_kmh has {speed_bad} values outside 0–400 km/h ({speed_first})"
+            ));
+        }
+        let model = &line.speed_model;
+        let positives = [
+            ("max_lateral_accel_mps2", model.max_lateral_accel_mps2),
+            ("max_braking_decel_mps2", model.max_braking_decel_mps2),
+            ("max_accel_mps2", model.max_accel_mps2),
+            ("top_speed_kmh", model.top_speed_kmh),
+            ("estimated_lap_time_s", model.estimated_lap_time_s),
+        ];
+        let mut model_ok = true;
+        for (name, value) in positives {
+            if !value.is_finite() || value <= 0.0 {
+                problems.push(format!(
+                    "racing_line.speed_model.{name} {value:.2} must be a positive number"
+                ));
+                model_ok = false;
+            }
+        }
+        if outside_bad > 0 || speed_bad > 0 || !model_ok {
+            return;
+        }
+        let mut lap_time = 0.0;
+        let mut valid_lap_time = true;
+        for (index, frame) in samples.frames().iter().enumerate() {
+            let next_frame = &samples.frames()[(index + 1) % count];
+            let next_offset = line.offset_m[(index + 1) % count];
+            let ax = frame.x + frame.left_x * line.offset_m[index];
+            let az = frame.z + frame.left_z * line.offset_m[index];
+            let bx = next_frame.x + next_frame.left_x * next_offset;
+            let bz = next_frame.z + next_frame.left_z * next_offset;
+            let distance = (bx - ax).hypot(bz - az);
+            let v0 = line.speed_kmh[index] / 3.6;
+            let v1 = line.speed_kmh[(index + 1) % count] / 3.6;
+            let average = (v0 + v1) / 2.0;
+            if average <= 0.0 || !distance.is_finite() {
+                valid_lap_time = false;
+                break;
+            }
+            lap_time += distance / average;
+        }
+        if valid_lap_time && (lap_time - model.estimated_lap_time_s).abs() > 0.5 {
+            problems.push(format!(
+                "racing_line.speed_model.estimated_lap_time_s {:.2} s does not match the speed profile and line ({lap_time:.2} s)",
+                model.estimated_lap_time_s
+            ));
+        }
+    }
+
+    fn validate_scenery(&self, samples: &CenterlineSamples, problems: &mut Vec<String>) {
+        if self.scenery_anchors.is_empty() {
+            problems.push("missing metadata: scenery_anchors is empty".to_string());
+            return;
+        }
+        let length_m = samples.length_m();
+        for anchor in &self.scenery_anchors {
+            if anchor.label.trim().is_empty() {
+                problems.push("scenery_anchors contains an anchor with no label".to_string());
+            }
+            let valid = anchor.s_m.is_finite()
+                && anchor.lateral_m.is_finite()
+                && anchor.x.is_finite()
+                && anchor.z.is_finite()
+                && anchor.s_m >= 0.0
+                && anchor.s_m < length_m;
+            if !valid {
+                problems.push(format!(
+                    "scenery anchor `{}` at s = {:.2} m, lateral {:.2} m is invalid or outside the lap",
+                    anchor.label, anchor.s_m, anchor.lateral_m
+                ));
+                continue;
+            }
+            let frame = samples.at_s(anchor.s_m);
+            let expected_x = frame.x + frame.left_x * anchor.lateral_m;
+            let expected_z = frame.z + frame.left_z * anchor.lateral_m;
+            if (anchor.x - expected_x).abs() > 0.1 || (anchor.z - expected_z).abs() > 0.1 {
+                problems.push(format!(
+                    "scenery anchor `{}` at ({:.2}, {:.2}) does not match the centreline frame ({expected_x:.2}, {expected_z:.2})",
+                    anchor.label, anchor.x, anchor.z
+                ));
+            }
+            if !matches!(anchor.kind, SceneryKind::StartGantry) {
+                let (left_width, right_width) = self.width_profile.sample(anchor.s_m, length_m);
+                let on_track = anchor.lateral_m <= left_width && anchor.lateral_m >= -right_width;
+                if on_track {
+                    problems.push(format!(
+                        "scenery anchor `{}` at lateral {:.2} m sits on the track surface (left {left_width:.2} m, right {right_width:.2} m)",
+                        anchor.label, anchor.lateral_m
+                    ));
+                }
+            }
+        }
+    }
+
+    fn validate_features(&self, length_m: f64, problems: &mut Vec<String>) {
+        for (region, spans) in [
+            ("features.bridges", &self.features.bridges),
+            ("features.tunnels", &self.features.tunnels),
+        ] {
+            let mut previous: Option<(&str, f64, f64)> = None;
+            for span in spans {
+                if span.name.trim().is_empty() {
+                    problems.push(format!("{region} contains an unnamed feature"));
+                }
+                let valid = span.start_s_m.is_finite()
+                    && span.end_s_m.is_finite()
+                    && span.start_s_m >= 0.0
+                    && span.end_s_m <= length_m + 0.01
+                    && span.end_s_m > span.start_s_m;
+                if !valid {
+                    problems.push(format!(
+                        "{region} `{}` has an invalid interval {:.2}–{:.2} m",
+                        span.name, span.start_s_m, span.end_s_m
+                    ));
+                    continue;
+                }
+                if !span.clearance_m.is_finite() || span.clearance_m <= 0.0 {
+                    problems.push(format!(
+                        "{region} `{}` has an invalid clearance {:.2} m",
+                        span.name, span.clearance_m
+                    ));
+                }
+                if let Some((previous_name, previous_start, previous_end)) = previous {
+                    if span.start_s_m < previous_start - 0.01 {
+                        problems.push(format!(
+                            "{region} are not ordered: `{}` (start {:.1} m) comes after `{previous_name}` (start {previous_start:.1} m)",
+                            span.name, span.start_s_m
+                        ));
+                    } else if span.start_s_m < previous_end - 0.01 {
+                        problems.push(format!(
+                            "{region} overlap: `{}` starts at {:.1} m before `{previous_name}` ends at {:.1} m",
+                            span.name, span.start_s_m, previous_end
+                        ));
+                    }
+                }
+                previous = Some((&span.name, span.start_s_m, span.end_s_m));
+            }
+        }
+    }
+}
+
+fn overlap_on_lap(a: &Zone, b: &Zone, length_m: f64) -> Option<(f64, f64)> {
+    let intervals_a = zone_intervals(a.start_s_m, a.end_s_m, length_m);
+    let intervals_b = zone_intervals(b.start_s_m, b.end_s_m, length_m);
+    for &(a_start, a_end) in &intervals_a {
+        for &(b_start, b_end) in &intervals_b {
+            let start = a_start.max(b_start);
+            let end = a_end.min(b_end);
+            if end - start > 1e-6 {
+                return Some((start, end));
+            }
+        }
+    }
+    None
+}
+
+fn zone_intervals(start_s_m: f64, end_s_m: f64, length_m: f64) -> Vec<(f64, f64)> {
+    if !(start_s_m.is_finite() && end_s_m.is_finite())
+        || start_s_m < 0.0
+        || start_s_m >= length_m
+        || end_s_m < 0.0
+        || end_s_m >= length_m
+        || start_s_m == end_s_m
+    {
+        return Vec::new();
+    }
+    if end_s_m > start_s_m {
+        vec![(start_s_m, end_s_m)]
+    } else {
+        vec![(start_s_m, length_m), (0.0, end_s_m)]
+    }
+}
+
+fn validate_ordered_spans(
+    region: &str,
+    side: Side,
+    spans: &[(&str, f64, f64)],
+    length_m: f64,
+    problems: &mut Vec<String>,
+) {
+    let mut previous: Option<(&str, f64, f64)> = None;
+    for &(label, start, end) in spans {
+        let valid = start.is_finite()
+            && end.is_finite()
+            && start >= 0.0
+            && end <= length_m + 0.01
+            && end > start;
+        if !valid {
+            problems.push(format!(
+                "{region} on the {} side has an invalid interval `{label}` {start:.2}–{end:.2} m (lap length {length_m:.2} m)",
+                side.label()
+            ));
+            continue;
+        }
+        if let Some((previous_label, previous_start, previous_end)) = previous {
+            if start < previous_start - 0.01 {
+                problems.push(format!(
+                    "{region} on the {} side are not ordered: `{label}` (start {start:.2} m) comes after `{previous_label}` (start {previous_start:.2} m)",
+                    side.label()
+                ));
+            } else if start < previous_end - 0.01 {
+                problems.push(format!(
+                    "{region} on the {} side overlap: `{label}` starts at {start:.2} m before `{previous_label}` ends at {previous_end:.2} m",
+                    side.label()
+                ));
+            }
+        }
+        previous = Some((label, start, end));
+    }
+}
+
+fn width_on_side(profile: &WidthProfile, s_m: f64, length_m: f64, side: Side) -> f64 {
+    let (left, right) = profile.sample(s_m, length_m);
+    match side {
+        Side::Left => left,
+        Side::Right => right,
+    }
+}
+
+fn max_width_between(
+    profile: &WidthProfile,
+    start_s_m: f64,
+    end_s_m: f64,
+    side: Side,
+    length_m: f64,
+) -> f64 {
+    let mut max_width = width_on_side(profile, start_s_m, length_m, side)
+        .max(width_on_side(profile, end_s_m, length_m, side));
+    for anchor in &profile.anchors {
+        if anchor.s_m >= start_s_m && anchor.s_m <= end_s_m {
+            let width = match side {
+                Side::Left => anchor.left_m,
+                Side::Right => anchor.right_m,
+            };
+            max_width = max_width.max(width);
+        }
+    }
+    max_width
+}
+
+fn nearest_lateral(samples: &CenterlineSamples, point: [f64; 2]) -> (f64, f64) {
+    let mut best_index = 0;
+    let mut best_distance = f64::INFINITY;
+    for (index, frame) in samples.frames().iter().enumerate() {
+        let dx = point[0] - frame.x;
+        let dz = point[1] - frame.z;
+        let distance = dx * dx + dz * dz;
+        if distance < best_distance {
+            best_distance = distance;
+            best_index = index;
+        }
+    }
+    let frame = samples.frames()[best_index];
+    let lateral = (point[0] - frame.x) * frame.left_x + (point[1] - frame.z) * frame.left_z;
+    (frame.s_m, lateral)
+}

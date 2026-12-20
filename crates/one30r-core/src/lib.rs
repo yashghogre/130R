@@ -6,6 +6,7 @@
 
 pub mod input;
 pub mod profile;
+pub mod track;
 
 /// Length of one fixed simulation tick in milliseconds (500 Hz).
 pub const TICK_MS: u64 = 2;
