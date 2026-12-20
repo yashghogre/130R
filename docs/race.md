@@ -192,6 +192,12 @@ pursuit, 0.45 s lookahead clamped to 7–24 m, clamped to the grip-limited
 lock), gear shifts (automatic thresholds 12,500 rpm up / 7,000 rpm down, same
 as the Beginner automatic gearbox) and the Active Aero mode. AI cars run with
 traction control and ABS (ABS is cut for the 0.30 s lock-up mistake pulse).
+Wall contact uses the same shared whole-car footprint resolver as the player
+(`resolve_wall_contact` in `crates/engine/src/wall.rs`, 12 footprint points,
+local centreline window), with no unconditional wall-off in the pit lane:
+pit walls are skipped only at the computed pit-path openings or for a car
+already on the pit side, so AI cars enter, stop, rejoin and serve pit stops
+through the same openings as the player.
 
 - **Line**: the track pack racing line offset scaled by 0.85 (`AI_LINE_USAGE`,
   tuned inside the full line so a clean lap never clips the edge), clamped to

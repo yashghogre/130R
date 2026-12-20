@@ -6440,7 +6440,7 @@
       "start_s_m": 1850.0,
       "end_s_m": 2040.0,
       "side": "right",
-      "offset_m": 11.5,
+      "offset_m": 10.0,
       "kind": "guardrail"
     },
     {

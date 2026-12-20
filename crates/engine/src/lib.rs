@@ -23,6 +23,7 @@ pub mod sim;
 pub mod teams;
 pub mod test_track;
 pub mod track;
+pub mod wall;
 
 pub use ai::{AI_CAR_COUNT, AiDifficulty, RACE_CAR_COUNT, RaceRng};
 pub use car::{

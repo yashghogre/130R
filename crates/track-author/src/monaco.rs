@@ -328,6 +328,13 @@ const BARRIER_SECTIONS: &[BarrierSection] = &[
     (
         "nouvelle_chicane",
         2070.0,
+        2095.0,
+        (BarrierKind::ConcreteWall, 0.7),
+        (BarrierKind::TyreBarrier, 0.7),
+    ),
+    (
+        "nouvelle_chicane_exit",
+        2095.0,
         2175.0,
         (BarrierKind::ConcreteWall, 0.7),
         (BarrierKind::TyreBarrier, 0.7),

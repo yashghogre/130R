@@ -14,6 +14,7 @@ use crate::input::{ActionState, DriverInput, InputParams, Preset, SteeringCalibr
 use crate::log::InputLog;
 use crate::test_track::TestTrack;
 use crate::track::{TrackModel, TrackPoint};
+use crate::wall::resolve_wall_contact;
 
 /// Tyre-force substeps per tick (4 x 0.5 ms = 2 kHz), chosen from the
 /// step-halving study in `docs/spikes/02-car-feel.md` (research §3.4 suggests
@@ -55,9 +56,6 @@ pub const BRAKE_BIAS_FORWARD_LIMIT: f64 = 0.72;
 /// Throttle closes over the last this many m/s below the active speed limit,
 /// so the pit limiter holds the car at the limit, m/s (tuned: 3.6 km/h band).
 pub const LIMITER_THROTTLE_BAND_MS: f64 = 1.0;
-/// Half-width of the car body for wall contact, metres (tuned: 2.0 m wide
-/// Spec car against the pack barriers, which sit at least 0.25 m off the edge).
-pub const CAR_HALF_WIDTH_M: f64 = 1.0;
 /// Speed loss on a damaging wall hit: forward speed is divided by
 /// `1 + impact_speed_ms / WALL_IMPACT_SPEED_LOSS_MS` (tuned: a 12 m/s hit
 /// keeps 83% of forward speed, a 30 m/s hit 67%).
@@ -395,9 +393,10 @@ impl<T: TrackModel> DriveSim<T> {
         let in_pit = self
             .track
             .in_pit_corridor(self.car.state.x, self.car.state.y);
-        if !in_pit {
-            after = self.resolve_wall_collision(after);
-        }
+        // Wall contact applies everywhere, including the pit corridor: the
+        // shared resolver skips only pit-wall openings and keeps pit-side cars
+        // on the pit side of the wall.
+        after = resolve_wall_contact(&self.track, &mut self.car, after);
         self.tick += 1;
 
         let (car_x, car_z, car_yaw) = {
@@ -471,56 +470,6 @@ impl<T: TrackModel> DriveSim<T> {
         let mut fnv = Fnv::new_from(self.history_hash);
         fnv.write_u64(self.state_hash);
         self.history_hash = fnv.finish();
-    }
-
-    /// Wall contact: when the car's side reaches a barrier, clamps it to the
-    /// barrier line, removes the velocity component into the wall, scrubs
-    /// forward speed on a damaging hit and applies Aero damage from the
-    /// closing speed. Returns the updated track point.
-    fn resolve_wall_collision(&mut self, after: TrackPoint) -> TrackPoint {
-        let Some((left_barrier, right_barrier)) = self.track.barrier_offsets(after.s) else {
-            return after;
-        };
-        let left_limit = left_barrier - CAR_HALF_WIDTH_M;
-        let right_limit = -(right_barrier - CAR_HALF_WIDTH_M);
-        let hit_left = after.d > left_limit;
-        let hit_right = after.d < right_limit;
-        if !hit_left && !hit_right {
-            return after;
-        }
-        let clamped_d = if hit_left { left_limit } else { right_limit };
-        let (cx, cz, track_yaw) = self.track.centerline(after.s);
-        let (sin_track, cos_track) = track_yaw.sin_cos();
-        let (tangent_x, tangent_z) = (cos_track, sin_track);
-        let (left_x, left_z) = (-sin_track, cos_track);
-        let x = cx + left_x * clamped_d;
-        let z = cz + left_z * clamped_d;
-        let impact_speed = {
-            let s = &mut self.car.state;
-            let (sin_yaw, cos_yaw) = s.yaw.sin_cos();
-            let vx = s.u * cos_yaw - s.v * sin_yaw;
-            let vz = s.u * sin_yaw + s.v * cos_yaw;
-            let lateral = vx * left_x + vz * left_z;
-            let impact_speed = if hit_left { lateral } else { -lateral };
-            let forward = vx * tangent_x + vz * tangent_z;
-            let kept_forward = if impact_speed >= crate::car::AERO_DAMAGE_MIN_IMPACT_MS {
-                forward / (1.0 + impact_speed / WALL_IMPACT_SPEED_LOSS_MS)
-            } else {
-                forward
-            };
-            let new_vx = tangent_x * kept_forward;
-            let new_vz = tangent_z * kept_forward;
-            s.x = x;
-            s.y = z;
-            s.u = new_vx * cos_yaw + new_vz * sin_yaw;
-            s.v = -new_vx * sin_yaw + new_vz * cos_yaw;
-            impact_speed
-        };
-        self.car.apply_impact(impact_speed);
-        TrackPoint {
-            s: after.s,
-            d: clamped_d,
-        }
     }
 
     /// Hash of the complete mutable simulation state at the last tick.

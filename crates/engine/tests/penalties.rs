@@ -112,7 +112,9 @@ fn beyond_edge(track: &TrackGeometry, s_m: f64, side: f64, beyond_m: f64) -> f64
 #[test]
 fn out_of_track_fires_only_when_no_part_of_the_car_touches_boundary_or_track() {
     let track = monza();
-    let station = 300.0;
+    // The Monza back straight has 6.5 m half-widths and 14 m barriers, so
+    // even a sideways car placed beyond the track edge sits clear of the walls.
+    let station = 4300.0;
     let (left, right) = track.width_at(station);
     let cases: [(f64, f64, bool, &str); 9] = [
         (0.0, 0.0, false, "centreline"),

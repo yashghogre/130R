@@ -93,7 +93,29 @@ session starts (inside the menu's raw-mode terminal guard):
   sets; the player's car carries a bright yellow marker. In Quick Race all 20
   cars are rendered every frame: the player wears the chosen team's livery
   with the yellow marker and each of the 19 AI cars wears its own team livery
-  (`team_palette(team, is_player)`).
+  (`team_palette(team, is_player)`). The body extents are also the engine's
+  wall-contact footprint (`CAR_FOOTPRINT_M`): front-wing corners ±0.946 m at
+  +3.07 m, the steered front-wheel envelope (up to 0.42 rad) ±1.16 m between
+  z = 1.469 m and 1.971 m, rim caps and rear tyres ±1.062 m (rear tyres at
+  −1.58 m), rear-wing endplates ±0.538 m at −2.39 m; 5.46 m long and 2.32 m
+  wide at the widest.
+- **Cars tilt with the road** (render-only): `car_ground_pose` in
+  `render/scenery.rs` samples `elevation_at` and `bank_rise` at the four wheel
+  contact patches (front axle z = +1.72 m, rear −1.58 m, half-track 0.84 /
+  0.86 m), fits the plane `y = a + b·z + c·x` by least squares and returns
+  height `a + ROAD_SURFACE_LIFT_M`, pitch `atan(b)` and roll `atan(−c)`.
+  Positive pitch raises the nose (uphill), positive roll raises the left side
+  (positive bank). Each `CarVisual` carries `pitch_rad` and `roll_rad`; its
+  model matrix is `T · R_y(π/2 − yaw) · R_z(−roll) · R_x(−pitch)`, preserving
+  the positive-right `steer_rad` and wheel-spin conventions. The player,
+  Ghost, all 20 race cars and every gallery car use it. The 2 cm road-mesh
+  lift (`ROAD_SURFACE_LIFT_M`) in `push_road` is the same constant added to
+  the fitted car height, so tyres touch the tarmac on flat ground. Measured
+  across the steepest sections (Monza 1.88 % at s = 967 m, Suzuka 6.88 % at
+  s = 703 m, Buddh 3.33 % at s = 643 m and the 7° bank at s = 3400 m, COTA
+  6.25 % at s = 183 m, Monaco 7.69 % at s = 1143 m), crests, valleys and
+  ±1.2 m lateral offsets, the largest wheel-bottom error against the road
+  surface is 0.67 cm (unit tests bound it at 1.2 cm).
 - **Circuit scenery from the track pack** (`scenery.rs`, generic for every
   pack): every mesh is generated from the loaded pack, whichever circuit it
   is. Road ribbon with elevation and corner banking, white edge lines,
@@ -132,6 +154,21 @@ session starts (inside the menu's raw-mode terminal guard):
   compact street circuits (packs with a harbour) get a tighter, finer 480 m,
   192×192-cell skirt with gentler ground undulation and muted
   stone-and-garden colour so hillsides do not bury quays or landmarks.
+- **Walls follow the true barrier curve**: `push_barriers` starts from the
+  3 m base station step and recursively subdivides a span whenever the chord
+  between stations cuts more than the 1.2 cm target inside the true barrier
+  offset curve (measured at the eighth points); straights keep the coarse 3 m
+  step. Measured largest chord deviation across all barriers of all five
+  circuits: 1.42 cm (unit test bound 2 cm). Pit walls are omitted across
+  openings computed from where the pit lane path crosses the wall line
+  (`PIT_WALL_OPENING_HALF_WIDTH_M` = 1.5 m, the widest steered car half-width
+  plus a margin): Monza 55.25–83.25 m and 5385.49–5427.74 m; Suzuka
+  502.75–544.25 m and 5655.23–5676.73 m; Buddh 64.75–117.5 m and
+  4803.49–4835.22 m; COTA 58.25–96.75 m and 5298.24–5333.49 m; Monaco
+  132.5–154.0 m and 3189.23–3217.69 m. Triangle counts after both changes:
+  Monza 111,786, Suzuka 120,232, Buddh 113,396, COTA 112,546 and Monaco
+  125,644 (previously 107,784, 112,468, 107,010, 104,262 and 117,446; all
+  inside the scenery budget tests).
 - **Scene orientation**: track data uses x east, z north, y up, which with y
   up is a left-handed compass frame (left of travel is `(-tangent_z,
   tangent_x)`). `Mat4::look_at` and the camera pose build screen right as
@@ -139,7 +176,12 @@ session starts (inside the menu's raw-mode terminal guard):
   corner turns right on screen); the ordinary right-handed `forward × up`
   would mirror every circuit left to right.
 - **Shading** (`render/mod.rs` WGSL): sky gradient with sun glow and cloud
-  bands, directional sunlight + hemispheric ambient, 3×3 PCF shadow map,
+  bands, directional sunlight + hemispheric ambient, 3×3 PCF shadow map
+  (1024², orthographic half extent 52 m, near 80 m / far 200 m around the
+  140 m light eye — a 120 m depth range instead of 1–308 m — with a 3.5 cm
+  world depth bias, up to 1.5× at grazing light, plus a 6 cm receiver normal
+  offset: at most 9.5 cm shift along the light ray), so wheels (tyre top
+  0.72 m), floor and sidepods cast attached contact shadows,
   a specular/fresnel highlight on car paint, distance fog, and wet mode
   (darker surfaces, denser grey fog, two layers of slanted rain streaks).
   The session's Weather preset picks the look (`weather_look`): Dry has

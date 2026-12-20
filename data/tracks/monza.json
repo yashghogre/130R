@@ -6814,7 +6814,7 @@
       "start_s_m": 590.0,
       "end_s_m": 720.0,
       "side": "left",
-      "offset_m": 16.0,
+      "offset_m": 10.5,
       "kind": "concrete_wall"
     },
     {
@@ -6846,7 +6846,7 @@
       "start_s_m": 1790.0,
       "end_s_m": 1930.0,
       "side": "left",
-      "offset_m": 22.0,
+      "offset_m": 14.0,
       "kind": "guardrail"
     },
     {
@@ -6942,7 +6942,7 @@
       "start_s_m": 590.0,
       "end_s_m": 720.0,
       "side": "right",
-      "offset_m": 16.0,
+      "offset_m": 9.5,
       "kind": "concrete_wall"
     },
     {
@@ -6974,7 +6974,7 @@
       "start_s_m": 1790.0,
       "end_s_m": 1930.0,
       "side": "right",
-      "offset_m": 16.0,
+      "offset_m": 12.0,
       "kind": "guardrail"
     },
     {

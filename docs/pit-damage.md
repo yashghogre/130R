@@ -48,13 +48,41 @@ and is defined beside its constant in `crates/engine/src/car.rs`,
   when it is in the lane, within `PIT_BOX_HALF_LENGTH_M = 3.0` m of the box
   station along the lap and within `PIT_BOX_HALF_WIDTH_M = 1.5` m of the lane
   centre lateral (tuned to the 3 m × 2.4 m painted box rectangles).
-- **Barriers:** wall contact uses the pack `barriers` offsets (left and right
-  per centreline frame). In the pit corridor barrier contact is skipped so the
-  pit wall never blocks the lane entry/exit taper. On the circuit the car body
-  (`CAR_HALF_WIDTH_M = 1.0` m) stops at the barrier offset, loses its velocity
-  into the wall, and a damaging hit scrubs forward speed by dividing it by
-  `1 + impact_speed_ms / WALL_IMPACT_SPEED_LOSS_MS` (`60` m/s tuned: a 12 m/s
-  hit keeps 83% of forward speed, a 30 m/s hit 67%).
+- **Barriers:** `TrackGeometry::barrier_offsets` and `barrier_contact` read
+  the active barrier span at the exact station `s` (piecewise constant, no
+  centreline-frame lag), so inward jumps clamp immediately: COTA right at
+  s = 420 m (30 → 12 m), COTA left at s = 700 m (23.5 → 13 m), Monza left at
+  s = 5270 m (20 → 14 m) and s = 5330 m (14 → 8.4 m). Wall contact uses one
+  shared helper for the player and every AI car (`crates/engine/src/wall.rs`,
+  `resolve_wall_contact`): the car body is a 12-point convex footprint in
+  car-local metres — front-wing corners ±0.946 m at +3.07 m, steered
+  front-wheel envelope ±1.16 m between z = 1.469 m and 1.971 m, rim caps and
+  rear tyres ±1.062 m (rear tyres at −1.58 m), rear-wing endplates ±0.538 m
+  at −2.39 m. Each point is projected onto a local centreline window around
+  the car and checked against the barrier at its own station; the deepest
+  penetration moves the car off the wall (up to 8 passes) and removes the
+  velocity into the wall. A damaging hit scrubs forward speed by dividing it
+  by `1 + impact_speed_ms / WALL_IMPACT_SPEED_LOSS_MS` (`60` m/s tuned: a
+  12 m/s hit keeps 83% of forward speed, a 30 m/s hit 67%) and applies Aero
+  damage. Regression tests in `crates/engine/tests/wall.rs` keep every
+  footprint point within 3 cm of the barrier line on straights, at 10° and
+  20° angles, at the worst corners of all five circuits and across the COTA
+  s = 420 m inward jump.
+- **Pit wall openings and side-aware skipping:** a pit wall is absent only
+  inside openings computed from the geometry where the pit lane path crosses
+  the wall line (within `PIT_WALL_OPENING_HALF_WIDTH_M` = 1.5 m of the lane
+  centre, the widest steered car half-width plus a margin): Monza
+  55.25–83.25 m and 5385.49–5427.74 m (crossings at 69.17 and 5406.24 m);
+  Suzuka 502.75–544.25 m and 5655.23–5676.73 m (523.59, 5666.42 m); Buddh
+  64.75–117.5 m and 4803.49–4835.22 m (91.17, 4819.30 m); COTA
+  58.25–96.75 m and 5298.24–5333.49 m (77.53, 5315.88 m); Monaco
+  132.5–154.0 m and 3189.23–3217.69 m (143.32, 3203.33 m). Wall collision is
+  no longer switched off across the whole pit corridor: outside an opening a
+  car on the track side is clamped at the pit wall as usual (Monza s = 41–116
+  and Buddh s = 0–180 are solid again), while a car already on the pit side
+  is kept on the pit side and is never snapped back to the track-side clamp.
+  AI cars use the same rule; the corridor still grants full grip and counts
+  as on track for off-track and pit rules.
 
 ## Pit visit state machine
 
@@ -70,9 +98,12 @@ and is defined beside its constant in `crates/engine/src/car.rs`,
 - `OnTrack → InLane` on entering the pit lane (above). `InLane → Stopped` when
   the car is in its own box at or below `PIT_STOP_MAX_SPEED_KMH = 1.0` km/h.
 - **Stop time:** the stop lasts `PIT_STOP_TIME_S = 2.0` s (1000 ticks at 2 ms),
-  matching the research report's ≈2 s stationary stop. If the car moves faster
-  than 1 km/h or leaves the box before the timer finishes, the stop aborts back
-  to `InLane` with no tyres fitted.
+  matching the research report's ≈2 s stationary stop. While `Stopped` the pit
+  crew holds the car: driver pedals are ignored for the physics step, so
+  holding the brake for the 2 s stop does not select reverse gear (measured:
+  the Advanced manual stop test releases forward through the pit exit). If
+  the car moves faster than 1 km/h or leaves the box before the timer
+  finishes, the stop aborts back to `InLane` with no tyres fitted.
 - On completion the car **fits a fresh set of the selected Compound** (Tyre wear
   reset to 0.0), **repairs all Aero damage**, and switches to `Released` with no
   extra time added.

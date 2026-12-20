@@ -41,7 +41,9 @@ use crate::render::car::{
     team_palette,
 };
 use crate::render::math::{Mat4, Vec3};
-use crate::render::scenery::{bank_rise, build_racing_line, build_scenery, elevation_at};
+use crate::render::scenery::{
+    bank_rise, build_racing_line, build_scenery, car_ground_pose, elevation_at,
+};
 use crate::render::{FrameParams, Instance, PitHighlight, Renderer, weather_look};
 use crate::session_ui::{self, PauseState, RecordKeeper, SessionOutcome, View};
 use crate::textmode::{INK_ACCENT, INK_DIM};
@@ -1219,34 +1221,49 @@ fn build_solo_instances(
     instances.push(Instance::default());
     let (front_corner, rear_corner) = CarVisual::flap_angles(false);
     let (front_straight, rear_straight) = CarVisual::flap_angles(true);
-    let pose = car_pose(track, current);
     let interpolated = interpolate_pose(prev, current, alpha);
+    let (player_y, pitch_rad, roll_rad) = car_ground_pose(
+        track,
+        interpolated.x,
+        interpolated.z,
+        interpolated.yaw,
+        current.s_m,
+    );
     let player = CarVisual {
         x: interpolated.x as f32,
-        y: pose.position.y,
+        y: player_y,
         z: interpolated.z as f32,
         yaw: interpolated.yaw as f32,
         steer_rad: visual_steer_rad(current.steer_angle),
         wheel_spin_rad: spin_rad,
         front_flap_rad: front_corner + (front_straight - front_corner) * flap_fraction,
         rear_flap_rad: rear_corner + (rear_straight - rear_corner) * flap_fraction,
+        pitch_rad,
+        roll_rad,
         palette: team_palette(usize::from(team), true),
     };
     push_car_instances(instances, car_mesh, &player);
     if let Some(current_ghost) = current.ghost.as_ref() {
         let prev_ghost = prev.ghost.as_ref().unwrap_or(current_ghost);
         let ghost_pose = interpolate_ghost_pose(prev_ghost, current_ghost, alpha);
-        let y = elevation_at(track, current_ghost.s_m)
-            + bank_rise(track, current_ghost.s_m, current_ghost.d_m);
+        let (ghost_y, ghost_pitch, ghost_roll) = car_ground_pose(
+            track,
+            ghost_pose.x,
+            ghost_pose.z,
+            ghost_pose.yaw,
+            current_ghost.s_m,
+        );
         let ghost = CarVisual {
             x: ghost_pose.x as f32,
-            y,
+            y: ghost_y,
             z: ghost_pose.z as f32,
             yaw: ghost_pose.yaw as f32,
             steer_rad: visual_steer_rad(current_ghost.steer_angle),
             wheel_spin_rad: ghost_spin_rad,
             front_flap_rad: front_corner + (front_straight - front_corner) * ghost_flap_fraction,
             rear_flap_rad: rear_corner + (rear_straight - rear_corner) * ghost_flap_fraction,
+            pitch_rad: ghost_pitch,
+            roll_rad: ghost_roll,
             palette: ghost_palette(),
         };
         push_car_instances(instances, car_mesh, &ghost);
@@ -1285,21 +1302,23 @@ fn build_race_instances(
         while delta_yaw < -std::f64::consts::PI {
             delta_yaw += std::f64::consts::TAU;
         }
-        let x = (prev.x + (cur.x - prev.x) * a) as f32;
-        let z = (prev.z + (cur.z - prev.z) * a) as f32;
-        let yaw = (prev.yaw + delta_yaw * a) as f32;
-        let y = elevation_at(track, cur.s_m) + bank_rise(track, cur.s_m, cur.d_m);
+        let x = prev.x + (cur.x - prev.x) * a;
+        let z = prev.z + (cur.z - prev.z) * a;
+        let yaw = prev.yaw + delta_yaw * a;
+        let (y, pitch_rad, roll_rad) = car_ground_pose(track, x, z, yaw, cur.s_m);
         let palette = team_palette(usize::from(cur.team), cur.is_player);
         let flap = car_flap[index];
         let car = CarVisual {
-            x,
+            x: x as f32,
             y,
-            z,
-            yaw,
+            z: z as f32,
+            yaw: yaw as f32,
             steer_rad: visual_steer_rad(cur.steer_angle),
             wheel_spin_rad: car_spin[index],
             front_flap_rad: front_corner + (front_straight - front_corner) * flap,
             rear_flap_rad: rear_corner + (rear_straight - rear_corner) * flap,
+            pitch_rad,
+            roll_rad,
             palette,
         };
         push_car_instances(instances, car_mesh, &car);
@@ -1669,6 +1688,8 @@ mod tests {
             wheel_spin_rad: 0.0,
             front_flap_rad: 0.0,
             rear_flap_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
             palette: team_palette(0, true),
         };
         let right_axis = car.model().transform_vector(Vec3::new(1.0, 0.0, 0.0));

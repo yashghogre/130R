@@ -449,7 +449,7 @@ const BARRIERS_LEFT: &[(&str, f64, f64, f64, BarrierKind)] = &[
         "hairpin_left",
         2900.0,
         3060.0,
-        18.0,
+        16.5,
         BarrierKind::ConcreteWall,
     ),
     (

@@ -74,7 +74,7 @@ quits the app.
 
 | Key | Action | What it does |
 | --- | --- | --- |
-| `W` / `S` | Throttle / Brake | Ramped pedals; holding brake at rest selects reverse. |
+| `W` / `S` | Throttle / Brake | Ramped pedals; holding brake at rest selects reverse (except during the 2 s stationary pit stop, when the car is held in the box). |
 | `A` / `D` | Steer left / right | Ramped, speed-sensitive steering lock. |
 | `F` / `G` | Half throttle / half brake | 50% pedal modulation; full key overrides. |
 | `Q` / `E` | Gear down / up | Manual 8-speed gearbox; over-rev downshifts are rejected. |

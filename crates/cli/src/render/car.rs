@@ -26,7 +26,7 @@ pub const REAR_FLAP_STRAIGHT_RAD: f32 = 0.10;
 /// Instances emitted per car: body, four wheels, front flaps, rear flap.
 pub const INSTANCES_PER_CAR: usize = 7;
 /// Wheel centres in car-local space: front-left, front-right, rear-left, rear-right.
-const WHEEL_POSITIONS: [Vec3; 4] = [
+pub(crate) const WHEEL_POSITIONS: [Vec3; 4] = [
     Vec3::new(-0.84, WHEEL_RADIUS_M, 1.72),
     Vec3::new(0.84, WHEEL_RADIUS_M, 1.72),
     Vec3::new(-0.86, WHEEL_RADIUS_M, -1.58),
@@ -185,6 +185,12 @@ pub struct CarVisual {
     pub front_flap_rad: f32,
     /// Rear-wing flap angle, radians.
     pub rear_flap_rad: f32,
+    /// Pitch from the road under the car, radians: positive raises the nose
+    /// (uphill). Render-only.
+    pub pitch_rad: f32,
+    /// Roll from road banking under the car, radians: positive raises the
+    /// left side. Render-only.
+    pub roll_rad: f32,
     pub palette: TeamPalette,
 }
 
@@ -198,12 +204,14 @@ impl CarVisual {
         }
     }
 
-    /// Model matrix that places a car-local point in the world.
+    /// Model matrix that places a car-local point in the world: yaw, then
+    /// roll about the forward axis (+roll raises the left side) and pitch
+    /// about the right axis (+pitch raises the nose).
     pub fn model(&self) -> Mat4 {
-        let (sin, cos) = self.yaw.sin_cos();
-        let forward = Vec3::new(cos, 0.0, sin);
-        let right = Vec3::new(sin, 0.0, -cos);
-        Mat4::from_basis(right, Vec3::UP, forward, Vec3::new(self.x, self.y, self.z))
+        Mat4::translation(Vec3::new(self.x, self.y, self.z))
+            .mul(&Mat4::rotation_y(std::f32::consts::FRAC_PI_2 - self.yaw))
+            .mul(&Mat4::rotation_z(-self.roll_rad))
+            .mul(&Mat4::rotation_x(-self.pitch_rad))
     }
 }
 
@@ -750,6 +758,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn car_model_pitch_raises_the_nose_and_roll_raises_the_left_side() {
+        let level = car_with(0.0, 0.0);
+        let pitched = CarVisual {
+            pitch_rad: 0.12,
+            ..level
+        };
+        let rolled = CarVisual {
+            roll_rad: 0.15,
+            ..level
+        };
+        let nose = Vec3::new(0.0, 0.0, 2.5);
+        let tail = Vec3::new(0.0, 0.0, -2.5);
+        let left = Vec3::new(-1.0, 0.0, 0.0);
+        let right = Vec3::new(1.0, 0.0, 0.0);
+        let pitched_model = pitched.model();
+        assert!(
+            pitched_model.transform_point(nose).y > 0.1,
+            "uphill pitch must raise the nose"
+        );
+        assert!(
+            pitched_model.transform_point(tail).y < -0.1,
+            "uphill pitch must lower the tail"
+        );
+        let rolled_model = rolled.model();
+        assert!(
+            rolled_model.transform_point(left).y > 0.1,
+            "positive roll must raise the left side"
+        );
+        assert!(
+            rolled_model.transform_point(right).y < -0.1,
+            "positive roll must lower the right side"
+        );
+        // Pitch and roll leave the car centre at its placed height.
+        let centre = pitched_model.transform_point(Vec3::ZERO);
+        assert!(centre.x.abs() < 1e-5 && centre.y.abs() < 1e-5 && centre.z.abs() < 1e-5);
+    }
+
     fn car_with(front_flap_rad: f32, rear_flap_rad: f32) -> CarVisual {
         CarVisual {
             x: 0.0,
@@ -760,6 +806,8 @@ mod tests {
             wheel_spin_rad: 0.0,
             front_flap_rad,
             rear_flap_rad,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
             palette: team_palette(0, true),
         }
     }

@@ -697,7 +697,15 @@ impl Session {
         let prev_resets = self.sim.resets;
         let saved_mfd = self.driver_settings();
         self.sync_energy_state();
-        self.sim.tick(actions);
+        // While stationary in the box the pit crew holds the car: pedals are
+        // ignored for the physics step so holding the brake for 2 s cannot
+        // select reverse gear before the release.
+        let sim_actions = if self.pit_phase == PitPhase::Stopped {
+            ActionState::default()
+        } else {
+            actions
+        };
+        self.sim.tick(sim_actions);
         if self.sim.resets != prev_resets {
             self.restore_driver_settings(saved_mfd);
         }

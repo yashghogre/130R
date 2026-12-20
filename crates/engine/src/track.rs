@@ -63,6 +63,16 @@ pub const PIT_ENTRY_TOLERANCE_M: f64 = 1.5;
 pub const PIT_ENTRY_ZONE_M: f64 = 100.0;
 /// Minimum clearance between a barrier and the track edge, in metres.
 pub const BARRIER_EDGE_MARGIN_M: f64 = 0.25;
+/// Distance from the pit lane centre path within which a point on a pit wall
+/// counts as part of the opening where the lane crosses the wall, metres
+/// (the widest car half-width, steered front wheels included, plus a margin).
+pub const PIT_WALL_OPENING_HALF_WIDTH_M: f64 = 1.5;
+/// Largest station step when sampling the offset curve for folded inside
+/// barrier offsets and pit wall openings, metres.
+const BARRIER_SPAN_SAMPLE_STEP_M: f64 = 0.25;
+/// Minimum along-track stretch of a barrier offset curve (`dP/ds · T`) before
+/// the validator rejects it as folded inside a corner.
+const BARRIER_FOLD_MIN_STRETCH: f64 = 0.02;
 /// Largest station step between consecutive simulation ticks when matching a
 /// projection to the layer the car is already on, in metres.
 const LAYER_CONTINUITY_MAX_STEP_M: f64 = 30.0;
@@ -595,6 +605,18 @@ pub enum BarrierKind {
     TyreBarrier,
 }
 
+/// Barrier contact information on one side of the centreline at a station.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarrierContact {
+    /// Barrier offset from the centreline, metres.
+    pub offset_m: f64,
+    /// Kind of barrier (a pit wall can be open at a pit lane crossing).
+    pub kind: BarrierKind,
+    /// True when a pit wall is absent here at an opening where the pit lane
+    /// path crosses the wall line.
+    pub open: bool,
+}
+
 /// Barrier segment; `offset_m` is measured from the centreline outward on
 /// `side`. Barriers on each side cover the whole lap without gaps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -716,6 +738,11 @@ pub trait TrackModel {
         let _ = near_s;
         self.project(x, z)
     }
+    /// Local projection around `near_s`, searching only the centreline near
+    /// the layer the car is already on (no full-track search per call).
+    fn project_local_near(&self, x: f64, z: f64, near_s: f64) -> TrackPoint {
+        self.project_near(x, z, near_s)
+    }
     /// True when lateral offset `d` is on the tarmac at `s`.
     fn is_on_track(&self, s_m: f64, d_m: f64) -> bool;
     /// True when `s` is inside a Straight Mode zone.
@@ -777,6 +804,17 @@ pub trait TrackModel {
         let _ = s_m;
         None
     }
+    /// Barrier contact on one side at `s_m`, with the pit wall opening state.
+    fn barrier_contact(&self, s_m: f64, side: Side) -> Option<BarrierContact> {
+        let _ = (s_m, side);
+        None
+    }
+    /// Smallest left and right barrier offsets touching the station window
+    /// `s_m ± half_window_m`, for a cheap no-contact precheck.
+    fn barrier_offsets_near(&self, s_m: f64, half_window_m: f64) -> Option<(f64, f64)> {
+        let _ = half_window_m;
+        self.barrier_offsets(s_m)
+    }
 }
 
 /// Radius of each car-body circle used for track-limit contact, metres
@@ -793,9 +831,10 @@ pub struct TrackGeometry {
     pack: TrackPack,
     samples: CenterlineSamples,
     pit_lane: PitLaneSamples,
-    /// Barrier offset from the centreline per centreline frame, left and right, m.
-    left_barrier_m: Vec<f64>,
-    right_barrier_m: Vec<f64>,
+    /// Station intervals (unwrapped within `[0, length]`) where the pit lane
+    /// path crosses a pit wall within `PIT_WALL_OPENING_HALF_WIDTH_M` of it;
+    /// the wall is omitted and its constraint skipped there.
+    pit_wall_openings: Vec<(f64, f64)>,
     /// Lane station from which the lane path has separated from the pack
     /// racing line by `PIT_ENTRY_CLEAR_M`, m.
     pit_entry_commit_s_m: f64,
@@ -805,17 +844,105 @@ impl TrackGeometry {
     pub fn new(pack: TrackPack) -> Self {
         let samples = CenterlineSamples::new(&pack.centerline);
         let pit_lane = PitLaneSamples::new(&pack.pit_lane);
-        let (left_barrier_m, right_barrier_m) = barrier_offsets_per_frame(&pack, &samples);
         let mut geometry = Self {
             pack,
             samples,
             pit_lane,
-            left_barrier_m,
-            right_barrier_m,
+            pit_wall_openings: Vec::new(),
             pit_entry_commit_s_m: 0.0,
         };
+        geometry.pit_wall_openings = geometry.compute_pit_wall_openings();
         geometry.pit_entry_commit_s_m = geometry.compute_pit_entry_commit_s();
         geometry
+    }
+
+    /// Pit wall openings (station intervals where the pit lane path crosses a
+    /// pit wall), computed from the geometry of the path and the wall line.
+    pub fn pit_wall_openings(&self) -> &[(f64, f64)] {
+        &self.pit_wall_openings
+    }
+
+    /// True when `s_m` lies in an opening of the pit wall.
+    pub fn in_pit_wall_opening(&self, s_m: f64) -> bool {
+        let length = self.samples.length_m();
+        if length <= 0.0 || self.pit_wall_openings.is_empty() {
+            return false;
+        }
+        let s = s_m.rem_euclid(length);
+        self.pit_wall_openings
+            .iter()
+            .any(|&(start, end)| s >= start - 1e-9 && s <= end + 1e-9)
+    }
+
+    fn compute_pit_wall_openings(&self) -> Vec<(f64, f64)> {
+        let mut openings = Vec::new();
+        if self.pit_lane.length_m <= 0.0 || self.samples.frames().is_empty() {
+            return openings;
+        }
+        for barrier in &self.pack.barriers {
+            if barrier.kind != BarrierKind::PitWall {
+                continue;
+            }
+            let start = barrier.start_s_m;
+            let end = barrier.end_s_m;
+            if !(start.is_finite() && end.is_finite()) || end <= start || start < 0.0 {
+                continue;
+            }
+            let sign = match barrier.side {
+                Side::Left => 1.0,
+                Side::Right => -1.0,
+            };
+            let steps = ((end - start) / BARRIER_SPAN_SAMPLE_STEP_M).ceil().max(1.0) as usize;
+            let mut current: Option<(f64, f64)> = None;
+            for step in 0..=steps {
+                let s = start + (end - start) * step as f64 / steps as f64;
+                let frame = self.samples.at_s(s);
+                let wx = frame.x + frame.left_x * sign * barrier.offset_m;
+                let wz = frame.z + frame.left_z * sign * barrier.offset_m;
+                let within =
+                    self.pit_lane.project(wx, wz).distance_m <= PIT_WALL_OPENING_HALF_WIDTH_M;
+                match (&mut current, within) {
+                    (None, true) => current = Some((s, s)),
+                    (Some((_, opening_end)), true) => *opening_end = s,
+                    (Some(interval), false) => {
+                        if interval.1 > interval.0 {
+                            openings.push(*interval);
+                        }
+                        current = None;
+                    }
+                    (None, false) => {}
+                }
+            }
+            if let Some(interval) = current
+                && interval.1 > interval.0
+            {
+                openings.push(interval);
+            }
+        }
+        // Keep the intervals independent of the barrier order in the pack.
+        openings.sort_by(|a, b| a.0.total_cmp(&b.0));
+        openings
+    }
+
+    fn barrier_spans_at(&self, s_m: f64) -> (Option<&Barrier>, Option<&Barrier>) {
+        let length = self.samples.length_m();
+        let s = if length > 0.0 {
+            s_m.rem_euclid(length)
+        } else {
+            0.0
+        };
+        let mut left = None;
+        let mut right = None;
+        for barrier in &self.pack.barriers {
+            if !station_in_span(barrier.start_s_m, barrier.end_s_m, s, length) {
+                continue;
+            }
+            match barrier.side {
+                Side::Left => left = Some(barrier),
+                Side::Right => right = Some(barrier),
+            }
+        }
+        (left, right)
     }
 
     /// Lane station from which a car steering onto the pit path is committed
@@ -918,24 +1045,129 @@ impl TrackGeometry {
         self.pit_lane.box_lane_s_m(slot)
     }
 
-    /// Left and right barrier offsets from the centreline at `s_m`, metres.
+    /// Left and right barrier offsets from the centreline at `s_m`, metres:
+    /// the active barrier span at the exact station (piecewise constant, no
+    /// centreline-frame lag); a side without a covering barrier falls back to
+    /// the track edge plus `PIT_LANE_EDGE_MARGIN_M`.
     pub fn barrier_offsets(&self, s_m: f64) -> (f64, f64) {
-        let frames = self.samples.frames();
-        if frames.is_empty() {
-            let (left, right) = self.width_at(s_m);
-            return (left + 1.0, right + 1.0);
-        }
+        let (left, right) = self.barrier_spans_at(s_m);
+        let (left_width, right_width) = self.width_at(s_m);
+        (
+            left.map_or(left_width + PIT_LANE_EDGE_MARGIN_M, |b| b.offset_m),
+            right.map_or(right_width + PIT_LANE_EDGE_MARGIN_M, |b| b.offset_m),
+        )
+    }
+
+    /// Barrier contact on `side` at `s_m`: the active barrier span at the
+    /// exact station, with the opening state for a pit wall.
+    pub fn barrier_contact(&self, s_m: f64, side: Side) -> BarrierContact {
         let length = self.samples.length_m();
         let s = if length > 0.0 {
             s_m.rem_euclid(length)
         } else {
             0.0
         };
-        let index = frames
-            .partition_point(|frame| frame.s_m <= s)
-            .saturating_sub(1)
-            .min(frames.len() - 1);
-        (self.left_barrier_m[index], self.right_barrier_m[index])
+        let barrier = match side {
+            Side::Left => self.barrier_spans_at(s).0,
+            Side::Right => self.barrier_spans_at(s).1,
+        };
+        match barrier {
+            Some(barrier) => BarrierContact {
+                offset_m: barrier.offset_m,
+                kind: barrier.kind,
+                open: barrier.kind == BarrierKind::PitWall && self.in_pit_wall_opening(s),
+            },
+            None => {
+                let (left, right) = self.width_at(s);
+                let width = match side {
+                    Side::Left => left,
+                    Side::Right => right,
+                };
+                BarrierContact {
+                    offset_m: width + PIT_LANE_EDGE_MARGIN_M,
+                    kind: BarrierKind::ConcreteWall,
+                    open: false,
+                }
+            }
+        }
+    }
+
+    /// Smallest left and right barrier offsets touching `s_m ± half_window_m`.
+    pub fn barrier_offsets_near(&self, s_m: f64, half_window_m: f64) -> (f64, f64) {
+        let length = self.samples.length_m();
+        let fallback = self.barrier_offsets(s_m);
+        if length <= 0.0 {
+            return fallback;
+        }
+        let s = s_m.rem_euclid(length);
+        let mut left: Option<f64> = None;
+        let mut right: Option<f64> = None;
+        for barrier in &self.pack.barriers {
+            if !span_overlaps_window(barrier.start_s_m, barrier.end_s_m, s, half_window_m, length) {
+                continue;
+            }
+            let slot = match barrier.side {
+                Side::Left => &mut left,
+                Side::Right => &mut right,
+            };
+            *slot = Some(slot.map_or(barrier.offset_m, |value: f64| value.min(barrier.offset_m)));
+        }
+        (left.unwrap_or(fallback.0), right.unwrap_or(fallback.1))
+    }
+
+    /// Local centreline projection around the layer at `near_s`: searches
+    /// only the centreline segments near the previous station (about ±32 m)
+    /// and falls back to the full projection when the point is far from that
+    /// stretch. Deterministic and allocation-free.
+    pub fn project_local_near(&self, x: f64, z: f64, near_s: f64) -> TrackPoint {
+        let frames = self.samples.frames();
+        let count = frames.len();
+        let length = self.samples.length_m();
+        if count < 2 || length <= 0.0 {
+            return self.project_near(x, z, near_s);
+        }
+        let s_prev = near_s.rem_euclid(length);
+        let start_index = frames.partition_point(|frame| frame.s_m <= s_prev);
+        let base = if start_index == 0 { 0 } else { start_index - 1 };
+        let window = 8usize;
+        let mut best: Option<(f64, TrackPoint)> = None;
+        for offset in 0..=(2 * window) {
+            let index = (base + count + offset - window) % count;
+            let a = frames[index];
+            let b = frames[(index + 1) % count];
+            let seg_x = b.x - a.x;
+            let seg_z = b.z - a.z;
+            let len2 = seg_x * seg_x + seg_z * seg_z;
+            if len2 <= 0.0 {
+                continue;
+            }
+            let len = len2.sqrt();
+            let t = (((x - a.x) * seg_x + (z - a.z) * seg_z) / len2).clamp(0.0, 1.0);
+            let px = a.x + seg_x * t;
+            let pz = a.z + seg_z * t;
+            let dx = x - px;
+            let dz = z - pz;
+            let dist2 = dx * dx + dz * dz;
+            let left_x = -seg_z / len;
+            let left_z = seg_x / len;
+            let mut s = (a.s_m + len * t).rem_euclid(length);
+            if s > length - 1e-3 {
+                s = 0.0;
+            }
+            if best.is_none_or(|(best_dist2, _)| dist2 < best_dist2) {
+                best = Some((
+                    dist2,
+                    TrackPoint {
+                        s,
+                        d: dx * left_x + dz * left_z,
+                    },
+                ));
+            }
+        }
+        match best {
+            Some((dist2, point)) if dist2 <= 100.0 => point,
+            _ => self.project_near(x, z, near_s),
+        }
     }
 
     pub fn frame(&self, s_m: f64) -> Frame {
@@ -1243,36 +1475,22 @@ impl TrackModel for TrackGeometry {
     fn barrier_offsets(&self, s_m: f64) -> Option<(f64, f64)> {
         Some(TrackGeometry::barrier_offsets(self, s_m))
     }
-}
 
-/// Left and right barrier offsets at each centreline frame, from the pack's
-/// barrier segments; a side without a covering barrier falls back to the
-/// track edge plus `PIT_LANE_EDGE_MARGIN_M`.
-fn barrier_offsets_per_frame(
-    pack: &TrackPack,
-    samples: &CenterlineSamples,
-) -> (Vec<f64>, Vec<f64>) {
-    let frames = samples.frames();
-    let length = samples.length_m();
-    let mut left = Vec::with_capacity(frames.len());
-    let mut right = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let mut left_offset = None;
-        let mut right_offset = None;
-        for barrier in &pack.barriers {
-            if !station_in_span(barrier.start_s_m, barrier.end_s_m, frame.s_m, length) {
-                continue;
-            }
-            match barrier.side {
-                Side::Left => left_offset = Some(barrier.offset_m),
-                Side::Right => right_offset = Some(barrier.offset_m),
-            }
-        }
-        let (width_left, width_right) = pack.width_profile.sample(frame.s_m, length);
-        left.push(left_offset.unwrap_or(width_left + PIT_LANE_EDGE_MARGIN_M));
-        right.push(right_offset.unwrap_or(width_right + PIT_LANE_EDGE_MARGIN_M));
+    fn barrier_contact(&self, s_m: f64, side: Side) -> Option<BarrierContact> {
+        Some(TrackGeometry::barrier_contact(self, s_m, side))
     }
-    (left, right)
+
+    fn barrier_offsets_near(&self, s_m: f64, half_window_m: f64) -> Option<(f64, f64)> {
+        Some(TrackGeometry::barrier_offsets_near(
+            self,
+            s_m,
+            half_window_m,
+        ))
+    }
+
+    fn project_local_near(&self, x: f64, z: f64, near_s: f64) -> TrackPoint {
+        TrackGeometry::project_local_near(self, x, z, near_s)
+    }
 }
 
 /// Racing-line lateral offset at `s_m`, metres, interpolated between the
@@ -1318,6 +1536,30 @@ fn station_in_span(start_s_m: f64, end_s_m: f64, s_m: f64, length_m: f64) -> boo
     } else {
         s >= start_s_m || s <= end_s_m
     }
+}
+
+/// True when the closed-lap interval `start_s_m..=end_s_m` overlaps the
+/// station window `s_m ± half_window_m`.
+fn span_overlaps_window(
+    start_s_m: f64,
+    end_s_m: f64,
+    s_m: f64,
+    half_window_m: f64,
+    length_m: f64,
+) -> bool {
+    if length_m <= 0.0 {
+        return false;
+    }
+    let window_start = s_m - half_window_m;
+    let window_end = s_m + half_window_m;
+    for shift in [-length_m, 0.0, length_m] {
+        let start = start_s_m + shift;
+        let end = end_s_m + shift;
+        if start <= window_end && end >= window_start {
+            return true;
+        }
+    }
+    false
 }
 
 /// Arc-length frame at one centreline station.
@@ -2633,6 +2875,14 @@ impl TrackPack {
                             max_width + BARRIER_EDGE_MARGIN_M
                         ));
                     }
+                    let (min_stretch, min_s) = barrier_offset_min_stretch(samples, barrier);
+                    if min_stretch <= BARRIER_FOLD_MIN_STRETCH {
+                        let radius = barrier.offset_m / (1.0 - min_stretch).max(1e-9);
+                        problems.push(format!(
+                            "barrier `{}` on {side_label} has a folded inside offset {:.2} m: it exceeds the local corner radius {:.2} m near s = {:.2} m (offset curve stretch {:.3})",
+                            barrier.name, barrier.offset_m, radius, min_s, min_stretch
+                        ));
+                    }
                 }
             }
         }
@@ -2977,6 +3227,54 @@ fn validate_ordered_spans(
         }
         previous = Some((label, start, end));
     }
+}
+
+/// Minimum along-track stretch `dP/ds · T = 1 - d·k` of a barrier's offset
+/// curve over its span, and the station where it occurs. `d` is the signed
+/// lateral offset (left positive) and `k` the signed centreline curvature
+/// (positive for a left turn). An inside offset that exceeds the local corner
+/// radius makes the stretch reach zero and the parallel curve folds through
+/// itself.
+fn barrier_offset_min_stretch(samples: &CenterlineSamples, barrier: &Barrier) -> (f64, f64) {
+    let length = samples.length_m();
+    if length <= 0.0 {
+        return (1.0, barrier.start_s_m);
+    }
+    let sign = match barrier.side {
+        Side::Left => 1.0,
+        Side::Right => -1.0,
+    };
+    let d = sign * barrier.offset_m;
+    let start = barrier.start_s_m.max(0.0);
+    let end = barrier.end_s_m.min(length);
+    if end <= start {
+        return (1.0, start);
+    }
+    let steps = ((end - start) / BARRIER_SPAN_SAMPLE_STEP_M).ceil().max(1.0) as usize;
+    let ds = BARRIER_SPAN_SAMPLE_STEP_M;
+    let mut min_stretch = f64::INFINITY;
+    let mut min_s = start;
+    for step in 0..=steps {
+        let s = start + (end - start) * step as f64 / steps as f64;
+        let before = samples.at_s(s - ds);
+        let after = samples.at_s(s + ds);
+        let h0 = before.tangent_z.atan2(before.tangent_x);
+        let h1 = after.tangent_z.atan2(after.tangent_x);
+        let mut delta = h1 - h0;
+        while delta > std::f64::consts::PI {
+            delta -= std::f64::consts::TAU;
+        }
+        while delta < -std::f64::consts::PI {
+            delta += std::f64::consts::TAU;
+        }
+        let curvature = delta / (2.0 * ds);
+        let stretch = 1.0 - d * curvature;
+        if stretch < min_stretch {
+            min_stretch = stretch;
+            min_s = s;
+        }
+    }
+    (min_stretch, min_s)
 }
 
 fn width_on_side(profile: &WidthProfile, s_m: f64, length_m: f64, side: Side) -> f64 {

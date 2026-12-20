@@ -2867,3 +2867,23 @@ fn kerb_contact_is_full_on_a_kerb_strip_and_zero_on_track_and_past_it() {
         "contact is bounded: {opposite_contact}"
     );
 }
+
+#[test]
+fn validator_rejects_folded_inside_barrier_offsets() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/tracks/monza.json");
+    let mut pack = TrackPack::load(&path).expect("the shipped Monza pack loads");
+    for barrier in &mut pack.barriers {
+        if barrier.name == "rettifilo_left" {
+            barrier.offset_m = 16.0;
+        }
+    }
+    let problems = pack
+        .validate()
+        .expect_err("a folded inside offset is rejected");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("folded inside offset")),
+        "expected a folded inside offset problem, got {problems:?}"
+    );
+}

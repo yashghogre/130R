@@ -34,8 +34,9 @@ use crate::session::{
     LaunchOutcome, PIT_BOX_HALF_LENGTH_M, PIT_BOX_HALF_WIDTH_M, PIT_STOP_MAX_SPEED_KMH,
     PIT_STOP_TICKS, PitPhase, Session, SessionConfig, SessionSnapshot,
 };
-use crate::sim::{CAR_HALF_WIDTH_M, DEFAULT_SUBSTEPS, WALL_IMPACT_SPEED_LOSS_MS};
+use crate::sim::DEFAULT_SUBSTEPS;
 use crate::track::{TrackGeometry, TrackModel, TrackPoint};
+use crate::wall::resolve_wall_contact;
 
 /// Five-red-light start: seconds of the pre-start (engine rev) window before
 /// the first red light, s (research §1.3: five-second blue Pre-Start window).
@@ -1688,14 +1689,11 @@ impl AiCar {
         // Physics step, wall contact, lap timing and pit-box stop timing.
         self.car.step(&controls, &assists, dt, self.substeps);
         let prev_s = self.track_point.s;
-        let mut after = project_ai(track, self.car.state.x, self.car.state.y, prev_s);
-        let x = self.car.state.x;
-        let z = self.car.state.y;
-        let in_corridor =
-            self.pit_stage.in_lane() || in_pit_zone(track, after.s) && track.in_pit_corridor(x, z);
-        if !in_corridor {
-            after = resolve_ai_wall(&mut self.car, track, after);
-        }
+        let mut after = track.project_local_near(self.car.state.x, self.car.state.y, prev_s);
+        after = resolve_wall_contact(track, &mut self.car, after);
+        let in_corridor = self.pit_stage.in_lane()
+            || in_pit_zone(track, after.s)
+                && track.in_pit_corridor(self.car.state.x, self.car.state.y);
         let touches_track = track.car_touches_track(
             self.car.state.x,
             self.car.state.y,
@@ -1932,108 +1930,6 @@ fn in_pit_zone(track: &TrackGeometry, s_m: f64) -> bool {
     let before_entry = (entry - s).rem_euclid(length) <= 90.0;
     let after_exit = (s - exit).rem_euclid(length) <= 160.0;
     before_entry || after_exit
-}
-
-/// Local centreline projection for an AI car that moved from `prev_s`:
-/// searches only the centreline segments around the previous station (about
-/// ±32 m) and falls back to the full projection when the car is far from that
-/// stretch.
-fn project_ai(track: &TrackGeometry, x: f64, z: f64, prev_s: f64) -> TrackPoint {
-    let frames = track.samples().frames();
-    let count = frames.len();
-    let length = track.length_m();
-    if count < 2 || length <= 0.0 {
-        return track.project_near(x, z, prev_s);
-    }
-    let s_prev = prev_s.rem_euclid(length);
-    let start_index = frames.partition_point(|frame| frame.s_m <= s_prev);
-    let base = if start_index == 0 { 0 } else { start_index - 1 };
-    let window = 8usize;
-    let mut best: Option<(f64, TrackPoint)> = None;
-    for offset in 0..=(2 * window) {
-        let index = (base + count + offset - window) % count;
-        let a = frames[index];
-        let b = frames[(index + 1) % count];
-        let seg_x = b.x - a.x;
-        let seg_z = b.z - a.z;
-        let len2 = seg_x * seg_x + seg_z * seg_z;
-        if len2 <= 0.0 {
-            continue;
-        }
-        let len = len2.sqrt();
-        let t = (((x - a.x) * seg_x + (z - a.z) * seg_z) / len2).clamp(0.0, 1.0);
-        let px = a.x + seg_x * t;
-        let pz = a.z + seg_z * t;
-        let dx = x - px;
-        let dz = z - pz;
-        let dist2 = dx * dx + dz * dz;
-        let left_x = -seg_z / len;
-        let left_z = seg_x / len;
-        let mut s = (a.s_m + len * t).rem_euclid(length);
-        if s > length - 1e-3 {
-            s = 0.0;
-        }
-        if best.is_none_or(|(best_dist2, _)| dist2 < best_dist2) {
-            best = Some((
-                dist2,
-                TrackPoint {
-                    s,
-                    d: dx * left_x + dz * left_z,
-                },
-            ));
-        }
-    }
-    match best {
-        // Within 10 m of the centreline stretch: trust the local projection.
-        Some((dist2, point)) if dist2 <= 100.0 => point,
-        _ => track.project_near(x, z, prev_s),
-    }
-}
-
-/// Wall contact for an AI car: clamps the car to the barrier, removes the
-/// velocity into the wall and applies Aero damage above the impact threshold.
-fn resolve_ai_wall(car: &mut Car, track: &TrackGeometry, after: TrackPoint) -> TrackPoint {
-    let (left_barrier, right_barrier) = track.barrier_offsets(after.s);
-    let left_limit = left_barrier - CAR_HALF_WIDTH_M;
-    let right_limit = -(right_barrier - CAR_HALF_WIDTH_M);
-    let hit_left = after.d > left_limit;
-    let hit_right = after.d < right_limit;
-    if !hit_left && !hit_right {
-        return after;
-    }
-    let clamped_d = if hit_left { left_limit } else { right_limit };
-    let (cx, cz, track_yaw) = track.centerline(after.s);
-    let (sin_track, cos_track) = track_yaw.sin_cos();
-    let (tangent_x, tangent_z) = (cos_track, sin_track);
-    let (left_x, left_z) = (-sin_track, cos_track);
-    let x = cx + left_x * clamped_d;
-    let z = cz + left_z * clamped_d;
-    let impact_speed = {
-        let s = &mut car.state;
-        let (sin_yaw, cos_yaw) = s.yaw.sin_cos();
-        let vx = s.u * cos_yaw - s.v * sin_yaw;
-        let vz = s.u * sin_yaw + s.v * cos_yaw;
-        let lateral = vx * left_x + vz * left_z;
-        let impact_speed = if hit_left { lateral } else { -lateral };
-        let forward = vx * tangent_x + vz * tangent_z;
-        let kept_forward = if impact_speed >= AERO_DAMAGE_MIN_IMPACT_MS {
-            forward / (1.0 + impact_speed / WALL_IMPACT_SPEED_LOSS_MS)
-        } else {
-            forward
-        };
-        let new_vx = tangent_x * kept_forward;
-        let new_vz = tangent_z * kept_forward;
-        s.x = x;
-        s.y = z;
-        s.u = new_vx * cos_yaw + new_vz * sin_yaw;
-        s.v = -new_vx * sin_yaw + new_vz * cos_yaw;
-        impact_speed
-    };
-    car.apply_impact(impact_speed);
-    TrackPoint {
-        s: after.s,
-        d: clamped_d,
-    }
 }
 
 /// Deepest overlap between the three contact circles of two cars: returns the

@@ -6885,7 +6885,7 @@
       "start_s_m": 322.0,
       "end_s_m": 410.0,
       "side": "left",
-      "offset_m": 12.0,
+      "offset_m": 11.0,
       "kind": "guardrail"
     },
     {
@@ -7013,7 +7013,7 @@
       "start_s_m": 3420.0,
       "end_s_m": 3520.0,
       "side": "left",
-      "offset_m": 12.0,
+      "offset_m": 10.0,
       "kind": "guardrail"
     },
     {
@@ -7045,7 +7045,7 @@
       "start_s_m": 3840.0,
       "end_s_m": 4160.0,
       "side": "left",
-      "offset_m": 12.0,
+      "offset_m": 10.0,
       "kind": "guardrail"
     },
     {

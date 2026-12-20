@@ -209,7 +209,7 @@ const BARRIERS_LEFT: &[(&str, f64, f64, f64, BarrierKind)] = &[
         "rettifilo_left",
         590.0,
         720.0,
-        16.0,
+        10.5,
         BarrierKind::ConcreteWall,
     ),
     (
@@ -233,7 +233,7 @@ const BARRIERS_LEFT: &[(&str, f64, f64, f64, BarrierKind)] = &[
         14.0,
         BarrierKind::Guardrail,
     ),
-    ("roggia_left", 1790.0, 1930.0, 22.0, BarrierKind::Guardrail),
+    ("roggia_left", 1790.0, 1930.0, 14.0, BarrierKind::Guardrail),
     (
         "lesmo_approach_left",
         1930.0,
@@ -302,7 +302,7 @@ const BARRIERS_RIGHT: &[(&str, f64, f64, f64, BarrierKind)] = &[
         "rettifilo_right",
         590.0,
         720.0,
-        16.0,
+        9.5,
         BarrierKind::ConcreteWall,
     ),
     (
@@ -326,7 +326,7 @@ const BARRIERS_RIGHT: &[(&str, f64, f64, f64, BarrierKind)] = &[
         14.0,
         BarrierKind::Guardrail,
     ),
-    ("roggia_right", 1790.0, 1930.0, 16.0, BarrierKind::Guardrail),
+    ("roggia_right", 1790.0, 1930.0, 12.0, BarrierKind::Guardrail),
     (
         "lesmo_approach_right",
         1930.0,
