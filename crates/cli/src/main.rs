@@ -78,6 +78,11 @@ const MAIN_ITEMS: &[&str] = &[
 
 const SETTINGS_ITEMS: usize = 6;
 const NAME_ERROR: &str = "Name must be 1-16 printable characters.";
+/// Scheme choices in the Time Trial setup: (name, one-line summary).
+const SCHEME_ITEMS: [(&str, &str); 2] = [
+    ("Beginner", "aids on, full racing line, WASD plus Boost"),
+    ("Advanced", "aids off, full 2026 controls"),
+];
 
 fn main() -> ExitCode {
     let default_hook = std::panic::take_hook();
@@ -135,7 +140,12 @@ fn run_game() -> ExitCode {
             }
         };
         let settings = engine::profile::Settings::default();
-        return match session_ui::run(TrackId::Monza, &settings.bindings, &settings) {
+        return match session_ui::run(
+            TrackId::Monza,
+            Preset::Advanced,
+            &settings.bindings,
+            &settings,
+        ) {
             Ok(_) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("130r: {err}");
@@ -177,6 +187,10 @@ enum Screen {
         message: Option<String>,
     },
     CircuitPicker {
+        selected: usize,
+    },
+    SchemePicker {
+        track_index: usize,
         selected: usize,
     },
     Settings {
@@ -328,9 +342,34 @@ impl App {
                     };
                 }
                 KeyCode::Enter => {
-                    let track_id = TrackId::SHIPPED[(*selected).min(TrackId::SHIPPED.len() - 1)];
+                    self.screen = Screen::SchemePicker {
+                        track_index: (*selected).min(TrackId::SHIPPED.len() - 1),
+                        selected: 1,
+                    };
+                }
+                _ => {}
+            },
+            Screen::SchemePicker {
+                track_index,
+                selected,
+            } => match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => *selected = (*selected + 1).min(SCHEME_ITEMS.len() - 1),
+                KeyCode::Esc => {
+                    self.screen = Screen::CircuitPicker {
+                        selected: *track_index,
+                    };
+                }
+                KeyCode::Enter => {
+                    let track_index = (*track_index).min(TrackId::SHIPPED.len() - 1);
+                    let track_id = TrackId::SHIPPED[track_index];
+                    let preset = if *selected == 0 {
+                        Preset::Beginner
+                    } else {
+                        Preset::Advanced
+                    };
                     let settings = self.profile().settings.clone();
-                    let outcome = session_ui::run(track_id, &settings.bindings, &settings)?;
+                    let outcome = session_ui::run(track_id, preset, &settings.bindings, &settings)?;
                     self.screen = Screen::MainMenu {
                         selected: 0,
                         message: None,
@@ -528,6 +567,10 @@ impl App {
                 self.main_menu_lines(*selected, message.as_deref())
             }
             Screen::CircuitPicker { selected } => self.circuit_picker_lines(*selected),
+            Screen::SchemePicker {
+                track_index,
+                selected,
+            } => self.scheme_picker_lines(*track_index, *selected),
             Screen::Settings { selected, message } => {
                 self.settings_lines(*selected, message.as_deref())
             }
@@ -590,6 +633,23 @@ impl App {
         for (index, track_id) in TrackId::SHIPPED.iter().enumerate() {
             let marker = if index == selected { ">" } else { " " };
             lines.push(format!("  {marker} {}", track_id.display_name()));
+        }
+        lines.push(String::new());
+        lines.push("  Up/Down move   Enter start   Esc back".to_string());
+        lines
+    }
+
+    fn scheme_picker_lines(&self, track_index: usize, selected: usize) -> Vec<String> {
+        let track_id = TrackId::SHIPPED[track_index.min(TrackId::SHIPPED.len() - 1)];
+        let mut lines = vec![
+            "  130R - Time Trial - Select scheme".to_string(),
+            String::new(),
+            format!("  Circuit: {}", track_id.display_name()),
+            String::new(),
+        ];
+        for (index, (name, detail)) in SCHEME_ITEMS.iter().enumerate() {
+            let marker = if index == selected { ">" } else { " " };
+            lines.push(format!("  {marker} {name:<8}  {detail}"));
         }
         lines.push(String::new());
         lines.push("  Up/Down move   Enter start   Esc back".to_string());

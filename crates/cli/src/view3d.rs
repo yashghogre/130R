@@ -28,8 +28,8 @@ use crate::render::camera::{CameraPose, CameraRig, CarPose};
 use crate::render::car::{
     CarMesh, CarVisual, INSTANCES_PER_CAR, WHEEL_RADIUS_M, push_car_instances, team_palette,
 };
-use crate::render::math::Vec3;
-use crate::render::scenery::{bank_rise, build_scenery, elevation_at};
+use crate::render::math::{Mat4, Vec3};
+use crate::render::scenery::{bank_rise, build_racing_line, build_scenery, elevation_at};
 use crate::render::{FrameParams, Instance, Renderer};
 use crate::session_ui::{self, PauseState, SessionOutcome, View};
 use crate::textmode::{INK_ACCENT, INK_DIM};
@@ -190,7 +190,11 @@ fn run_inner(
     }
 
     crate::debug_log::log("3D view: building scenery mesh");
-    let world = build_scenery(track);
+    let mut world = build_scenery(track);
+    // The full racing line is part of the static world only in Beginner.
+    if config.preset.assists().racing_line {
+        world.append_transformed(&build_racing_line(track), &Mat4::IDENTITY);
+    }
     let car_mesh = CarMesh::build();
     crate::debug_log::log("3D view: scenery built; creating renderer");
     let initial_dims = tier::dims(settings.resolution_tier);
@@ -253,7 +257,8 @@ fn run_loop(
     let mut prev = session.snapshot();
     let mut current = prev;
 
-    let mut view = View::new(track, layout.cols, layout.rows, bindings);
+    let mut view = View::new(track, layout.cols, layout.rows, bindings, config.preset);
+    let input_layout = session_ui::layout_for(config.preset);
     let hints = view.hints.clone();
     let mut top_rows = layout.top_rows();
     let mut bottom_rows = layout.bottom_rows();
@@ -366,6 +371,7 @@ fn run_loop(
                         &key,
                         &mut state,
                         bindings,
+                        input_layout,
                         &mut held,
                         &mut actions_pending,
                         &mut || {
@@ -727,7 +733,7 @@ fn compose_hud(
     if snapshot.mfd.open && state == PauseState::Running {
         view.draw_mfd_status(snapshot, layout.rows - 2, layout.rows - 1);
     } else {
-        let status = session_ui::status_line(state, camera, bindings);
+        let status = session_ui::status_line(state, camera, bindings, view.layout);
         let status_ink = if state == PauseState::Running {
             INK_DIM
         } else {

@@ -804,6 +804,16 @@ fn enter_circuit_session(session: &mut TerminalSession, circuit_label: &str) {
         });
     }
     session.send(b"\r");
+    let circuit_line = format!("Circuit: {circuit_label}");
+    session.wait_for_screen(&[
+        "Select scheme",
+        &circuit_line,
+        "Beginner",
+        "Advanced",
+        "Enter start",
+    ]);
+    // Advanced is highlighted by default.
+    session.send(b"\r");
     let title = format!("130R | {circuit_label} | Time Trial | Advanced");
     session.wait_for_screen(&[
         title.as_str(),
@@ -907,6 +917,114 @@ fn menu_time_trial_drives_monza_in_textmode_with_pause_and_quit_confirmation() {
         "the main menu stays in the alternate screen"
     );
     session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn scheme_picker_applies_beginner_with_racing_line_and_advanced_hides_it() {
+    let dir = TempDir::new("scheme-beginner");
+    seed_profile(dir.path(), "Yash");
+    let path = std::env::temp_dir().join(format!("130r-beginner-pty-{}.bin", std::process::id()));
+    let _ = fs::remove_file(&path);
+    let path_text = path.to_str().expect("temp path is UTF-8").to_string();
+    let config_dir = dir.path().to_str().expect("utf-8 temp config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config_dir),
+        ("130R_SESSION_LOG", &path_text),
+    ]);
+    enter_circuit_picker(&mut session);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Time Trial - Select scheme",
+        "Circuit: Monza",
+        "Beginner",
+        "Advanced",
+        "Enter start",
+    ]);
+    // Advanced is highlighted first; Up moves the choice to Beginner.
+    session.wait_until("Advanced highlighted by default", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Advanced"))
+    });
+    session.send(UP);
+    session.wait_until("Beginner highlighted", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Beginner"))
+    });
+    session.send(b"\r");
+
+    // Beginner session: title, racing line on the Textmode map and the HUD
+    // flag, and only the WASD plus Boost key hints.
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Beginner",
+        "SPEED",
+        "RACING LINE ON",
+        "W throttle",
+        "Space Boost",
+    ]);
+    let screen = session.parser.screen().contents();
+    assert!(
+        screen.contains('•'),
+        "Beginner Textmode map should draw the racing line; screen:\n{screen}"
+    );
+    for absent in [
+        "reset to track",
+        "half pedals",
+        "shift",
+        "aero",
+        "overtake",
+        "brake bias",
+        "MFD",
+    ] {
+        assert!(
+            !screen.contains(absent),
+            "Beginner hints should not mention {absent}; screen:\n{screen}"
+        );
+    }
+
+    // The reduced key set drives: W accelerates and the automatic gearbox shifts.
+    session.send(&[b'w'; 12]);
+    session.wait_until("Beginner speed above zero", |screen| {
+        hud_speed_kmh(screen).is_some_and(|speed| speed > 0.0)
+    });
+    // Advanced-only keys do nothing harmful in Beginner, and Esc still pauses.
+    session.send(b"e");
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+
+    // The saved session log records the chosen Beginner scheme.
+    assert!(
+        path.exists(),
+        "the Beginner session should save its input log"
+    );
+    let saved = engine::InputLog::load(&path).expect("load the Beginner session log");
+    assert_eq!(saved.preset, engine::Preset::Beginner);
+    assert!(saved.tick_count() > 0);
+    let _ = fs::remove_file(&path);
+
+    // A second session in Advanced hides the racing line and lists the full controls.
+    enter_monza_session(&mut session);
+    session.wait_for_screen(&["130R | Monza | Time Trial | Advanced", "SPEED"]);
+    let screen = session.parser.screen().contents();
+    assert!(
+        !screen.contains('•') && !screen.contains("RACING LINE ON"),
+        "Advanced must hide the racing line; screen:\n{screen}"
+    );
+    assert!(
+        screen.contains('█') && screen.contains("R reset to track"),
+        "Advanced keeps its full controls and map; screen:\n{screen}"
+    );
+
+    session.send(&[0x03]);
     let status = session.wait_for_exit();
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
     session.drain_output();
@@ -1100,6 +1218,14 @@ fn circuit_picker_starts_buddh_and_its_log_replays_headlessly() {
     });
     session.send(b"\r");
     session.wait_for_screen(&[
+        "Select scheme",
+        "Circuit: Buddh",
+        "Beginner",
+        "Advanced",
+        "Enter start",
+    ]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
         "130R | Buddh | Time Trial | Advanced",
         "SPEED",
         "GEAR",
@@ -1185,6 +1311,14 @@ fn menu_time_trial_lists_cota_and_records_a_replayable_cota_log() {
     session.wait_for_screen(&["> Buddh"]);
     session.send(DOWN);
     session.wait_for_screen(&["> COTA"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select scheme",
+        "Circuit: COTA",
+        "Beginner",
+        "Advanced",
+        "Enter start",
+    ]);
     session.send(b"\r");
     session.wait_for_screen(&[
         "130R | COTA | Time Trial | Advanced",

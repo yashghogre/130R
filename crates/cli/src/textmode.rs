@@ -253,6 +253,16 @@ impl Grid {
     }
 }
 
+/// Glyph drawn on the map for the racing line in Beginner (render-only).
+const RACING_LINE_GLYPH: char = '•';
+/// Longitudinal deceleration below which the racing line is drawn as braking,
+/// m/s^2, from the slope of the track's speed profile (render-only; the pack
+/// profile brakes at about -30 m/s^2 and accelerates at about +11 m/s^2).
+const RACING_LINE_BRAKE_ACCEL_MS2: f64 = -3.0;
+/// Longitudinal acceleration above which the racing line is drawn as full
+/// throttle, m/s^2 (render-only; corners sit near zero).
+const RACING_LINE_THROTTLE_ACCEL_MS2: f64 = 1.0;
+
 /// Heading arrows in 45 degree steps starting at `+x` (east, screen right).
 const ARROWS: [char; 8] = ['→', '↗', '↑', '↖', '←', '↙', '↓', '↘'];
 
@@ -287,8 +297,9 @@ pub struct TrackMap {
 
 impl TrackMap {
     /// Builds the map layer for terminal rows `row_offset..screen_rows - 1`
-    /// (the last row is reserved for the hint line).
-    pub fn new(track: &TrackGeometry, cols: usize, screen_rows: usize) -> Self {
+    /// (the last row is reserved for the hint line). `racing_line` draws the
+    /// Beginner racing line over the road in braking/coast/throttle colours.
+    pub fn new(track: &TrackGeometry, cols: usize, screen_rows: usize, racing_line: bool) -> Self {
         let row_offset = 5usize.min(screen_rows.saturating_sub(1));
         let map_rows = screen_rows.saturating_sub(row_offset + 1).max(1);
         let frames = track.samples().frames();
@@ -338,6 +349,10 @@ impl TrackMap {
             let a = frames[index];
             let b = frames[(index + 1) % frames.len()];
             map.line(a.x, a.z, b.x, b.z, INK_ROAD);
+        }
+
+        if racing_line {
+            map.draw_racing_line(track);
         }
 
         // Start/finish line and the two sector lines across the track width.
@@ -400,6 +415,45 @@ impl TrackMap {
             if col >= 0 && row >= 0 {
                 self.put_base(col as usize, row as usize, '█', ink, false);
             }
+        }
+    }
+
+    /// Draws the racing line over the road cells: braking segments red, full
+    /// throttle green and coasting or steady-corner segments amber, classified
+    /// from the slope of the pack's speed profile.
+    fn draw_racing_line(&mut self, track: &TrackGeometry) {
+        let pack = track.pack();
+        let frames = track.samples().frames();
+        let offsets = &pack.racing_line.offset_m;
+        let speeds = &pack.racing_line.speed_kmh;
+        let count = frames.len();
+        if count == 0 || offsets.len() != count || speeds.len() != count {
+            return;
+        }
+        let length = track.length_m();
+        for index in 0..count {
+            let next = (index + 1) % count;
+            let frame = frames[index];
+            let end_s = if next == 0 {
+                frames[next].s_m + length
+            } else {
+                frames[next].s_m
+            };
+            let ds = (end_s - frame.s_m).max(1e-6);
+            let v0 = speeds[index] / 3.6;
+            let v1 = speeds[next] / 3.6;
+            let accel = (v1 * v1 - v0 * v0) / (2.0 * ds);
+            let ink = if accel < RACING_LINE_BRAKE_ACCEL_MS2 {
+                INK_BAD
+            } else if accel > RACING_LINE_THROTTLE_ACCEL_MS2 {
+                INK_GOOD
+            } else {
+                INK_WARN
+            };
+            let x = frame.x + frame.left_x * offsets[index];
+            let z = frame.z + frame.left_z * offsets[index];
+            let (col, row) = self.cell_of(x, z);
+            self.put_base(col, row, RACING_LINE_GLYPH, ink, true);
         }
     }
 

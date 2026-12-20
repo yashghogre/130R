@@ -1,15 +1,19 @@
-# Advanced 2026 controls and MFD
+# Driver controls: Advanced 2026 controls, MFD and Beginner scheme
 
 This page documents the Advanced scheme's 2026 driver controls, the Multi-Function
-Display (MFD) and the HUD signals that show them. Every default key is rebindable
-in **Settings → Key bindings**; the Arrow layout keeps the same non-driving keys.
-The simulation stays deterministic: all of these controls are canonical
-`ActionState` bits logged per tick (`130RLOG3`, four bytes per tick).
+Display (MFD), the HUD signals that show them, and the Beginner scheme with its
+automatic aids and racing line. Time Trial setup asks for the circuit and then
+the scheme (Beginner or Advanced); the choice fixes the key layout, the assist
+flags and what the 3D view and Textmode draw for that session. Every default key
+is rebindable in **Settings → Key bindings**; the Arrow layout keeps the same
+non-driving keys. The simulation stays deterministic: all of these controls are
+canonical `ActionState` bits logged per tick (`130RLOG3`, four bytes per tick).
 
 Sources for the rules: the 2026 regulations summary in the design research report
 (`.devlocal/research/terminal-f1-game-design.md`, §1.1, §1.2, §3.2, §5.7 and
 §7.1–§7.3). Numbers marked **tuned** are game-balance constants documented beside
-their definition in `crates/engine/src/car.rs` or `crates/engine/src/input.rs`.
+their definition in `crates/engine/src/car.rs`, `crates/engine/src/input.rs` or
+`crates/engine/src/sim.rs`.
 
 ## Default Advanced keys
 
@@ -35,9 +39,37 @@ their definition in `crates/engine/src/car.rs` or `crates/engine/src/input.rs`.
 | `C` | Camera cycle | 3D view only: Chase camera → T-cam → Cockpit camera. |
 | `Esc` | Pause | Freezes the session clock; `Q` then `Y` confirms quitting. |
 
-Beginner keeps `W`, `A`, `S`, `D`, `Space`, `Esc` and `C` with automatic
-gearbox, traction control, ABS, pedal help and automatic Active Aero. Overtake
-Mode and energy management stay automatic for Beginner in the Beginner scheme pass.
+## Beginner scheme
+
+Beginner drives with `W` throttle, `S` brake, `A`/`D` steer, `Space` Boost
+(hold), `Esc` pause and `C` camera cycle — nothing else is bound. Every aid is
+an independent boolean flag in `Assists` (`crates/engine/src/car.rs`); the
+Beginner preset sets all of them and Advanced (`Assists::default()`) leaves all
+of them off. Launch assist and Pit Assist are already flags in the Beginner
+preset but have no behaviour yet: Launch assist arrives with the race start and
+Pit Assist with pit stops.
+
+| Aid | Source / tuning | What Beginner does | Measured (headless Monza or test track) |
+| --- | --- | --- | --- |
+| Steering assist | research §7.1; tuned in Spike 2 | 0.30 s steer-in ramp (speed scaled), lock capped at 0.92× the grip-limited angle; self-centres on release | Rest ramp 116 ticks vs Advanced 85; at 200 km/h held steer the angle is 0.0374 vs 0.0512 rad (0.73×) and peak front slip 1.42° vs 3.21° |
+| Slow pedal ramps | research §7.1 | Throttle 0.25 s rise / 0.15 s fall, brake 0.18 s rise / 0.12 s fall | After 60 ms: throttle 0.24 vs 0.50, brake 0.33 vs 0.75 |
+| Slip-limited pedal help | research §4.1; thresholds in `car.rs` | Trims throttle above 0.12 rear slip (floor 0.48–0.72 by speed) and brake on lock-up slip (floor 0.15) at 28/s cut, 3/s recovery | Full-throttle launch help throttle falls to 0.54; full brake from 200 km/h brake help falls to 0.15; Advanced stays at 1.00 |
+| Automatic gearbox | spec Beginner preset | Upshifts at 12,500 rpm, downshifts below 7,000 rpm one gear at a time, ignores manual shift actions; throttle in reverse or neutral walks back to first | Climbs 1→8 under full throttle; braking from 8th steps down one gear at a time; Advanced stays in first until `E` is pressed |
+| Full traction control | research §7.1; tune in `car.rs` | Cuts rear drive torque from 0.10 rear slip to zero over the next 0.06 | 1.5 s full-throttle launch: 0 wheelspin ticks and peak rear slip 0.122, 50.3 km/h; Advanced 390 wheelspin ticks, slip clamped at 4.0, 40.6 km/h |
+| ABS | research §7.1; tune in `car.rs` | Reduces brake torque from 0.10 lock-up slip to a 5% floor | Full brake from 200 km/h in 6th: 0 locked-wheel ticks, stops in 1,277 ticks; Advanced locks the fronts 1,272 and rears 1,254 ticks, stops in 1,359 |
+| Braking assist | research §7.1 (auto-brake at braking zones); tuned | Target speed is 0.76 × the track pack racing-line speed profile at the current station. Brake pedal rises from 0 to full over 6 km/h above target; while it brakes, throttle is cut and Active Aero counts as braking | Scripted throttle-and-steer lap brakes on 24,118 ticks, 74 of them above half brake at over 120 km/h; Advanced never brakes automatically (0 ticks) |
+| Full racing line | research §7.1; track pack `racing_line` | Textmode draws a coloured `•` along the racing line over the road (red braking, amber coast/steady, green full throttle); the 3D view adds a 0.7 m ribbon along the racing line offset, 0.05 m above the road, in the same three colours; the HUD flags row shows `RACING LINE ON`. Hidden in Advanced | Textmode PTY test sees `•` only for Beginner; fake-Kitty 3D view PTY test sees `RACING LINE ON` and reduced hints only for Beginner |
+| Automatic Active Aero | spec Beginner preset | Straight Mode on full throttle inside a Straight Mode zone; closes on braking (including automatic braking), lifting or zone end | Lap spends 15,481 ticks in Straight Mode with no toggle key; Advanced stays in Corner Mode without `X` |
+| Automatic Overtake Mode and energy | spec 2026 energy rules | Overtake Mode switches on for any lap unlocked at the detection point and ignores the manual toggle; deployment and harvesting stay automatic; Boost still deploys only while its hold key is held | With a 0.9 s gap, lap 2 starts with `overtake_available` and `overtake_active` true and a 4.5 MJ capacity, no manual key; Advanced lap 2 stays inactive until `Z`. Holding `Space` with throttle adds 150 kW (750 → 900 kW) and drains about 30 kJ more in 0.2 s |
+| Off-track recovery | research §7.1 (auto-reset with time loss) | After 1.0 s continuously off the track, the car is placed on the centreline at its current station, facing forward and at rest. No lap-time penalty is added; losing speed is the time loss. Counts as a reset on the HUD | Recovery fires 998 ms after the first off-track tick, `d = 0`, speed 0, clock unchanged except elapsed ticks; Advanced stays off track with 0 resets |
+
+**Measured clean Beginner lap (headless Monza, scripted driver using only
+`W` throttle, `A`/`D` steering and the automatic aids):** lap 1 completes in
+109,932 ms with 0 off-track ticks and 0 resets; braking assist, pedal help,
+automatic gearbox (up to 8th), automatic Active Aero and automatic energy
+deployment/harvest all run during the lap. The same scripted driver in Advanced
+uses manual shifts and `X` toggles, never brakes or trims pedals automatically,
+and leaves Overtake Mode off on lap 2 until `Z` is pressed.
 
 ## Active Aero
 

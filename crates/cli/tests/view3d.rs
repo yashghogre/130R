@@ -368,6 +368,15 @@ fn enter_time_trial(session: &mut PtyTerminal) {
         "Esc back",
     ]);
     session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select scheme",
+        "Circuit: Monza",
+        "Beginner",
+        "Advanced",
+        "Enter start",
+    ]);
+    // Advanced is highlighted by default.
+    session.send(b"\r");
 }
 
 #[test]
@@ -454,6 +463,70 @@ fn fake_kitty_terminal_gets_the_3d_view_with_valid_framing_hud_cameras_and_clean
 }
 
 #[test]
+fn three_d_view_beginner_scheme_shows_racing_line_hud_and_reduced_keys() {
+    let dir = TempDir::new("3d-beginner");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "Monza", "Buddh"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select scheme",
+        "Circuit: Monza",
+        "Beginner",
+        "Advanced",
+        "Enter start",
+    ]);
+    session.wait_until("Advanced highlighted by default", |session| {
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Advanced"))
+    });
+    session.send(b"\x1b[A");
+    session.wait_until("Beginner highlighted", |session| {
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Beginner"))
+    });
+    session.send(b"\r");
+    session.wait_for_raw("first Beginner 3D view frame", |raw| {
+        first_frame_header(raw).is_some()
+    });
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Beginner",
+        "RACING LINE ON",
+        "Chase camera",
+        "W throttle",
+        "Space Boost",
+    ]);
+    let screen = session.screen();
+    for absent in ["reset to track", "half pedals", "brake bias", "MFD"] {
+        assert!(
+            !screen.contains(absent),
+            "Beginner 3D view hints should not mention {absent}; screen:\n{screen}"
+        );
+    }
+    session.wait_for_raw("steady-state Beginner 3D frames", |raw| {
+        count_occurrences(raw, b"\x1b[?2026h") >= 6
+    });
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED", "session clock frozen"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?", "Y quit to main menu"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
 fn buddh_is_selectable_in_the_3d_view_with_its_own_scenery_and_hud_title() {
     let dir = TempDir::new("3d-view-buddh");
     seed_profile(dir.path(), "Yash", None);
@@ -465,6 +538,14 @@ fn buddh_is_selectable_in_the_3d_view_with_its_own_scenery_and_hud_title() {
     session.wait_for_screen(&["Select circuit", "Monza", "Buddh"]);
     session.send(b"\x1b[B");
     session.wait_for_screen(&["> Buddh"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select scheme",
+        "Circuit: Buddh",
+        "Beginner",
+        "Advanced",
+        "Enter start",
+    ]);
     session.send(b"\r");
     session.wait_for_raw("first Buddh 3D view frame", |raw| {
         String::from_utf8_lossy(raw).contains("\x1b_Ga=T")
@@ -899,6 +980,11 @@ fn three_d_view_hud_shows_2026_controls_and_mfd_rows() {
         "BATTERY 100%",
         "BIAS 60/40",
     ]);
+    let advanced_screen = session.screen();
+    assert!(
+        !advanced_screen.contains("RACING LINE ON"),
+        "Advanced HUD must hide the racing line indicator: {advanced_screen}"
+    );
     // Wait until the steady-state loop is running so key input is read by the
     // session loop rather than the first-frame handshake.
     session.wait_for_raw("steady-state 3D frames", |raw| {

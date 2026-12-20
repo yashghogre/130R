@@ -158,6 +158,73 @@ pub fn build_scenery(track: &TrackGeometry) -> Mesh {
     mesh
 }
 
+/// Racing-line ribbon half width, m (render-only).
+const RACING_LINE_HALF_WIDTH_M: f64 = 0.35;
+/// Height above the road surface so the ribbon does not z-fight the road, m.
+const RACING_LINE_LIFT_M: f32 = 0.05;
+/// Racing-line colour while braking (render-only; matches Textmode red).
+const RACING_LINE_BRAKE_COLOUR: [f32; 3] = [0.95, 0.15, 0.10];
+/// Racing-line colour at full throttle (render-only; matches Textmode green).
+const RACING_LINE_THROTTLE_COLOUR: [f32; 3] = [0.12, 0.85, 0.25];
+/// Racing-line colour while coasting or in a steady corner (render-only;
+/// matches Textmode amber).
+const RACING_LINE_COAST_COLOUR: [f32; 3] = [1.0, 0.78, 0.10];
+/// Longitudinal deceleration below which the ribbon is braking, m/s^2,
+/// from the slope of the pack speed profile (render-only).
+const RACING_LINE_BRAKE_ACCEL_MS2: f64 = -3.0;
+/// Longitudinal acceleration above which the ribbon is full throttle, m/s^2
+/// (render-only; corners sit near zero).
+const RACING_LINE_THROTTLE_ACCEL_MS2: f64 = 1.0;
+
+/// Builds the Beginner racing-line ribbon: a strip that follows the track
+/// pack's lateral offset along the road, coloured braking, coast or throttle
+/// from the slope of its speed profile. Render-only; the 3D view adds it to
+/// the static world only in Beginner.
+pub fn build_racing_line(track: &TrackGeometry) -> Mesh {
+    let mut mesh = Mesh::new();
+    let pack = track.pack();
+    let frames = track.samples().frames();
+    let offsets = &pack.racing_line.offset_m;
+    let speeds = &pack.racing_line.speed_kmh;
+    let count = frames.len();
+    if count == 0 || offsets.len() != count || speeds.len() != count {
+        return mesh;
+    }
+    let length = track.length_m();
+    for index in 0..count {
+        let next = (index + 1) % count;
+        let s0 = frames[index].s_m;
+        let s1 = if next == 0 {
+            frames[next].s_m + length
+        } else {
+            frames[next].s_m
+        };
+        let ds = (s1 - s0).max(1e-6);
+        let v0 = speeds[index] / 3.6;
+        let v1 = speeds[next] / 3.6;
+        let accel = (v1 * v1 - v0 * v0) / (2.0 * ds);
+        let colour = if accel < RACING_LINE_BRAKE_ACCEL_MS2 {
+            RACING_LINE_BRAKE_COLOUR
+        } else if accel > RACING_LINE_THROTTLE_ACCEL_MS2 {
+            RACING_LINE_THROTTLE_COLOUR
+        } else {
+            RACING_LINE_COAST_COLOUR
+        };
+        let d0 = offsets[index];
+        let d1 = offsets[next];
+        mesh.push_quad_facing(
+            surface_point(track, s0, d0 + RACING_LINE_HALF_WIDTH_M, RACING_LINE_LIFT_M),
+            surface_point(track, s1, d1 + RACING_LINE_HALF_WIDTH_M, RACING_LINE_LIFT_M),
+            surface_point(track, s1, d1 - RACING_LINE_HALF_WIDTH_M, RACING_LINE_LIFT_M),
+            surface_point(track, s0, d0 - RACING_LINE_HALF_WIDTH_M, RACING_LINE_LIFT_M),
+            UP_ONLY,
+            colour,
+            S,
+        );
+    }
+    mesh
+}
+
 /// Raises a road deck with parapets and piers for each bridge span (the
 /// Suzuka figure-of-eight overpass). The deck top is the ordinary road ribbon
 /// at the span's elevation; the girders, underside slab, railings and piers

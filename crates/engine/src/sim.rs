@@ -21,6 +21,18 @@ pub const OFF_TRACK_GRIP: f64 = 0.45;
 /// Time added to the current lap by a reset to the track, ms (spec: reset with a
 /// penalty; the 5 s value is the spec's standard time penalty, prototype value).
 pub const RESET_PENALTY_MS: u64 = 5_000;
+/// Share of the track's racing-line speed profile that Beginner braking assist
+/// treats as its target speed (tuned: 0.76 of the pack profile keeps the
+/// assisted line inside the car's low-speed grip with the 0.92 lock margin,
+/// matching the scripted Monza driver's safety scale).
+pub const BRAKING_ASSIST_PROFILE_SCALE: f64 = 0.76;
+/// Speed above the braking-assist target over which the automatic brake pedal
+/// rises linearly from zero to full brake, km/h (tuned game balance).
+pub const BRAKING_ASSIST_BAND_KMH: f64 = 6.0;
+/// Seconds continuously off the track before Beginner off-track recovery puts
+/// the car back on the centreline, s (tuned game balance: a short kerb clip
+/// does not trigger it, a real excursion does).
+pub const OFF_TRACK_RECOVERY_DELAY_S: f64 = 1.0;
 /// Brake-bias change per key press (fraction of front bias), tuned in Spike 2.
 pub const BRAKE_BIAS_STEP: f64 = 0.01;
 /// Rearward limit of the brake-bias adjustment in the prototype (front share).
@@ -62,6 +74,12 @@ pub struct DriveSnapshot {
     pub gear: i8,
     pub throttle: f64,
     pub brake: f64,
+    /// Automatic brake pedal applied by braking assist this tick, 0..=1.
+    pub assist_brake: f64,
+    /// Pedal-help throttle scale this tick, 0..=1 (1.0 when pedal help is off).
+    pub help_throttle: f64,
+    /// Pedal-help brake scale this tick, 0..=1 (1.0 when pedal help is off).
+    pub help_brake: f64,
     pub steer_input: f64,
     pub steer_angle: f64,
     pub lateral_g: f64,
@@ -120,6 +138,9 @@ pub struct DriveSim<T: TrackModel = TestTrack> {
     pub prev_s: f64,
     pub off_track: bool,
     pub off_track_ticks: u64,
+    /// Consecutive ticks spent off the track; reset to zero back on tarmac.
+    pub off_track_recovery_ticks: u64,
+    pub assist_brake: f64,
     pub laps_completed: u32,
     pub lap_start_tick: u64,
     pub last_lap_ms: Option<u64>,
@@ -156,6 +177,8 @@ impl<T: TrackModel> DriveSim<T> {
             prev_s: track_point.s,
             off_track: false,
             off_track_ticks: 0,
+            off_track_recovery_ticks: 0,
+            assist_brake: 0.0,
             laps_completed: 0,
             lap_start_tick: 0,
             last_lap_ms: None,
@@ -191,6 +214,7 @@ impl<T: TrackModel> DriveSim<T> {
             };
         }
         let params = self.params();
+        let assists = params.assists;
         let mut reset_this_tick = false;
 
         if actions.reset() {
@@ -217,33 +241,42 @@ impl<T: TrackModel> DriveSim<T> {
         let before_on_track = self.track.is_on_track(before.s, before.d);
         self.car.grip_scale = if before_on_track { 1.0 } else { OFF_TRACK_GRIP };
 
+        // Braking assist: slow to the scaled racing-line speed profile at the
+        // current station. Zero in Advanced and on tracks without a profile.
+        self.assist_brake = if assists.braking_assist {
+            braking_assist_pedal(&self.car, self.track.racing_line_speed_kmh(before.s))
+        } else {
+            0.0
+        };
+
         // Active Aero: open only inside a Straight Mode zone; close on braking,
-        // lifting or leaving the zone. Beginner switches automatically.
+        // lifting or leaving the zone. Beginner switches automatically, and an
+        // automatic brake counts as braking.
         let zone = self.track.in_straight_zone(before.s);
-        let full_throttle = actions.throttle() && !actions.brake() && !actions.half_brake();
+        let full_throttle = actions.throttle()
+            && !actions.brake()
+            && !actions.half_brake()
+            && self.assist_brake <= 0.0;
         let allowed = zone && full_throttle;
-        match self.config.preset {
-            Preset::Beginner => {
-                self.aero_requested = allowed;
-                self.car.state.aero_mode = if allowed {
-                    AeroMode::Straight
-                } else {
-                    AeroMode::Corner
-                };
+        if assists.auto_active_aero {
+            self.aero_requested = allowed;
+            self.car.state.aero_mode = if allowed {
+                AeroMode::Straight
+            } else {
+                AeroMode::Corner
+            };
+        } else {
+            if actions.aero_toggle() && zone {
+                self.aero_requested = !self.aero_requested;
             }
-            Preset::Advanced => {
-                if actions.aero_toggle() && zone {
-                    self.aero_requested = !self.aero_requested;
-                }
-                if !allowed {
-                    self.aero_requested = false;
-                }
-                self.car.state.aero_mode = if self.aero_requested {
-                    AeroMode::Straight
-                } else {
-                    AeroMode::Corner
-                };
+            if !allowed {
+                self.aero_requested = false;
             }
+            self.car.state.aero_mode = if self.aero_requested {
+                AeroMode::Straight
+            } else {
+                AeroMode::Corner
+            };
         }
 
         // Brake bias changes (Advanced only).
@@ -257,16 +290,21 @@ impl<T: TrackModel> DriveSim<T> {
             }
         }
 
-        let controls = self.driver.update(
+        let mut controls = self.driver.update(
             &self.car,
             actions,
             self.config.preset,
             self.config.calibration,
             dt,
         );
+        // Braking assist adds brake and cuts throttle without touching the
+        // driver's pedal state.
+        if self.assist_brake > 0.0 {
+            controls.throttle = 0.0;
+            controls.brake = controls.brake.max(self.assist_brake);
+        }
         self.boost_active = controls.boost && controls.throttle > 0.05;
-        self.car
-            .step(&controls, &params.assists, dt, self.config.substeps);
+        self.car.step(&controls, &assists, dt, self.config.substeps);
 
         let after = self
             .track
@@ -288,9 +326,37 @@ impl<T: TrackModel> DriveSim<T> {
         self.off_track = !self.track.is_on_track(after.s, after.d);
         if self.off_track {
             self.off_track_ticks += 1;
+            self.off_track_recovery_ticks += 1;
+        } else {
+            self.off_track_recovery_ticks = 0;
         }
         self.prev_s = after.s;
         self.track_point = after;
+
+        // Off-track recovery: after the delay, place the car back on the
+        // centreline at its current station, facing forward and at rest. The
+        // time lost getting back up to speed is the penalty; no lap-time
+        // penalty is added. Advanced never runs this automatically.
+        let delay_ticks = (OFF_TRACK_RECOVERY_DELAY_S * 1000.0 / TICK_MS as f64).round() as u64;
+        if assists.off_track_recovery
+            && self.off_track
+            && self.off_track_recovery_ticks >= delay_ticks
+        {
+            let station = after.s.rem_euclid(self.track.length_m().max(1e-9));
+            let (x, y, yaw) = self.track.centerline(station);
+            self.car.place_at_speed(x, y, yaw, 0.0, 1);
+            self.car.state.aero_mode = AeroMode::Corner;
+            self.car.state.brake_bias = self.car.params.default_brake_bias;
+            self.car.grip_scale = 1.0;
+            self.driver = DriverInput::new();
+            self.resets += 1;
+            self.aero_requested = false;
+            self.assist_brake = 0.0;
+            self.prev_s = station;
+            self.track_point = TrackPoint { s: station, d: 0.0 };
+            self.off_track = false;
+            self.off_track_recovery_ticks = 0;
+        }
 
         self.state_hash = self.compute_state_hash();
         let mut fnv = Fnv::new_from(self.history_hash);
@@ -331,6 +397,9 @@ impl<T: TrackModel> DriveSim<T> {
             gear: s.gear,
             throttle: self.driver.throttle,
             brake: self.driver.brake,
+            assist_brake: self.assist_brake,
+            help_throttle: s.help_throttle,
+            help_brake: s.help_brake,
             steer_input: self.driver.steer,
             steer_angle: self.driver.steer_angle,
             lateral_g: s.ay_filt / crate::car::GRAVITY,
@@ -394,6 +463,7 @@ impl<T: TrackModel> DriveSim<T> {
             f64::from(s.diff_exit),
             f64::from(s.engine_map as u8),
             s.fuel_used_kg,
+            self.assist_brake,
             s.deploy_power_w,
             s.harvest_power_w,
             s.ax_filt,
@@ -435,6 +505,7 @@ impl<T: TrackModel> DriveSim<T> {
         fnv.write_u64(u64::from(self.aero_requested));
         fnv.write_u64(u64::from(self.boost_active));
         fnv.write_u64(self.off_track_ticks);
+        fnv.write_u64(self.off_track_recovery_ticks);
         fnv.write_u64(u64::from(self.laps_completed));
         fnv.write_u64(self.lap_start_tick);
         fnv.write_u64(self.last_lap_ms.unwrap_or(u64::MAX));
@@ -443,6 +514,17 @@ impl<T: TrackModel> DriveSim<T> {
         fnv.write_u64(u64::from(self.resets));
         fnv.finish()
     }
+}
+
+/// Automatic brake pedal for braking assist: zero at or below the scaled
+/// racing-line profile speed, rising linearly to full brake over
+/// `BRAKING_ASSIST_BAND_KMH`.
+fn braking_assist_pedal(car: &Car, profile_kmh: Option<f64>) -> f64 {
+    let Some(profile_kmh) = profile_kmh else {
+        return 0.0;
+    };
+    let target_kmh = profile_kmh * BRAKING_ASSIST_PROFILE_SCALE;
+    ((car.speed_kmh() - target_kmh) / BRAKING_ASSIST_BAND_KMH).clamp(0.0, 1.0)
 }
 
 /// Plays a canonical input log headlessly.
