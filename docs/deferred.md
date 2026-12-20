@@ -31,11 +31,15 @@ Things we agreed to leave out of v1 so they are not forgotten. Nothing here is s
 
 - Several player profiles on one machine.
 
-## Inputs and audio
+## Inputs
 
 - Gamepad support.
 - Steering wheel support.
-- Engine audio and other sound.
+
+## Audio extras
+
+- Recorded samples or voice, radio messages and music.
+- Surround sound and positional AI-car audio.
 
 ## Multiplayer (after v1; code kept ready from day one)
 
