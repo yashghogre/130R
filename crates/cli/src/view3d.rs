@@ -246,7 +246,7 @@ pub fn run(
     settings: &Settings,
 ) -> View3dOutcome {
     let mode = ViewMode::Solo { track_id, config };
-    match run_inner(track, mode, bindings, capability, settings) {
+    match run_inner(track, mode, bindings, capability, settings, "") {
         Ok(Some(run)) => View3dOutcome::Finished(
             run.outcome,
             run.log.expect("a Time Trial run produces an input log"),
@@ -263,9 +263,10 @@ pub fn run_race(
     bindings: &Bindings,
     capability: &Capability,
     settings: &Settings,
+    player_name: &str,
 ) -> View3dOutcome {
     let mode = ViewMode::Race { config };
-    match run_inner(track, mode, bindings, capability, settings) {
+    match run_inner(track, mode, bindings, capability, settings, player_name) {
         Ok(Some(run)) => View3dOutcome::RaceFinished(run.outcome, run.race_snapshot.map(Box::new)),
         Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
     }
@@ -277,6 +278,7 @@ fn run_inner(
     bindings: &Bindings,
     capability: &Capability,
     settings: &Settings,
+    player_name: &str,
 ) -> Result<Option<ViewRun>, String> {
     // A freshly opened terminal window can report a zero size for a few
     // milliseconds; wait briefly for a usable size before giving up.
@@ -312,6 +314,7 @@ fn run_inner(
         mode,
         bindings,
         settings,
+        player_name,
         &car_mesh,
         &mut renderer,
         &mut presenter,
@@ -345,6 +348,7 @@ fn run_loop(
     mode: ViewMode,
     bindings: &Bindings,
     settings: &Settings,
+    player_name: &str,
     car_mesh: &CarMesh,
     renderer: &mut Renderer,
     presenter: &mut Presenter,
@@ -387,10 +391,12 @@ fn run_loop(
     );
     if let ViewMode::Race { config } = mode {
         view.set_title(format!(
-            "130R | {} | Quick Race | {} | {}",
+            "130R | {} | Quick Race | {} | {} | {} ({})",
             session_ui::circuit_title(track),
             config.preset.name(),
-            config.difficulty.label()
+            config.difficulty.label(),
+            player_name,
+            engine::roster::selected_team(config.team).name
         ));
     }
     let input_layout = session_ui::layout_for(mode.preset());
@@ -970,9 +976,9 @@ fn build_car(
     car
 }
 
-/// Builds the seven instances of each of the six race cars from two race
-/// snapshots, interpolated by `alpha`: the player's car carries the bright
-/// player marker and each AI car its team livery.
+/// Builds the seven instances of each of the 20 race cars from two race
+/// snapshots, interpolated by `alpha`: the player's car wears the chosen team
+/// livery with the bright player marker, and each AI car its team livery.
 #[allow(
     clippy::too_many_arguments,
     reason = "every race car needs the snapshots, animation state, instance buffer and shared mesh"
@@ -1006,11 +1012,7 @@ fn build_race_instances(
         let z = (prev.z + (cur.z - prev.z) * a) as f32;
         let yaw = (prev.yaw + delta_yaw * a) as f32;
         let y = elevation_at(track, cur.s_m) + bank_rise(track, cur.s_m, cur.d_m);
-        let palette = if cur.is_player {
-            team_palette(0, true)
-        } else {
-            team_palette(usize::from(cur.team), false)
-        };
+        let palette = team_palette(usize::from(cur.team), cur.is_player);
         let flap = car_flap[index];
         let car = CarVisual {
             x,

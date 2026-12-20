@@ -144,8 +144,14 @@ pub const INK_CAR: Ink = Ink {
     b: 60,
     c256: 226,
 };
-/// AI car colours on the Textmode map, one per team palette index used by the
-/// five Quick Race AI drivers (palette indices 1, 2, 3, 5 and 6).
+/// AI car colours on the Textmode map, one per team palette index (0..=9) so
+/// all ten fictional teams stand out from the yellow player car.
+pub const INK_CAR_RED: Ink = Ink {
+    r: 255,
+    g: 80,
+    b: 70,
+    c256: 203,
+};
 pub const INK_CAR_BLUE: Ink = Ink {
     r: 90,
     g: 150,
@@ -176,6 +182,30 @@ pub const INK_CAR_TEAL: Ink = Ink {
     b: 210,
     c256: 80,
 };
+pub const INK_CAR_YELLOW: Ink = Ink {
+    r: 240,
+    g: 200,
+    b: 70,
+    c256: 221,
+};
+pub const INK_CAR_WHITE: Ink = Ink {
+    r: 235,
+    g: 235,
+    b: 240,
+    c256: 255,
+};
+pub const INK_CAR_SILVER: Ink = Ink {
+    r: 150,
+    g: 175,
+    b: 210,
+    c256: 152,
+};
+pub const INK_CAR_GOLD: Ink = Ink {
+    r: 225,
+    g: 180,
+    b: 90,
+    c256: 178,
+};
 pub const INK_DIM: Ink = Ink {
     r: 120,
     g: 125,
@@ -183,14 +213,20 @@ pub const INK_DIM: Ink = Ink {
     c256: 242,
 };
 
-/// Colour for an AI car's team palette index (index 0 is the player's yellow).
+/// Colour for an AI car's team palette index (0..=9); the player's car is
+/// drawn on top in [`INK_CAR`].
 pub fn team_ink(team: u8) -> Ink {
     match team {
+        0 => INK_CAR_RED,
         1 => INK_CAR_BLUE,
         2 => INK_CAR_ORANGE,
         3 => INK_CAR_GREEN,
+        4 => INK_CAR_YELLOW,
         5 => INK_CAR_PURPLE,
         6 => INK_CAR_TEAL,
+        7 => INK_CAR_WHITE,
+        8 => INK_CAR_SILVER,
+        9 => INK_CAR_GOLD,
         _ => INK_DIM,
     }
 }
@@ -704,6 +740,31 @@ mod tests {
     use engine::car::{Compound, WeatherPreset};
     use engine::input::{ActionState, Preset};
     use engine::session::{PIT_STOP_TICKS, PitPhase, Session, SessionConfig};
+
+    #[test]
+    fn ten_team_inks_are_distinct_and_none_is_the_player_colour() {
+        let mut inks: std::collections::BTreeSet<(u8, u8, u8, u8)> =
+            std::collections::BTreeSet::new();
+        let player = (
+            super::INK_CAR.r,
+            super::INK_CAR.g,
+            super::INK_CAR.b,
+            super::INK_CAR.c256,
+        );
+        for team in 0..engine::roster::TEAM_COUNT as u8 {
+            let ink = super::team_ink(team);
+            assert!(
+                inks.insert((ink.r, ink.g, ink.b, ink.c256)),
+                "team {team} ink must be distinct"
+            );
+            assert_ne!(
+                (ink.r, ink.g, ink.b, ink.c256),
+                player,
+                "team {team} ink must differ from the player marker"
+            );
+        }
+        assert_eq!(super::team_ink(200), super::INK_DIM);
+    }
 
     #[test]
     fn pit_lane_and_box_are_drawn_and_coloured_by_pit_phase() {

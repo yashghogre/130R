@@ -78,7 +78,10 @@ session starts (inside the menu's raw-mode terminal guard):
   and pushrods to each hub; T-cam pod and engine-cover spine in the driver
   marker colour. Flap angle eases between Corner Mode and Straight Mode.
   Roughly 2.5k triangles per car. Team liveries come from 10 fictional colour
-  sets; the player's car carries a bright yellow marker.
+  sets; the player's car carries a bright yellow marker. In Quick Race all 20
+  cars are rendered every frame: the player wears the chosen team's livery
+  with the yellow marker and each of the 19 AI cars wears its own team livery
+  (`team_palette(team, is_player)`).
 - **Circuit scenery from the track pack** (`scenery.rs`, generic for every
   pack): every mesh is generated from the loaded pack, whichever circuit it
   is. Road ribbon with elevation and corner banking, white edge lines,
@@ -268,19 +271,51 @@ is frames presented ÷ wall seconds.
   end to end; only the framing has unit tests. They are best effort.
 - Linux/Vulkan and Windows were not run. Windows starts on Textmode because
   local-media and probe code paths are Unix-gated.
-- Heavy rain, the 20-car pack in motion, and the remaining circuits are
-  represented only in the gallery/offscreen renders or short PTY framing
-  tests. Live sessions (Textmode and 3D view) cover the Monza, Buddh, COTA,
-  Suzuka and Monaco Dry Time Trials, and Textmode also covers the Suzuka
-  overpass marker and the Monaco tunnel; the frame measurements above were
-  taken on Monza only. Monaco was rendered in the gallery and in a PTY 3D
-  view test, but its live frame timing in a real terminal was not benchmarked.
+- Heavy rain and the remaining circuits are represented only in the
+  gallery/offscreen renders or short PTY framing tests. Live sessions
+  (Textmode and 3D view) cover the Monza, Buddh, COTA, Suzuka and Monaco Dry
+  Time Trials, and Textmode also covers the 20-car Quick Race start and the
+  Suzuka overpass marker and Monaco tunnel; the real-terminal frame
+  measurements above were taken on the Monza Time Trial only.
+- **The 20-car Quick Race was not timed in a real kitty or Ghostty window.**
+  Its evidence is the headless fake-Kitty PTY probe below (real GPU render,
+  readback, shared-memory encode, present write and frame-stat hook, with a
+  test responder instead of a real terminal painting frames). Monaco was
+  rendered in the gallery and in a PTY 3D view test, but its live frame timing
+  in a real terminal was not benchmarked.
+
+### 20-car Quick Race frame probe (headless fake-Kitty PTY)
+
+**Measured** on 2026-12-20 with the release binary in the fake-Kitty PTY
+harness (`measured_probe_twenty_car_frame_budget` in
+`crates/cli/tests/view3d.rs`, `#[ignore]`, run with
+`cargo test --release -p cli --test view3d measured_probe_twenty_car_frame_budget -- --ignored --nocapture`).
+The binary ran `130R_AUTOSTART_RACE=1` (Monza Quick Race defaults: Advanced,
+Short, Pro, Dry, team 0, grid slot 20, player parked) with
+`130R_BENCH_FRAMES=<n>`, `130R_FRAME_STATS=<file>` and `130R_NO_AUDIO=1`,
+130×42-cell PTY, shared-memory transport, Apple M5 (Metal). "Work" is the same
+per-frame loop-start-to-terminal-flush measure as the table above.
+
+| Frames | Tier start → end | Runs work p50 / p95 (ms) | Max work (ms) | Presented fps |
+| ---: | --- | --- | ---: | ---: |
+| 230 | 960×540 → 960×540 (no step-up yet) | 0.66 / 2.53 · 1.47 / 3.25 | 10.04 | 60.2 |
+| 900 | 960×540 → 1280×720 (one step-up) | 0.75 / 1.30 · 2.56 / 3.45 · 2.91 / 5.43 | 8.52 | 60.0–60.1 |
+
+- At the default 960×540 tier the 230-frame runs stayed at 960×540 for the
+  whole run (all 20 cars on the grid) with p95 work **2.53–3.25 ms**; the
+  900-frame runs cover lights out and the first seconds of the 20-car race,
+  step up to 1280×720 once after the step-up window (240 frames) and stayed
+  under 6 ms p95. All runs are well inside the 16.7 ms budget.
+- This is app-side work into a PTY with a fake responder; it does not include
+  a real terminal emulator painting the frames, and no real kitty/Ghostty
+  window was measured for the 20-car race.
 
 ## Diagnostic environment variables
 
 | Variable | Purpose |
 | --- | --- |
 | `130R_AUTOSTART=1` | Skip the menu and Player profile and start the Monza Time Trial directly (used for real-terminal measurements); add `130R_CIRCUIT=monaco` (or any shipped circuit key) to start another circuit instead, and `130R_WEATHER=dry\|light\|heavy` to pick a Weather preset (Dry default; wet presets force their Compound). |
+| `130R_AUTOSTART_RACE=1` | Skip the menu and Player profile and start the Monza Quick Race with the default config (Advanced, Short, Pro, Dry, team 0, grid slot 20, player parked) in the 3D view; used with `130R_BENCH_FRAMES`/`130R_FRAME_STATS` for the 20-car frame probe. |
 | `130R_TRACK_PATH=<file>` | Load a specific track pack file instead of `data/tracks/<circuit>.json` (for tests and authoring checks). |
 | `130R_BENCH_FRAMES=<n>` | Leave the 3D view cleanly after presenting `n` frames. |
 | `130R_FRAME_STATS=<file>` | On exit, write adapter, Weather preset and scene wetness, transport, frame count, work p50/p95/max, start/end tier and tier changes. |

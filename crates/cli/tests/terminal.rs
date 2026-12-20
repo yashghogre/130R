@@ -2446,8 +2446,11 @@ fn quick_race_setup_lists_and_changes_every_option() {
         "Dry",
         "Starting Compound",
         "Medium",
+        "Team",
+        "Asterion Motorsport",
+        "teammate M. Quintero",
         "Grid slot",
-        "6 of 6 (last)",
+        "20 of 20 (last)",
         "Enter start race",
     ] {
         assert!(
@@ -2489,13 +2492,20 @@ fn quick_race_setup_lists_and_changes_every_option() {
     session.send(UP);
     session.send(RIGHT);
     session.wait_for_screen(&["Heavy rain", "Wet", "forced by Heavy rain"]);
-    // Grid slot: default last, Left moves it forward.
+    // Move from Weather preset to Starting Compound and then Team: default
+    // Asterion Motorsport with teammate M. Quintero, Right moves to Boreal
+    // Racing with teammate K. Vale.
     session.send(DOWN);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Team", "Asterion Motorsport", "teammate M. Quintero"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Boreal Racing", "teammate K. Vale"]);
+    // Grid slot: default last (20), Left moves it forward one place.
     session.send(DOWN);
     session.send(LEFT);
-    session.wait_for_screen(&["5 of 6 (grid)"]);
-    // Scheme: Advanced -> Beginner (move from row 6 Grid slot to row 1).
-    for _ in 0..5 {
+    session.wait_for_screen(&["19 of 20 (grid)"]);
+    // Scheme: Advanced -> Beginner (move from row 7 Grid slot to row 1).
+    for _ in 0..6 {
         session.send(UP);
     }
     session.send(LEFT);
@@ -2540,11 +2550,12 @@ fn quick_race_beginner_textmode_shows_lights_race_hud_and_results() {
     // Enter starts the race from any row.
     session.send(b"\r");
 
-    // Pre-start window: banner, guidance and the five unlit lights.
+    // Pre-start window: banner, guidance and the five unlit lights. The
+    // title names the Player profile driver and the chosen team.
     session.wait_for_screen_within(
         Duration::from_secs(5),
         &[
-            "130R | Monza | Quick Race | Beginner",
+            "130R | Monza | Quick Race | Beginner | Pro | Yash (Asterion Motorsport)",
             "PRE-START",
             "START",
             "LIGHTS",
@@ -2571,8 +2582,8 @@ fn quick_race_beginner_textmode_shows_lights_race_hud_and_results() {
     );
     let screen = session.parser.screen().contents();
     assert!(
-        screen.contains("POS 6/6") || screen.contains("POS 5/6") || screen.contains("POS"),
-        "race HUD shows the position; screen:\n{screen}"
+        screen.contains("POS 20/20"),
+        "race HUD shows the player's position of 20; screen:\n{screen}"
     );
     assert!(
         screen.contains("LAP 3/3"),
@@ -2611,21 +2622,32 @@ fn quick_race_beginner_textmode_shows_lights_race_hud_and_results() {
     let results = session.parser.screen().contents();
     for needle in [
         "Player: Yash",
+        "Team: Asterion Motorsport",
         "Circuit: Monza",
         "Race distance: Short (3 laps)",
         "AI difficulty: Pro",
         "Weather: Dry",
         "POS",
         "DRIVER",
+        "TEAM",
         "TIME / GAP",
         "BEST LAP",
+        "TYRE",
+        "STOPS",
         "Yash",
+        "M. Quintero",
         "K. Vale",
         "R. Mendez",
         "T. Okafor",
         "L. Brandt",
         "N. Castell",
+        "Boreal Racing",
+        "Cinder Motorsport",
+        "Verdant Competition",
+        "Violet Aero Works",
+        "Tidewater Racing",
         "Fastest lap:",
+        "Press Enter to return to the main menu.",
     ] {
         assert!(
             results.contains(needle),
@@ -2649,6 +2671,101 @@ fn quick_race_beginner_textmode_shows_lights_race_hud_and_results() {
     );
 
     // Enter returns to the main menu; q quits and restores the terminal.
+    session.send(b"\r");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn quick_race_team_picker_sets_livery_teammate_and_excludes_the_players_seat_driver() {
+    let dir = TempDir::new("quick-team");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_RACE_FINAL_LAP", "1"),
+        ("130R_RACE_SEED", "130"),
+    ]);
+    open_quick_race_setup(&mut session);
+    // Move from Circuit to the Team row and pick Boreal Racing (team 1), whose
+    // teammate is K. Vale and whose other seat is taken by the player.
+    for _ in 0..6 {
+        session.send(DOWN);
+    }
+    session.wait_for_screen(&["> Team", "Asterion Motorsport", "teammate M. Quintero"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Boreal Racing", "teammate K. Vale"]);
+    // Back to Scheme and switch to Beginner for the assisted launch.
+    for _ in 0..5 {
+        session.send(UP);
+    }
+    session.send(LEFT);
+    session.wait_for_screen(&["Beginner", "Boreal Racing"]);
+    session.send(b"\r");
+
+    session.wait_for_screen_within(
+        Duration::from_secs(5),
+        &[
+            "130R | Monza | Quick Race | Beginner | Pro | Yash (Boreal Racing)",
+            "PRE-START",
+            "○ ○ ○ ○ ○",
+        ],
+    );
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(14),
+        &["POS", "LAP 3/3", "FINAL LAP"],
+    );
+    let hud = session.parser.screen().contents();
+    assert!(
+        hud.contains("POS 20/20"),
+        "race HUD shows the player starts P20 of 20; screen:\n{hud}"
+    );
+    assert!(
+        hud.contains("Yash (Boreal Racing)"),
+        "race title shows the Player profile name and chosen team; screen:\n{hud}"
+    );
+
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(10),
+        &[
+            "130R - Quick Race - Results",
+            "Press Enter to return to the main menu.",
+        ],
+    );
+    let results = session.parser.screen().contents();
+    for needle in [
+        "Player: Yash   Team: Boreal Racing",
+        "TEAM",
+        "K. Vale",
+        "Boreal Racing",
+        "Asterion Motorsport",
+        "M. Quintero",
+        "Fastest lap:",
+    ] {
+        assert!(
+            results.contains(needle),
+            "team-race results are missing {needle:?}; screen:\n{results}"
+        );
+    }
+    assert!(
+        !results.contains("D. Kowalski"),
+        "the displaced Boreal Racing seat driver must not race; screen:\n{results}"
+    );
+    assert!(
+        results
+            .lines()
+            .any(|line| line.trim_start().starts_with('>')
+                && line.contains("Yash")
+                && line.contains("Boreal Racing")),
+        "the player's row shows the Player profile name and chosen team; screen:\n{results}"
+    );
+
     session.send(b"\r");
     session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
     session.send(b"q");
