@@ -1,0 +1,51 @@
+//! Core simulation library for 130R.
+//!
+//! Every gameplay rule lives here, with no terminal or renderer access. The
+//! `130r` binary only adapts terminal input into calls on this public API and
+//! renders the snapshots it returns.
+
+/// Length of one fixed simulation tick in milliseconds (500 Hz).
+pub const TICK_MS: u64 = 2;
+
+/// Session configuration chosen at setup. `seed` drives every random draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionConfig {
+    pub seed: u64,
+}
+
+/// What a session looks like at one tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Snapshot {
+    pub tick: u64,
+    pub elapsed_ms: u64,
+}
+
+/// A running session: the headless simulation boundary the app drives.
+#[derive(Debug, Clone)]
+pub struct Session {
+    config: SessionConfig,
+    tick: u64,
+}
+
+impl Session {
+    /// Starts a new session at tick zero.
+    pub fn start(config: SessionConfig) -> Self {
+        Self { config, tick: 0 }
+    }
+
+    pub fn config(&self) -> SessionConfig {
+        self.config
+    }
+
+    /// Advances the simulation by exactly one fixed tick.
+    pub fn advance(&mut self) {
+        self.tick += 1;
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            tick: self.tick,
+            elapsed_ms: self.tick * TICK_MS,
+        }
+    }
+}
