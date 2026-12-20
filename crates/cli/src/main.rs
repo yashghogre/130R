@@ -7,6 +7,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use crossterm::queue;
 use crossterm::terminal::{Clear, ClearType};
 use engine::car::{Compound, WeatherPreset};
+use engine::career::{CAREER_CALENDAR, CAREER_ROUND_COUNT, Career};
 use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
 use engine::log::TrackId;
 use engine::profile::{MAX_VOLUME, Profile, VOLUME_STEP, default_config_dir, validate_name};
@@ -88,10 +89,15 @@ const MAIN_ITEMS: &[&str] = &[
 const MENU_TIME_TRIAL: usize = 0;
 const MENU_QUICK_RACE: usize = 1;
 const MENU_GRAND_PRIX: usize = 2;
+const MENU_CAREER: usize = 3;
 const MENU_RECORDS: usize = 4;
 const MENU_SETTINGS: usize = 5;
 const MENU_QUIT: usize = 6;
 const SETTINGS_ITEMS: usize = 8;
+/// Tabs on the Career calendar/standings screen between rounds.
+const CAREER_HUB_TABS: usize = 3;
+/// Standings tabs on the Career season end screen.
+const CAREER_SEASON_TABS: usize = 2;
 const NAME_ERROR: &str = "Name must be 1-16 printable characters.";
 /// Scheme choices in the Time Trial setup: (name, one-line summary).
 const SCHEME_ITEMS: [(&str, &str); 2] = [
@@ -319,6 +325,135 @@ const QUICK_RACE_ROW_LABELS: [&str; QuickRaceChoices::ROW_COUNT] = [
     "Grid slot",
 ];
 
+/// Rows of the Career setup: every choice is locked for the whole season.
+const CAREER_ROW_COUNT: usize = 5;
+const CAREER_ROW_LABELS: [&str; CAREER_ROW_COUNT] = [
+    "Team",
+    "Scheme",
+    "Race distance",
+    "AI difficulty",
+    "Starting Compound",
+];
+
+/// Career setup choices (picker indices into the existing label tables). The
+/// defaults match Grand Prix setup: Asterion Motorsport, Beginner, Short, Pro,
+/// Medium.
+#[derive(Debug, Clone, Copy)]
+struct CareerChoices {
+    team_index: usize,
+    scheme_index: usize,
+    distance_index: usize,
+    difficulty_index: usize,
+    compound_index: usize,
+}
+
+impl Default for CareerChoices {
+    fn default() -> Self {
+        Self {
+            team_index: 0,
+            scheme_index: 0,
+            distance_index: 0,
+            difficulty_index: 1,
+            compound_index: DEFAULT_COMPOUND_INDEX,
+        }
+    }
+}
+
+impl CareerChoices {
+    fn preset(&self) -> Preset {
+        if self.scheme_index == 0 {
+            Preset::Beginner
+        } else {
+            Preset::Advanced
+        }
+    }
+
+    fn distance(&self) -> RaceDistance {
+        RaceDistance::ALL[self.distance_index.min(RaceDistance::ALL.len() - 1)]
+    }
+
+    fn difficulty(&self) -> AiDifficulty {
+        AiDifficulty::ALL[self.difficulty_index.min(AiDifficulty::ALL.len() - 1)]
+    }
+
+    fn compound(&self) -> Compound {
+        Compound::DRY[self.compound_index.min(Compound::DRY.len() - 1)]
+    }
+
+    /// Cycles the value of row `selected` by `delta` (+1 right, -1 left).
+    fn adjust(&mut self, selected: usize, delta: i8) {
+        let step = |index: usize, len: usize| -> usize {
+            ((index as i8 + delta).rem_euclid(len as i8)) as usize
+        };
+        match selected {
+            0 => self.team_index = step(self.team_index, TEAMS.len()),
+            1 => self.scheme_index = step(self.scheme_index, SCHEME_ITEMS.len()),
+            2 => self.distance_index = step(self.distance_index, RaceDistance::ALL.len()),
+            3 => self.difficulty_index = step(self.difficulty_index, AiDifficulty::ALL.len()),
+            4 => self.compound_index = step(self.compound_index, Compound::DRY.len()),
+            _ => {}
+        }
+    }
+
+    fn value_text(&self, row: usize) -> String {
+        match row {
+            0 => {
+                let team = selected_team(self.team_index as u8);
+                format!("{:<22} teammate {}", team.name, team.drivers[1])
+            }
+            1 => format!(
+                "{:<9} {}",
+                self.preset().name(),
+                SCHEME_ITEMS[if self.scheme_index == 0 { 0 } else { 1 }].1
+            ),
+            2 => {
+                let distance = self.distance();
+                let detail = match distance {
+                    RaceDistance::Full => "official lap count per circuit".to_string(),
+                    other => DISTANCE_SUMMARIES[match other {
+                        RaceDistance::Short => 0,
+                        RaceDistance::Standard => 1,
+                        RaceDistance::Full => 2,
+                    }]
+                    .to_string(),
+                };
+                format!("{:<9} {detail}", distance.label())
+            }
+            3 => format!(
+                "{:<9} {}",
+                self.difficulty().label(),
+                DIFFICULTY_SUMMARIES[self.difficulty_index.min(DIFFICULTY_SUMMARIES.len() - 1)]
+            ),
+            4 => {
+                let index = self.compound_index.min(COMPOUND_ITEMS.len() - 1);
+                format!("{:<9} {}", self.compound().label(), COMPOUND_ITEMS[index].1)
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Builds the Career season with these locked settings and `seed`.
+    fn career(&self, seed: u64) -> Career {
+        Career::new(
+            seed,
+            self.team_index as u8,
+            self.difficulty(),
+            self.distance(),
+            self.preset(),
+            self.compound(),
+        )
+    }
+}
+
+/// Career seed: `130R_RACE_SEED` when set (used by tests), otherwise the
+/// default seed 130.
+fn career_seed() -> u64 {
+    std::env::var("130R_RACE_SEED")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(race_ui::DEFAULT_RACE_SEED)
+}
+
 fn main() -> ExitCode {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -489,6 +624,20 @@ enum Screen {
         selected: usize,
         choices: QuickRaceChoices,
     },
+    CareerSetup {
+        selected: usize,
+        choices: CareerChoices,
+        /// True when the player confirmed replacing the active Career.
+        overwrite: bool,
+    },
+    CareerRoundIntro,
+    CareerHub {
+        tab: usize,
+    },
+    CareerSeasonEnd {
+        tab: usize,
+    },
+    CareerConfirmNew,
     Settings {
         selected: usize,
         message: Option<String>,
@@ -580,9 +729,18 @@ impl App {
             return Ok(Flow::Quit);
         }
 
+        let career_exists = self.profile.as_ref().is_some_and(|p| p.career.is_some());
+        let career_complete = self
+            .profile
+            .as_ref()
+            .and_then(|p| p.career.as_ref())
+            .is_some_and(Career::is_complete);
         let mut start_session: Option<(usize, Preset, WeatherPreset, Compound)> = None;
         let mut start_race: Option<QuickRaceChoices> = None;
         let mut start_grand_prix: Option<QuickRaceChoices> = None;
+        let mut create_career: Option<(CareerChoices, bool)> = None;
+        let mut open_round_intro = false;
+        let mut start_career_round = false;
         match &mut self.screen {
             Screen::FirstRun { input, error } => match key.code {
                 KeyCode::Enter => match Profile::new(input) {
@@ -608,7 +766,7 @@ impl App {
                 }
                 _ => {}
             },
-            Screen::MainMenu { selected, message } => match key.code {
+            Screen::MainMenu { selected, .. } => match key.code {
                 KeyCode::Up => *selected = selected.saturating_sub(1),
                 KeyCode::Down => *selected = (*selected + 1).min(MAIN_ITEMS.len() - 1),
                 KeyCode::Enter => match *selected {
@@ -627,6 +785,19 @@ impl App {
                             choices: QuickRaceChoices::default(),
                         };
                     }
+                    MENU_CAREER => {
+                        self.screen = if !career_exists {
+                            Screen::CareerSetup {
+                                selected: 0,
+                                choices: CareerChoices::default(),
+                                overwrite: false,
+                            }
+                        } else if career_complete {
+                            Screen::CareerSeasonEnd { tab: 0 }
+                        } else {
+                            Screen::CareerHub { tab: 0 }
+                        };
+                    }
                     MENU_RECORDS => {
                         self.screen = Screen::Records;
                     }
@@ -637,9 +808,7 @@ impl App {
                         }
                     }
                     MENU_QUIT => return Ok(Flow::Quit),
-                    _ => {
-                        *message = Some(format!("{} is not available yet.", MAIN_ITEMS[*selected]));
-                    }
+                    _ => {}
                 },
                 KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(Flow::Quit),
                 _ => {}
@@ -776,6 +945,89 @@ impl App {
                     };
                 }
                 KeyCode::Enter => start_grand_prix = Some(*choices),
+                _ => {}
+            },
+            Screen::CareerSetup {
+                selected,
+                choices,
+                overwrite,
+            } => match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => *selected = (*selected + 1).min(CAREER_ROW_COUNT - 1),
+                KeyCode::Left => choices.adjust(*selected, -1),
+                KeyCode::Right => choices.adjust(*selected, 1),
+                KeyCode::Esc => {
+                    self.screen = if career_exists {
+                        if career_complete {
+                            Screen::CareerSeasonEnd { tab: 0 }
+                        } else {
+                            Screen::CareerHub { tab: 0 }
+                        }
+                    } else {
+                        Screen::MainMenu {
+                            selected: MENU_CAREER,
+                            message: None,
+                        }
+                    };
+                }
+                KeyCode::Enter => create_career = Some((*choices, *overwrite)),
+                _ => {}
+            },
+            Screen::CareerRoundIntro => match key.code {
+                KeyCode::Enter => start_career_round = true,
+                KeyCode::Esc => {
+                    self.screen = if career_complete {
+                        Screen::CareerSeasonEnd { tab: 0 }
+                    } else {
+                        Screen::CareerHub { tab: 0 }
+                    };
+                }
+                _ => {}
+            },
+            Screen::CareerHub { tab } => match key.code {
+                KeyCode::Left => *tab = (*tab + CAREER_HUB_TABS - 1) % CAREER_HUB_TABS,
+                KeyCode::Right => *tab = (*tab + 1) % CAREER_HUB_TABS,
+                KeyCode::Enter => open_round_intro = true,
+                KeyCode::Esc => {
+                    self.screen = Screen::MainMenu {
+                        selected: MENU_CAREER,
+                        message: None,
+                    };
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.screen = Screen::CareerConfirmNew;
+                }
+                _ => {}
+            },
+            Screen::CareerSeasonEnd { tab } => match key.code {
+                KeyCode::Left => *tab = (*tab + CAREER_SEASON_TABS - 1) % CAREER_SEASON_TABS,
+                KeyCode::Right => *tab = (*tab + 1) % CAREER_SEASON_TABS,
+                KeyCode::Enter | KeyCode::Esc => {
+                    self.screen = Screen::MainMenu {
+                        selected: MENU_CAREER,
+                        message: None,
+                    };
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.screen = Screen::CareerConfirmNew;
+                }
+                _ => {}
+            },
+            Screen::CareerConfirmNew => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.screen = Screen::CareerSetup {
+                        selected: 0,
+                        choices: CareerChoices::default(),
+                        overwrite: true,
+                    };
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.screen = if career_complete {
+                        Screen::CareerSeasonEnd { tab: 0 }
+                    } else {
+                        Screen::CareerHub { tab: 0 }
+                    };
+                }
                 _ => {}
             },
             Screen::Records => match key.code {
@@ -998,7 +1250,135 @@ impl App {
         if let Some(choices) = start_grand_prix {
             return self.start_grand_prix(choices);
         }
+        if let Some((choices, overwrite)) = create_career {
+            return self.create_career(choices, overwrite);
+        }
+        if open_round_intro {
+            self.open_round_intro()?;
+        }
+        if start_career_round {
+            return self.start_career_round();
+        }
         Ok(Flow::Continue)
+    }
+
+    /// Creates the Career from the setup choices, saves it, reveals Round 1's
+    /// weather and shows the round intro. `overwrite` is true only after the
+    /// player confirmed replacing the active Career.
+    fn create_career(&mut self, choices: CareerChoices, overwrite: bool) -> Result<Flow, String> {
+        let career = choices.career(career_seed());
+        let dir = self.dir.clone();
+        {
+            let Some(profile) = self.profile.as_mut() else {
+                return Err("the Player profile is missing".to_string());
+            };
+            profile
+                .start_career(career, overwrite)
+                .map_err(|err| err.to_string())?;
+            profile.save_to_dir(&dir).map_err(|err| err.to_string())?;
+        }
+        self.open_round_intro()?;
+        Ok(Flow::Continue)
+    }
+
+    /// Reveals the current round's weather once (kept from here for Qualifying
+    /// and the race), saves it in the Player profile and shows the round intro.
+    fn open_round_intro(&mut self) -> Result<(), String> {
+        let dir = self.dir.clone();
+        {
+            let Some(profile) = self.profile.as_mut() else {
+                return Err("the Player profile is missing".to_string());
+            };
+            let Some(career) = profile.career.as_mut() else {
+                return Err("there is no active Career".to_string());
+            };
+            career.reveal_weather();
+            profile.save_to_dir(&dir).map_err(|err| err.to_string())?;
+        }
+        self.screen = Screen::CareerRoundIntro;
+        Ok(())
+    }
+
+    /// Runs the next Career round: Qualifying, classification, race and
+    /// results. The completed round is locked and auto-saved at the flag;
+    /// quitting mid-round records nothing. Returns to the hub, season end
+    /// screen or main menu when the round flow ends.
+    fn start_career_round(&mut self) -> Result<Flow, String> {
+        let dir = self.dir.clone();
+        let player_name = self
+            .profile
+            .as_ref()
+            .ok_or("the Player profile is missing")?
+            .name
+            .clone();
+        let settings = self
+            .profile
+            .as_ref()
+            .ok_or("the Player profile is missing")?
+            .settings
+            .clone();
+        let (round, track_id, config) = {
+            let career = self
+                .profile
+                .as_ref()
+                .and_then(|profile| profile.career.as_ref())
+                .ok_or("there is no active Career")?;
+            if career.is_complete() {
+                return Err("the Career season is already complete".to_string());
+            }
+            let weather = career
+                .current_weather()
+                .ok_or("the round weather has not been revealed")?;
+            let track_id = career.current_track().ok_or("there is no next round")?;
+            (
+                career.current_round(),
+                track_id,
+                career.race_config(weather),
+            )
+        };
+        let Some(profile) = self.profile.as_mut() else {
+            return Err("the Player profile is missing".to_string());
+        };
+        let mut record = |snapshot: &engine::race::RaceSnapshot| -> Result<(), String> {
+            let career = profile.career.as_mut().ok_or("there is no active Career")?;
+            career
+                .record_round(snapshot)
+                .map_err(|err| err.to_string())?;
+            profile.save_to_dir(&dir).map_err(|err| err.to_string())?;
+            Ok(())
+        };
+        let outcome = race_ui::run_career_round(
+            track_id,
+            config,
+            round,
+            &settings.bindings,
+            &settings,
+            &player_name,
+            &mut record,
+        )?;
+        match outcome {
+            race_ui::CareerRoundOutcome::Completed => {
+                let complete = self
+                    .profile
+                    .as_ref()
+                    .and_then(|profile| profile.career.as_ref())
+                    .is_some_and(Career::is_complete);
+                self.screen = if complete {
+                    Screen::CareerSeasonEnd { tab: 0 }
+                } else {
+                    Screen::CareerHub { tab: 0 }
+                };
+                Ok(Flow::Continue)
+            }
+            race_ui::CareerRoundOutcome::QuitToMenu => {
+                self.screen = Screen::MainMenu {
+                    selected: MENU_CAREER,
+                    message: None,
+                };
+                Ok(Flow::Continue)
+            }
+            race_ui::CareerRoundOutcome::QuitApp => Ok(Flow::Quit),
+        }
     }
 
     /// Starts the chosen Time Trial session and returns to the main menu when
@@ -1121,6 +1501,15 @@ impl App {
             Screen::GrandPrixSetup { selected, choices } => {
                 self.grand_prix_setup_lines(*selected, choices)
             }
+            Screen::CareerSetup {
+                selected,
+                choices,
+                overwrite,
+            } => self.career_setup_lines(*selected, choices, *overwrite),
+            Screen::CareerRoundIntro => self.career_round_intro_lines(),
+            Screen::CareerHub { tab } => self.career_hub_lines(*tab),
+            Screen::CareerSeasonEnd { tab } => self.career_season_end_lines(*tab),
+            Screen::CareerConfirmNew => self.career_confirm_new_lines(),
             Screen::Settings { selected, message } => {
                 self.settings_lines(*selected, message.as_deref())
             }
@@ -1341,6 +1730,348 @@ impl App {
             "  Up/Down move   Left/Right change   Enter start Qualifying   Esc back".to_string(),
         );
         lines
+    }
+
+    fn career_setup_lines(
+        &self,
+        selected: usize,
+        choices: &CareerChoices,
+        overwrite: bool,
+    ) -> Vec<String> {
+        let mut lines = vec![
+            "  130R - Career - New Career setup".to_string(),
+            format!("  Player profile: {}", self.profile().name),
+            String::new(),
+        ];
+        if overwrite {
+            lines.push(
+                "  This replaces the active Career in your Player profile after confirmation."
+                    .to_string(),
+            );
+        }
+        for (index, label) in CAREER_ROW_LABELS.iter().enumerate() {
+            let marker = if index == selected { ">" } else { " " };
+            lines.push(format!(
+                "  {marker} {label:<18} {}",
+                choices.value_text(index)
+            ));
+        }
+        lines.push(String::new());
+        lines.push(
+            "  Locked for the season: Team, Scheme, Race distance, AI difficulty and Starting Compound."
+                .to_string(),
+        );
+        let calendar = CAREER_CALENDAR
+            .iter()
+            .map(|track| track.display_name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("  Calendar: {calendar}."));
+        lines.push(
+            "  Each round draws its weather at round start (Dry 60%, Light rain 20%, Heavy rain 20%) and keeps it for Qualifying and the race."
+                .to_string(),
+        );
+        lines
+            .push("  Up/Down move   Left/Right change   Enter start Career   Esc back".to_string());
+        lines
+    }
+
+    fn career_round_intro_lines(&self) -> Vec<String> {
+        let Some(career) = self.profile().career.as_ref() else {
+            return vec!["  There is no active Career.".to_string()];
+        };
+        let round = career.current_round();
+        let Some(track_id) = career.current_track() else {
+            return vec!["  The Career season is complete.".to_string()];
+        };
+        let weather = career
+            .current_weather()
+            .map(WeatherPreset::label)
+            .unwrap_or("Upcoming");
+        let team = selected_team(career.team);
+        let laps = career.distance.laps(official_lap_count(track_id.label()));
+        vec![
+            format!("  130R - Career - Round {}/{}", round + 1, CAREER_ROUND_COUNT),
+            format!("  Player profile: {}", self.profile().name),
+            String::new(),
+            format!("  Circuit: {}", track_id.display_name()),
+            format!("  Weather preset: {weather} (drawn for this round)"),
+            format!("  Team: {} (teammate {})", team.name, team.drivers[1]),
+            format!("  Scheme: {}", career.preset.name()),
+            format!("  Race distance: {} ({laps} laps)", career.distance.label()),
+            format!("  AI difficulty: {}", career.difficulty.label()),
+            format!(
+                "  Starting Compound: {} (dry rounds; wet rounds force Intermediate or Wet)",
+                career.compound.label()
+            ),
+            String::new(),
+            "  Locked for the season: Team, Scheme, Race distance, AI difficulty and Starting Compound."
+                .to_string(),
+            "  This weather is kept for Qualifying and the race. Qualifying sets the grid."
+                .to_string(),
+            String::new(),
+            "  Enter start Qualifying   Esc back to the Career calendar".to_string(),
+        ]
+    }
+
+    fn career_hub_lines(&self, tab: usize) -> Vec<String> {
+        let profile = self.profile();
+        let Some(career) = profile.career.as_ref() else {
+            return vec!["  There is no active Career.".to_string()];
+        };
+        match tab.min(CAREER_HUB_TABS - 1) {
+            0 => self.career_calendar_lines(career),
+            1 => self.career_driver_standings_lines(career, false),
+            _ => self.career_team_standings_lines(career, false),
+        }
+    }
+
+    fn career_calendar_lines(&self, career: &Career) -> Vec<String> {
+        let profile = self.profile();
+        let player_name = profile.name.as_str();
+        let team = selected_team(career.team);
+        let next = career.current_round();
+        let mut lines = vec![
+            format!(
+                "  130R - Career - Calendar   Player: {player_name}   Round {}/{} next",
+                next + 1,
+                CAREER_ROUND_COUNT
+            ),
+            format!(
+                "  Team: {} (teammate {})   Scheme: {}",
+                team.name,
+                team.drivers[1],
+                career.preset.name()
+            ),
+            format!(
+                "  Race distance: {}   AI difficulty: {}   Starting Compound: {} (dry)",
+                career.distance.label(),
+                career.difficulty.label(),
+                career.compound.label()
+            ),
+            "  Calendar: Monza, Suzuka, Monaco, COTA, Buddh (locked in this order)".to_string(),
+        ];
+        for (round, track) in CAREER_CALENDAR.iter().enumerate() {
+            let row = if let Some(result) = career.round_result(round) {
+                let winner = result
+                    .classification
+                    .first()
+                    .map(|entry| entry.driver.name(career.team, player_name))
+                    .unwrap_or_default();
+                let player_entry = result
+                    .classification
+                    .iter()
+                    .find(|entry| entry.driver == career.player_driver());
+                let player_pos = player_entry.map(|entry| entry.position).unwrap_or(0);
+                let player_points = player_entry.map(|entry| entry.points).unwrap_or(0);
+                format!(
+                    "  Round {}/{}  {:<7} {:<12} Complete   Winner: {:<16} Player: P{} +{} pts",
+                    round + 1,
+                    CAREER_ROUND_COUNT,
+                    track.display_name(),
+                    result.weather.label(),
+                    winner,
+                    player_pos,
+                    player_points
+                )
+            } else if round == next {
+                match career.current_weather() {
+                    Some(weather) => format!(
+                        "  Round {}/{}  {:<7} {:<12} Next round (weather drawn)",
+                        round + 1,
+                        CAREER_ROUND_COUNT,
+                        track.display_name(),
+                        weather.label()
+                    ),
+                    None => format!(
+                        "  Round {}/{}  {:<7} {:<12} Upcoming",
+                        round + 1,
+                        CAREER_ROUND_COUNT,
+                        track.display_name(),
+                        "--"
+                    ),
+                }
+            } else {
+                format!(
+                    "  Round {}/{}  {:<7} {:<12} Upcoming",
+                    round + 1,
+                    CAREER_ROUND_COUNT,
+                    track.display_name(),
+                    "--"
+                )
+            };
+            lines.push(row);
+        }
+        let (leader_name, leader_points) = career
+            .driver_standings()
+            .first()
+            .map(|line| (line.driver.name(career.team, player_name), line.points))
+            .unwrap_or_default();
+        lines.push(String::new());
+        lines.push(format!(
+            "  Championship leader: {leader_name} ({leader_points} pts)   Ties: countback (wins, then second places, then thirds, and so on)"
+        ));
+        lines.push(
+            "  Points 25-18-15-12-10-8-6-4-2-1 to the top 10; no fastest-lap point.".to_string(),
+        );
+        lines.push("  Left/Right: Calendar | Drivers' standings | Teams' standings".to_string());
+        lines.push(format!(
+            "  Enter start Round {}/{}   N new Career   Esc back",
+            next + 1,
+            CAREER_ROUND_COUNT
+        ));
+        lines
+    }
+
+    fn career_driver_standings_lines(&self, career: &Career, complete: bool) -> Vec<String> {
+        let profile = self.profile();
+        let player_name = profile.name.as_str();
+        let title = if complete {
+            let champion = career
+                .champion()
+                .map(|driver| driver.name(career.team, player_name))
+                .unwrap_or_default();
+            let champion_points = career
+                .driver_standings()
+                .first()
+                .map(|line| line.points)
+                .unwrap_or(0);
+            let team_champion = career
+                .team_champion()
+                .map(|team| selected_team(team).name)
+                .unwrap_or("");
+            format!(
+                "  130R - Career - Season complete   Champion: {champion} ({champion_points} pts)   Teams' champion: {team_champion}"
+            )
+        } else {
+            format!(
+                "  130R - Career - Drivers' standings   Round {}/{} next   Player: {player_name}",
+                career.current_round() + 1,
+                CAREER_ROUND_COUNT
+            )
+        };
+        let mut lines = vec![
+            title,
+            format!(
+                "  {:<4} {:<16} {:<22} {:>4} {:>4}",
+                "POS", "DRIVER", "TEAM", "PTS", "WINS"
+            ),
+        ];
+        for (rank, line) in career.driver_standings().iter().enumerate() {
+            let marker = if line.driver == career.player_driver() {
+                ">"
+            } else {
+                " "
+            };
+            lines.push(format!(
+                "{marker} {:<4} {:<16} {:<22} {:>4} {:>4}",
+                rank + 1,
+                line.driver.name(career.team, player_name),
+                line.driver.team_name(),
+                line.points,
+                line.finishes[0]
+            ));
+        }
+        lines.push(if complete {
+            "  Ties: countback   Left/Right standings   Enter back to the main menu   N new Career"
+                .to_string()
+        } else {
+            "  Ties: countback   Left/Right tab   Enter start next round   N new Career   Esc back"
+                .to_string()
+        });
+        lines
+    }
+
+    fn career_team_standings_lines(&self, career: &Career, complete: bool) -> Vec<String> {
+        let profile = self.profile();
+        let player_name = profile.name.as_str();
+        let title = if complete {
+            let champion = career
+                .champion()
+                .map(|driver| driver.name(career.team, player_name))
+                .unwrap_or_default();
+            let champion_points = career
+                .driver_standings()
+                .first()
+                .map(|line| line.points)
+                .unwrap_or(0);
+            let team_champion = career
+                .team_champion()
+                .map(|team| selected_team(team).name)
+                .unwrap_or("");
+            format!(
+                "  130R - Career - Season complete   Champion: {champion} ({champion_points} pts)   Teams' champion: {team_champion}"
+            )
+        } else {
+            format!(
+                "  130R - Career - Teams' standings   Round {}/{} next   Player: {player_name}",
+                career.current_round() + 1,
+                CAREER_ROUND_COUNT
+            )
+        };
+        let mut lines = vec![
+            title,
+            format!("  {:<4} {:<24} {:>4} {:>4}", "POS", "TEAM", "PTS", "WINS"),
+        ];
+        for (rank, line) in career.team_standings().iter().enumerate() {
+            let marker = if line.team == career.team { ">" } else { " " };
+            lines.push(format!(
+                "{marker} {:<4} {:<24} {:>4} {:>4}",
+                rank + 1,
+                selected_team(line.team).name,
+                line.points,
+                line.finishes[0]
+            ));
+        }
+        lines.push(if complete {
+            "  Ties: countback (both cars)   Left/Right standings   Enter back to the main menu   N new Career"
+                .to_string()
+        } else {
+            "  Ties: countback (both cars)   Left/Right tab   Enter start next round   N new Career   Esc back"
+                .to_string()
+        });
+        lines
+    }
+
+    fn career_season_end_lines(&self, tab: usize) -> Vec<String> {
+        let profile = self.profile();
+        let Some(career) = profile.career.as_ref() else {
+            return vec!["  There is no active Career.".to_string()];
+        };
+        if !career.is_complete() {
+            return self.career_hub_lines(tab.min(CAREER_SEASON_TABS - 1));
+        }
+        if tab == 0 {
+            self.career_driver_standings_lines(career, true)
+        } else {
+            self.career_team_standings_lines(career, true)
+        }
+    }
+
+    fn career_confirm_new_lines(&self) -> Vec<String> {
+        let profile = self.profile();
+        let detail = match &profile.career {
+            Some(career) => format!(
+                "  Active Career: {} in Round {}/{} with {} AI difficulty, {} Race distance.",
+                selected_team(career.team).name,
+                career.current_round() + 1,
+                CAREER_ROUND_COUNT,
+                career.difficulty.label(),
+                career.distance.label()
+            ),
+            None => "  There is no active Career.".to_string(),
+        };
+        vec![
+            "  130R - Career - Start a new Career?".to_string(),
+            format!("  Player profile: {}", profile.name),
+            String::new(),
+            detail,
+            "  Starting a new Career overwrites the active Career in your Player profile."
+                .to_string(),
+            String::new(),
+            "  Y  Start a new Career".to_string(),
+            "  N  Keep the active Career".to_string(),
+        ]
     }
 
     fn settings_lines(&self, selected: usize, message: Option<&str>) -> Vec<String> {

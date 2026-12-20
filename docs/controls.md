@@ -12,7 +12,11 @@ Legend), Weather preset, starting Compound in Dry, Team (the ten fictional
 teams, default Asterion Motorsport) and grid slot (1–20, default last).
 Grand Prix asks for the same rows as Quick Race except grid slot, then runs
 Qualifying (one out-lap and one timed flying lap) before the race; see
-[grand-prix.md](grand-prix.md).
+[grand-prix.md](grand-prix.md). Career asks for one of the ten fictional teams,
+scheme, Race distance, AI difficulty and a dry Starting Compound, all locked
+for a five-round season in the order Monza, Suzuka, Monaco, COTA, Buddh; each
+round draws its Weather preset before Qualifying and keeps it for the race; see
+[career.md](career.md).
 Main menu → **Records** lists each circuit's best valid lap and sector times
 for Dry, Light rain and Heavy rain (dashes when empty); Time Trial detail,
 Ghost storage and measured numbers are in [time-trial.md](time-trial.md).
@@ -436,6 +440,12 @@ Time Trial lap, sector and delta rows:
   Qualifying classification.`; Enter then shows the Qualifying classification
   (GRID, DRIVER, TEAM, TIME; `NO TIME` for an invalidated flying lap) before
   returning to the menu.
+- In a **Career** round the same HUD rows and controls apply with the titles
+  `130R | <Circuit> | Career Qualifying | ...` and `130R | <Circuit> | Career |
+  ...`; the round intro shows the drawn weather and locked settings before
+  Qualifying, the Qualifying classification and race results lead on to the
+  Career calendar and standings, and every control key stays bound from the
+  Player profile (see [career.md](career.md)).
 
 In **Grand Prix Qualifying** the same five HUD rows show:
 
@@ -534,3 +544,16 @@ In **Grand Prix Qualifying** the same five HUD rows show:
   3D view PTY test
   `three_d_view_grand_prix_shows_qualifying_out_lap_flying_lap_and_results_from_the_grid`
   in `crates/cli/tests/view3d.rs`; see [grand-prix.md](grand-prix.md).
+- Career: headless tests in `crates/engine/tests/career.rs` (11 tests covering
+  the calendar, locked settings, the seeded 60/20/20 weather draw, points after
+  penalties, countback ties, drivers' and teams' standings, locked results and
+  validation, profile schema 3 migration/round-trip, overwrite confirmation,
+  mid-round quit and a full season); Textmode PTY tests
+  `career_setup_offers_all_teams_difficulties_and_distances_and_esc_returns_to_the_menu`,
+  `career_textmode_runs_setup_intro_weather_qualifying_classification_race_results_and_standings`,
+  `career_quit_mid_round_saves_nothing_and_restart_keeps_weather_and_seed`,
+  `career_new_career_asks_before_overwriting_the_active_career` and
+  `career_full_short_season_completes_five_rounds_with_a_champion`, and the 3D
+  view PTY test
+  `three_d_view_career_runs_round_intro_qualifying_race_results_and_standings`;
+  see [career.md](career.md).

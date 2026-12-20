@@ -7,13 +7,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::career::{Career, CareerError};
 use crate::input::Bindings;
 use crate::records::Records;
 use crate::teams::valid_team;
 
 /// Schema version written to new Player profiles and understood by this build.
-/// Version 2 adds Time Trial records and Ghosts and the chosen team.
-pub const PROFILE_SCHEMA_VERSION: u32 = 2;
+/// Version 2 added Time Trial records and Ghosts and the chosen team; version
+/// 3 adds the active Career.
+pub const PROFILE_SCHEMA_VERSION: u32 = 3;
 pub const PROFILE_FILE_NAME: &str = "profile.json";
 pub const MAX_NAME_CHARS: usize = 16;
 /// Volume percentage of a new Player profile (moderate, about half).
@@ -33,6 +35,9 @@ pub struct Profile {
     /// Time Trial records and Ghosts, one best lap per circuit and Weather preset.
     #[serde(default)]
     pub records: Records,
+    /// The active Career season, if one has been started.
+    #[serde(default)]
+    pub career: Option<Career>,
 }
 
 /// Player choices that persist between sessions.
@@ -337,6 +342,16 @@ fn check_records(path: &Path, records: &Records) -> Result<(), ProfileError> {
     })
 }
 
+fn check_career(path: &Path, career: &Option<Career>) -> Result<(), ProfileError> {
+    if let Some(career) = career {
+        career.validate().map_err(|message| ProfileError::Invalid {
+            path: path.to_path_buf(),
+            message,
+        })?;
+    }
+    Ok(())
+}
+
 fn check_schema(path: &Path, found: u32) -> Result<(), ProfileError> {
     if found > PROFILE_SCHEMA_VERSION {
         return Err(ProfileError::NewerSchema {
@@ -362,7 +377,25 @@ impl Profile {
             name: validate_name(name)?,
             settings: Settings::default(),
             records: Records::default(),
+            career: None,
         })
+    }
+
+    /// Starts a Career in this Player profile. An active Career is never
+    /// overwritten unless `confirm_overwrite` is true; returns
+    /// `CareerError::ActiveCareerExists` and leaves the active Career alone
+    /// otherwise. The caller saves the profile.
+    pub fn start_career(
+        &mut self,
+        career: Career,
+        confirm_overwrite: bool,
+    ) -> Result<(), CareerError> {
+        if self.career.is_some() && !confirm_overwrite {
+            return Err(CareerError::ActiveCareerExists);
+        }
+        career.validate().map_err(CareerError::Invalid)?;
+        self.career = Some(career);
+        Ok(())
     }
 
     /// Changes the name after checking it is 1 to 16 printable characters.
@@ -390,8 +423,10 @@ impl Profile {
         check_volume(&path, profile.settings.volume)?;
         check_team(&path, profile.settings.team)?;
         check_records(&path, &profile.records)?;
-        // An older profile (schema version 1, no records) loads and is
-        // upgraded in memory; the next save writes the current schema.
+        check_career(&path, &profile.career)?;
+        // An older profile (schema versions 1 and 2, without records or the
+        // active Career) loads and is upgraded in memory; the next save writes
+        // the current schema.
         if profile.schema_version < PROFILE_SCHEMA_VERSION {
             profile.schema_version = PROFILE_SCHEMA_VERSION;
         }
@@ -420,6 +455,7 @@ impl Profile {
         check_volume(&path, self.settings.volume)?;
         check_team(&path, self.settings.team)?;
         check_records(&path, &self.records)?;
+        check_career(&path, &self.career)?;
 
         match fs::read(&path) {
             Ok(existing) => {

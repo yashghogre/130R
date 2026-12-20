@@ -111,20 +111,23 @@ pub struct LapRecord {
 
 ## Profile schema and atomic writes
 
-- **Profile schema version 2** (`PROFILE_SCHEMA_VERSION` in
+- **Profile schema version 3** (`PROFILE_SCHEMA_VERSION` in
   `crates/engine/src/profile.rs`): the profile JSON holds `schema_version`,
-  `name`, `settings` (now including `team`), and `records` (records schema
-  version 1). A new profile writes `"schema_version": 2`.
-- **Older profiles load**: a schema version 1 profile without `records` or
-  `team` loads with empty records and team 0; it is upgraded to version 2 in
-  memory and the next save writes version 2. Missing record Ghosts default to
+  `name`, `settings` (including `team`), `records` (records schema version 1)
+  and `career` (`null` or the active Career save with its own schema version 1;
+  see [career.md](career.md)). A new profile writes `"schema_version": 3`.
+- **Older profiles load**: schema version 1 and 2 profiles without `career`
+  (and schema version 1 without `records` or `team`) load with empty records,
+  `career: None` and default settings; they are upgraded to version 3 in
+  memory and the next save writes version 3. Missing record Ghosts default to
   an empty table.
 - **Newer versions fail clearly**: a profile with a newer profile schema
-  (for example 3) fails with `ProfileError::NewerSchema` ("uses schema version
-  3, newer than the supported version 2 ... left unchanged"), and a records
+  (for example 4) fails with `ProfileError::NewerSchema` ("uses schema version
+  4, newer than the supported version 3 ... left unchanged"), and a records
   table with a newer records schema fails as an invalid profile; neither is
-  overwritten. A corrupt Ghost (bad base64 or non-decompressing zlib) likewise
-  fails on load and is left untouched.
+  overwritten. A corrupt Ghost (bad base64 or non-decompressing zlib) or a
+  tampered Career (changed points, weather or standings) likewise fails on load
+  and is left untouched.
 - **Atomic writes**: saving writes the JSON to `profile.json.tmp` in the same
   config directory, flushes and syncs it, then renames it over `profile.json`.
   A failed write removes the temporary file; a successful save leaves only
@@ -188,7 +191,7 @@ highlighted.
   `records_are_separate_per_circuit_and_weather_preset`,
   `ghost_attaches_only_to_its_recorded_circuit_and_weather_preset`,
   `profile_round_trip_keeps_records_ghosts_atomic_writes_and_schema_checks`.
-  `crates/engine/tests/profile.rs` covers the schema version 2 profile,
+  `crates/engine/tests/profile.rs` covers the schema version 3 profile,
   older-profile loading, newer-schema refusal and atomic writes.
 - Terminal boundary, Textmode (`crates/cli/tests/terminal.rs`):
   `records_screen_lists_every_circuit_and_weather_preset_from_the_profile`,

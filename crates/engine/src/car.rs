@@ -24,6 +24,8 @@
 
 use std::f64::consts::PI;
 
+use serde::{Deserialize, Serialize};
+
 /// Wheel index order used by every per-wheel array: front left, front right,
 /// rear left, rear right.
 pub const WHEEL_FL: usize = 0;
@@ -442,7 +444,8 @@ impl EngineMap {
 
 /// The five tyre Compounds (glossary: soft, medium, hard, intermediate, wet).
 /// Each has its own grip level and wear rate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Compound {
     Soft,
     #[default]
@@ -525,7 +528,8 @@ impl Compound {
 }
 
 /// Weather preset fixed for a whole session (glossary: Dry, Light rain, Heavy rain).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WeatherPreset {
     #[default]
     Dry,

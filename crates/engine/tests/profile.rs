@@ -223,16 +223,18 @@ fn saves_and_loads_a_profile_in_a_temporary_config_directory() {
     let profile = Profile::new("Yash").unwrap();
 
     assert_eq!(profile.schema_version, PROFILE_SCHEMA_VERSION);
-    assert_eq!(profile.schema_version, 2);
+    assert_eq!(profile.schema_version, 3);
     assert_eq!(profile.name, "Yash");
     assert_eq!(profile.settings, Settings::default());
     assert!(profile.records.best.is_empty());
+    assert!(profile.career.is_none());
     assert!(Profile::load_from_dir(&dir).unwrap().is_none());
 
     profile.save_to_dir(&dir).unwrap();
     let raw = fs::read_to_string(profile_path(&dir)).unwrap();
-    assert!(raw.contains("\"schema_version\": 2"), "profile file: {raw}");
+    assert!(raw.contains("\"schema_version\": 3"), "profile file: {raw}");
     assert!(raw.contains("\"records\""), "profile file: {raw}");
+    assert!(raw.contains("\"career\": null"), "profile file: {raw}");
 
     let loaded = Profile::load_from_dir(&dir)
         .unwrap()
@@ -349,7 +351,7 @@ fn a_newer_schema_version_fails_and_is_never_overwritten() {
     let temp = TempDir::new("newer");
     let dir = temp.path();
     let path = profile_path(dir);
-    let future = "{\n  \"schema_version\": 3,\n  \"name\": \"Future\",\n  \"settings\": {}\n}\n";
+    let future = "{\n  \"schema_version\": 4,\n  \"name\": \"Future\",\n  \"settings\": {}\n}\n";
     fs::write(&path, future).unwrap();
 
     let err = Profile::load_from_dir(dir).unwrap_err();
@@ -357,20 +359,20 @@ fn a_newer_schema_version_fails_and_is_never_overwritten() {
         ProfileError::NewerSchema {
             found, supported, ..
         } => {
-            assert_eq!(*found, 3);
+            assert_eq!(*found, 4);
             assert_eq!(*supported, PROFILE_SCHEMA_VERSION);
         }
         other => panic!("expected NewerSchema, got {other:?}"),
     }
     let message = err.to_string();
-    assert!(message.contains("schema version 3"), "{message}");
+    assert!(message.contains("schema version 4"), "{message}");
     assert!(message.contains("newer"), "{message}");
     assert!(message.contains("left unchanged"), "{message}");
 
     let profile = Profile::new("Yash").unwrap();
     let err = profile.save_to_dir(dir).unwrap_err();
     assert!(
-        matches!(err, ProfileError::NewerSchema { found: 3, .. }),
+        matches!(err, ProfileError::NewerSchema { found: 4, .. }),
         "got {err:?}"
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), future);

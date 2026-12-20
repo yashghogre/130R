@@ -841,7 +841,7 @@ fn profile_round_trip_keeps_records_ghosts_atomic_writes_and_schema_checks() {
         "no temporary or sidecar files are left behind"
     );
     let raw = fs::read_to_string(profile_path(&dir)).unwrap();
-    assert!(raw.contains("\"schema_version\": 2"), "{raw}");
+    assert!(raw.contains("\"schema_version\": 3"), "{raw}");
     assert!(raw.contains("\"records\""), "{raw}");
     assert!(raw.contains("\"ghost\""), "{raw}");
     assert!(raw.contains("\"zlib\""), "{raw}");
@@ -872,17 +872,18 @@ fn profile_round_trip_keeps_records_ghosts_atomic_writes_and_schema_checks() {
     assert_eq!(older.settings.team, 0);
     older.save_to_dir(&legacy_dir).unwrap();
     let upgraded = fs::read_to_string(profile_path(&legacy_dir)).unwrap();
-    assert!(upgraded.contains("\"schema_version\": 2"), "{upgraded}");
+    assert!(upgraded.contains("\"schema_version\": 3"), "{upgraded}");
     assert!(upgraded.contains("\"records\""), "{upgraded}");
+    assert!(upgraded.contains("\"career\": null"), "{upgraded}");
 
     // A newer profile schema version fails clearly and is never overwritten.
     let newer_dir = temp.path().join("newer");
     fs::create_dir_all(&newer_dir).unwrap();
-    let future = "{\n  \"schema_version\": 3,\n  \"name\": \"Future\"\n}\n";
+    let future = "{\n  \"schema_version\": 4,\n  \"name\": \"Future\"\n}\n";
     fs::write(profile_path(&newer_dir), future).unwrap();
     assert!(matches!(
         Profile::load_from_dir(&newer_dir),
-        Err(ProfileError::NewerSchema { found: 3, .. })
+        Err(ProfileError::NewerSchema { found: 4, .. })
     ));
     assert!(
         profile

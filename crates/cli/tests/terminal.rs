@@ -18,9 +18,12 @@ use std::time::{Duration, Instant};
 
 use engine::ActionState;
 use engine::car::{Compound, WeatherPreset};
+use engine::career::{CAREER_CALENDAR, Career};
 use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
 use engine::log::{InputLog, TrackId};
 use engine::profile::{Camera, DisplayOverride, Profile, ResolutionTier, profile_path};
+use engine::race::{AiDifficulty, RaceDistance};
+use engine::roster::{TEAMS, selected_team};
 use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
 use vt100::Parser;
 
@@ -3878,6 +3881,899 @@ fn grand_prix_invalidated_flying_lap_shows_warning_no_time_and_starts_last() {
 
     // Ctrl-C quits the app cleanly from the race and restores the terminal.
     session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+// ---------------------------------------------------------------------------
+// Career
+// ---------------------------------------------------------------------------
+
+/// Highlights the Career row (fourth) on the main menu.
+fn highlight_career_menu(session: &mut TerminalSession) {
+    session.wait_for_screen(&[
+        "Player profile: Yash",
+        "Time Trial",
+        "Quick Race",
+        "Grand Prix",
+        "Career",
+        "Records",
+        "Settings",
+        "Quit",
+    ]);
+    for _ in 0..3 {
+        session.send(DOWN);
+    }
+    session.wait_until("Career highlighted on the main menu", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Career"))
+    });
+}
+
+fn open_career_menu(session: &mut TerminalSession) {
+    highlight_career_menu(session);
+    session.send(b"\r");
+}
+
+fn read_career_profile(dir: &Path) -> Career {
+    Profile::load_from_dir(dir)
+        .expect("profile loads")
+        .expect("profile exists")
+        .career
+        .expect("an active Career is saved")
+}
+
+#[test]
+fn career_setup_offers_all_teams_difficulties_and_distances_and_esc_returns_to_the_menu() {
+    let dir = TempDir::new("career-setup");
+    seed_profile(dir.path(), "Yash");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    open_career_menu(&mut session);
+    session.wait_for_screen(&[
+        "130R - Career - New Career setup",
+        "Player profile: Yash",
+        "Asterion Motorsport",
+        "teammate M. Quintero",
+        "Beginner",
+        "Short",
+        "3 laps",
+        "Pro",
+        "Medium",
+        "Locked for the season",
+        "Calendar: Monza, Suzuka, Monaco, COTA, Buddh",
+        "Dry 60%, Light rain 20%, Heavy rain 20%",
+        "Enter start Career   Esc back",
+    ]);
+    assert!(
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Team")),
+        "Team is highlighted by default; screen:\n{}",
+        session.screen()
+    );
+
+    // All ten fictional teams cycle on the Team row.
+    for team in TEAMS.iter().skip(1) {
+        session.send(RIGHT);
+        session.wait_for_screen(&[team.name, team.drivers[1]]);
+    }
+    session.send(RIGHT);
+    session.wait_for_screen(&["Asterion Motorsport", "teammate M. Quintero"]);
+
+    // Scheme.
+    session.send(DOWN);
+    session.wait_for_screen(&["> Scheme"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Advanced", "aids off, full 2026 controls"]);
+    session.send(LEFT);
+    session.wait_for_screen(&["Beginner", "aids on, full racing line, WASD plus Boost"]);
+
+    // Race distance: Short, Standard, Full (official lap count per circuit).
+    session.send(DOWN);
+    session.wait_for_screen(&["> Race distance", "Short", "3 laps"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Standard", "5 laps"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Full", "official lap count per circuit"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Short", "3 laps"]);
+
+    // AI difficulty: Rookie, Pro, Expert, Legend.
+    session.send(DOWN);
+    session.wait_for_screen(&["> AI difficulty", "Pro", "balanced (default)"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Expert", "faster, more consistent"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Legend", "fastest, most consistent"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Rookie", "slower, less consistent, more mistakes"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Pro", "balanced (default)"]);
+
+    // Dry Starting Compound.
+    session.send(DOWN);
+    session.wait_for_screen(&[
+        "> Starting Compound",
+        "Medium",
+        "balanced grip and wear (default)",
+    ]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Hard", "least dry grip, slowest Tyre wear"]);
+    session.send(LEFT);
+    session.wait_for_screen(&["Medium", "balanced grip and wear (default)"]);
+
+    // Esc leaves setup without creating a Career and keeps Career highlighted.
+    session.send(ESC);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    assert!(
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Career")),
+        "Career stays highlighted on the main menu"
+    );
+    assert!(
+        Profile::load_from_dir(dir.path())
+            .unwrap()
+            .unwrap()
+            .career
+            .is_none(),
+        "backing out of setup creates no Career"
+    );
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn career_textmode_runs_setup_intro_weather_qualifying_classification_race_results_and_standings() {
+    let dir = TempDir::new("career-textmode");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_QUALIFY_SHORT", "1"),
+        ("130R_RACE_FINAL_LAP", "1"),
+        ("130R_RACE_SEED", "130"),
+    ]);
+    open_career_menu(&mut session);
+    session.wait_for_screen(&[
+        "130R - Career - New Career setup",
+        "Asterion Motorsport",
+        "Enter start Career   Esc back",
+    ]);
+    session.send(b"\r");
+
+    // Round intro reveals the seeded weather (Career seed 130 round 1 is
+    // Light rain) before Qualifying and shows every locked setting.
+    session.wait_for_screen(&[
+        "130R - Career - Round 1/5",
+        "Player profile: Yash",
+        "Circuit: Monza",
+        "Weather preset: Light rain (drawn for this round)",
+        "Team: Asterion Motorsport (teammate M. Quintero)",
+        "Scheme: Beginner",
+        "Race distance: Short (3 laps)",
+        "AI difficulty: Pro",
+        "Starting Compound: Medium (dry rounds; wet rounds force Intermediate or Wet)",
+        "Locked for the season",
+        "Enter start Qualifying   Esc back to the Career calendar",
+    ]);
+    let saved = read_career_profile(dir.path());
+    assert_eq!(saved.seed, 130);
+    assert_eq!(saved.team, 0);
+    assert_eq!(saved.difficulty, AiDifficulty::Pro);
+    assert_eq!(saved.distance, RaceDistance::Short);
+    assert_eq!(saved.current_round(), 0);
+    assert_eq!(saved.current_weather(), Some(WeatherPreset::LightRain));
+    assert!(saved.rounds.is_empty());
+    let raw = fs::read_to_string(profile_path(dir.path())).unwrap();
+    assert!(raw.contains("\"schema_version\": 3"), "{raw}");
+    assert!(raw.contains("\"pending_weather\": \"light_rain\""), "{raw}");
+
+    // Enter starts Qualifying in the drawn Light rain: intermediates fitted.
+    session.send(b"\r");
+    session.wait_for_screen_within(
+        Duration::from_secs(5),
+        &[
+            "130R | Monza | Career Qualifying | Beginner | Pro | Yash (Asterion Motorsport)",
+            "PHASE OUT LAP",
+            "LAP 1/2",
+            "TYRE Intermediate 0%",
+            "WEATHER Light rain",
+        ],
+    );
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(8),
+        &["PHASE FLYING LAP", "LAP 2/2", "FLAGS  FLYING LAP"],
+    );
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(8),
+        &[
+            "130R - Career - Round 1/5 - Qualifying classification",
+            "Press Enter to start the race.",
+        ],
+    );
+    let qualifying = session.screen();
+    for needle in [
+        "Player: Yash   Team: Asterion Motorsport",
+        "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Light rain",
+        "GRID",
+        "DRIVER",
+        "TEAM",
+        "TIME",
+        "Y. Takeda",
+        "Onyx Competition",
+        "Press Enter to start the race.",
+    ] {
+        assert!(
+            qualifying.contains(needle),
+            "Career Qualifying classification is missing {needle:?}; screen:\n{qualifying}"
+        );
+    }
+    let player_row = qualifying
+        .lines()
+        .find(|line| line.trim_start().starts_with('>'))
+        .expect("the player's Qualifying row carries the > marker");
+    assert!(
+        player_row.trim_start().starts_with("> 1 ") && player_row.contains("Yash"),
+        "the clean sprint flying lap puts the player on pole; row:\n{player_row}"
+    );
+
+    // Enter starts the Career race from the Qualifying grid with the same
+    // Light rain Weather preset (still intermediates).
+    session.send(b"\r");
+    session.wait_for_screen_within(
+        Duration::from_secs(6),
+        &[
+            "130R | Monza | Career | Beginner | Pro | Yash (Asterion Motorsport)",
+            "PRE-START",
+            "○ ○ ○ ○ ○",
+        ],
+    );
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(20),
+        &["POS", "LAP 3/3", "FINAL LAP", "LIGHTS OUT"],
+    );
+    let race_hud = session.screen();
+    for needle in [
+        "POS 1/20",
+        "TYRE Intermediate",
+        "WEATHER Light rain",
+        "130R | Monza | Career | Beginner | Pro | Yash (Asterion Motorsport)",
+    ] {
+        assert!(
+            race_hud.contains(needle),
+            "Career race HUD is missing {needle:?}; screen:\n{race_hud}"
+        );
+    }
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(20),
+        &[
+            "130R - Career - Round 1/5 - Results",
+            "Press Enter for the standings.",
+        ],
+    );
+    let results = session.screen();
+    for needle in [
+        "Player: Yash   Team: Asterion Motorsport",
+        "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Light rain",
+        "POS",
+        "DRIVER",
+        "TEAM",
+        "TIME / GAP",
+        "BEST LAP",
+        "Yash",
+        "Fastest lap:",
+        "Press Enter for the standings.",
+    ] {
+        assert!(
+            results.contains(needle),
+            "Career race results are missing {needle:?}; screen:\n{results}"
+        );
+    }
+
+    // The completed round was locked and auto-saved at the flag, before the
+    // results screen: the player won on pole and scored 25 points.
+    let saved = read_career_profile(dir.path());
+    assert_eq!(saved.current_round(), 1);
+    assert_eq!(saved.pending_weather, None);
+    let round = saved.round_result(0).expect("round 1 is locked");
+    assert_eq!(round.circuit, TrackId::Monza);
+    assert_eq!(round.weather, WeatherPreset::LightRain);
+    assert_eq!(round.classification.len(), 20);
+    assert_eq!(round.classification[0].driver, saved.player_driver());
+    assert_eq!(round.classification[0].points, 25);
+    let player_line = saved
+        .driver_standings()
+        .iter()
+        .find(|line| line.driver == saved.player_driver())
+        .expect("player is in the standings");
+    assert_eq!(player_line.points, 25);
+    assert_eq!(player_line.finishes[0], 1);
+    assert_eq!(saved.champion(), None);
+
+    // Enter moves on to the Career calendar between rounds, then Right cycles
+    // the standings tabs.
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Career - Calendar",
+        "Player: Yash   Round 2/5 next",
+        "Team: Asterion Motorsport (teammate M. Quintero)   Scheme: Beginner",
+        "Race distance: Short   AI difficulty: Pro   Starting Compound: Medium (dry)",
+        "Calendar: Monza, Suzuka, Monaco, COTA, Buddh (locked in this order)",
+        "Round 1/5  Monza",
+        "Complete",
+        "Winner: Yash",
+        "Player: P1 +25 pts",
+        "Round 2/5  Suzuka",
+        "Upcoming",
+        "Championship leader: Yash (25 pts)",
+        "Enter start Round 2/5   N new Career   Esc back",
+    ]);
+    let calendar = session.screen();
+    for needle in [
+        "Light rain",
+        "Round 1/5",
+        "Round 2/5  Suzuka",
+        "Round 3/5  Monaco",
+        "Round 4/5  COTA",
+        "Round 5/5  Buddh",
+        "Points 25-18-15-12-10-8-6-4-2-1 to the top 10; no fastest-lap point.",
+    ] {
+        assert!(
+            calendar.contains(needle),
+            "Career calendar is missing {needle:?}; screen:\n{calendar}"
+        );
+    }
+    session.send(RIGHT);
+    session.wait_for_screen(&[
+        "130R - Career - Drivers' standings",
+        "Round 2/5 next   Player: Yash",
+        "POS",
+        "DRIVER",
+        "TEAM",
+        "PTS",
+        "WINS",
+        "M. Quintero",
+        "Asterion Motorsport",
+        "Ties: countback",
+        "Enter start next round",
+    ]);
+    let drivers = session.screen();
+    assert!(
+        drivers
+            .lines()
+            .any(|line| line.trim_start().starts_with("> 1")
+                && line.contains("Yash")
+                && line.contains("25")),
+        "the player leads the drivers' standings with 25 points; screen:\n{drivers}"
+    );
+    session.send(RIGHT);
+    session.wait_for_screen(&[
+        "130R - Career - Teams' standings",
+        "Round 2/5 next   Player: Yash",
+        "POS",
+        "TEAM",
+        "PTS",
+        "WINS",
+        "Enter start next round",
+    ]);
+    let teams = session.screen();
+    assert!(
+        teams.lines().any(
+            |line| line.trim_start().starts_with("> 1") && line.contains("Asterion Motorsport")
+        ),
+        "Asterion Motorsport leads the teams' standings; screen:\n{teams}"
+    );
+    session.send(LEFT);
+    session.send(LEFT);
+    session.wait_for_screen(&["130R - Career - Calendar"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    assert!(
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Career")),
+        "leaving the Career calendar returns to the main menu with Career highlighted"
+    );
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn career_quit_mid_round_saves_nothing_and_restart_keeps_weather_and_seed() {
+    let dir = TempDir::new("career-quit");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_QUALIFY_SHORT", "1"),
+        ("130R_RACE_FINAL_LAP", "1"),
+        ("130R_RACE_SEED", "130"),
+    ]);
+    open_career_menu(&mut session);
+    session.wait_for_screen(&["130R - Career - New Career setup"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Career - Round 1/5",
+        "Circuit: Monza",
+        "Weather preset: Light rain (drawn for this round)",
+        "Enter start Qualifying",
+    ]);
+    let revealed_bytes = fs::read(profile_path(dir.path())).unwrap();
+    let initial = read_career_profile(dir.path());
+    assert_eq!(initial.current_round(), 0);
+    assert_eq!(initial.current_weather(), Some(WeatherPreset::LightRain));
+
+    // Enter Qualifying, pause immediately and quit mid-round.
+    session.send(b"\r");
+    session.wait_for_screen_within(
+        Duration::from_secs(5),
+        &[
+            "PHASE OUT LAP",
+            "WEATHER Light rain",
+            "TYRE Intermediate 0%",
+        ],
+    );
+    session.send(ESC);
+    session.wait_for_screen(&["PAUSED", "Qualifying clock frozen.", "Quit session"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?", "Your Qualifying time will be lost."]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    assert!(
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Career")),
+        "quitting Qualifying returns to the main menu with Career highlighted"
+    );
+    assert_eq!(
+        fs::read(profile_path(dir.path())).unwrap(),
+        revealed_bytes,
+        "quitting mid-round leaves the saved Career untouched"
+    );
+
+    // Career reopens on the calendar with Round 1's revealed weather kept;
+    // the round intro and Qualifying restart with the same weather and seed.
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Career - Calendar",
+        "Round 1/5  Monza",
+        "Light rain",
+        "Next round (weather drawn)",
+        "Enter start Round 1/5",
+    ]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Career - Round 1/5",
+        "Circuit: Monza",
+        "Weather preset: Light rain (drawn for this round)",
+        "Enter start Qualifying",
+    ]);
+    assert_eq!(
+        read_career_profile(dir.path()),
+        initial,
+        "restarting the round keeps the same weather and seed"
+    );
+    session.send(b"\r");
+    session.wait_for_screen_within(
+        Duration::from_secs(5),
+        &[
+            "PHASE OUT LAP",
+            "WEATHER Light rain",
+            "TYRE Intermediate 0%",
+        ],
+    );
+    // Finish the short Qualifying and quit mid-race from the pre-start.
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(8),
+        &[
+            "130R - Career - Round 1/5 - Qualifying classification",
+            "Press Enter to start the race.",
+        ],
+    );
+    session.send(b"\r");
+    session.wait_for_screen_within(
+        Duration::from_secs(6),
+        &[
+            "130R | Monza | Career | Beginner | Pro | Yash (Asterion Motorsport)",
+            "PRE-START",
+        ],
+    );
+    session.send(ESC);
+    session.wait_for_screen(&["PAUSED", "Race clock frozen."]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?", "The race result will be lost."]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    assert_eq!(
+        fs::read(profile_path(dir.path())).unwrap(),
+        revealed_bytes,
+        "quitting mid-race saves nothing: no round result was locked"
+    );
+    let after = read_career_profile(dir.path());
+    assert_eq!(after.current_round(), 0);
+    assert!(after.rounds.is_empty());
+    assert_eq!(after.current_weather(), Some(WeatherPreset::LightRain));
+    assert_eq!(after, initial);
+
+    // Re-entering still shows the same drawn weather before Qualifying.
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Career - Calendar",
+        "Round 1/5  Monza",
+        "Light rain",
+        "Next round (weather drawn)",
+    ]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Career - Round 1/5",
+        "Weather preset: Light rain (drawn for this round)",
+    ]);
+    session.send(ESC);
+    session.wait_for_screen(&["130R - Career - Calendar"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn career_new_career_asks_before_overwriting_the_active_career() {
+    let dir = TempDir::new("career-overwrite");
+    let mut profile = Profile::new("Yash").unwrap();
+    let active = Career::new(
+        130,
+        0,
+        AiDifficulty::Pro,
+        RaceDistance::Short,
+        Preset::Beginner,
+        Compound::Medium,
+    );
+    profile.start_career(active.clone(), false).unwrap();
+    profile.save_to_dir(dir.path()).unwrap();
+
+    let mut session = TerminalSession::spawn_in(dir.path());
+    open_career_menu(&mut session);
+    session.wait_for_screen(&[
+        "130R - Career - Calendar",
+        "Round 1/5 next",
+        "Team: Asterion Motorsport (teammate M. Quintero)",
+        "Enter start Round 1/5   N new Career   Esc back",
+    ]);
+    session.send(b"n");
+    session.wait_for_screen(&[
+        "130R - Career - Start a new Career?",
+        "Active Career: Asterion Motorsport in Round 1/5 with Pro AI difficulty, Short Race distance.",
+        "Starting a new Career overwrites the active Career in your Player profile.",
+        "Y  Start a new Career",
+        "N  Keep the active Career",
+    ]);
+
+    // N cancels and keeps the active Career.
+    session.send(b"n");
+    session.wait_for_screen(&["130R - Career - Calendar", "Asterion Motorsport"]);
+    assert_eq!(read_career_profile(dir.path()), active);
+
+    // Y opens setup with a note that it replaces the active Career. Esc backs
+    // out without touching the saved Career.
+    session.send(b"n");
+    session.wait_for_screen(&["130R - Career - Start a new Career?"]);
+    session.send(b"y");
+    session.wait_for_screen(&[
+        "130R - Career - New Career setup",
+        "This replaces the active Career in your Player profile after confirmation.",
+        "Asterion Motorsport",
+        "Enter start Career   Esc back",
+    ]);
+    session.send(ESC);
+    session.wait_for_screen(&["130R - Career - Calendar", "Asterion Motorsport"]);
+    assert_eq!(
+        read_career_profile(dir.path()),
+        active,
+        "backing out of setup keeps the active Career"
+    );
+
+    // Confirm again, pick a new team and locked settings, then start: the new
+    // Career replaces the active one and its Round 1 weather is drawn.
+    session.send(b"n");
+    session.wait_for_screen(&["130R - Career - Start a new Career?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["130R - Career - New Career setup"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Boreal Racing", "teammate K. Vale"]);
+    session.send(DOWN); // Scheme stays Beginner
+    session.send(DOWN); // Race distance
+    session.send(RIGHT);
+    session.wait_for_screen(&["Standard", "5 laps"]);
+    session.send(DOWN); // AI difficulty
+    session.send(RIGHT);
+    session.wait_for_screen(&["Expert", "faster, more consistent"]);
+    session.send(DOWN); // Starting Compound
+    session.send(RIGHT);
+    session.wait_for_screen(&["Hard", "least dry grip, slowest Tyre wear"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Career - Round 1/5",
+        "Circuit: Monza",
+        "Weather preset: Light rain (drawn for this round)",
+        "Team: Boreal Racing (teammate K. Vale)",
+        "Scheme: Beginner",
+        "Race distance: Standard (5 laps)",
+        "AI difficulty: Expert",
+        "Starting Compound: Hard",
+    ]);
+    let replaced = read_career_profile(dir.path());
+    assert_ne!(replaced, active);
+    assert_eq!(replaced.seed, 130);
+    assert_eq!(replaced.team, 1);
+    assert_eq!(replaced.difficulty, AiDifficulty::Expert);
+    assert_eq!(replaced.distance, RaceDistance::Standard);
+    assert_eq!(replaced.preset, Preset::Beginner);
+    assert_eq!(replaced.compound, Compound::Hard);
+    assert_eq!(replaced.current_round(), 0);
+    assert!(replaced.rounds.is_empty());
+    assert_eq!(replaced.current_weather(), Some(WeatherPreset::LightRain));
+
+    // Back to the calendar shows the new locked settings; Esc goes to the
+    // main menu and q quits cleanly.
+    session.send(ESC);
+    session.wait_for_screen(&[
+        "130R - Career - Calendar",
+        "Team: Boreal Racing (teammate K. Vale)   Scheme: Beginner",
+        "Race distance: Standard   AI difficulty: Expert   Starting Compound: Hard (dry)",
+    ]);
+    session.send(ESC);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn career_full_short_season_completes_five_rounds_with_a_champion() {
+    let dir = TempDir::new("career-season");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_QUALIFY_SPRINT", "1"),
+        ("130R_RACE_FAST_START", "1"),
+        ("130R_RACE_SEED", "9"),
+    ]);
+    let weather = [
+        (WeatherPreset::HeavyRain, "Heavy rain"),
+        (WeatherPreset::Dry, "Dry"),
+        (WeatherPreset::Dry, "Dry"),
+        (WeatherPreset::HeavyRain, "Heavy rain"),
+        (WeatherPreset::LightRain, "Light rain"),
+    ];
+    let circuits = ["Monza", "Suzuka", "Monaco", "COTA", "Buddh"];
+
+    open_career_menu(&mut session);
+    session.wait_for_screen(&[
+        "130R - Career - New Career setup",
+        "Asterion Motorsport",
+        "Short",
+        "Pro",
+        "Enter start Career   Esc back",
+    ]);
+    session.send(b"\r");
+
+    for (round, ((expected_weather, weather_label), circuit)) in
+        weather.iter().zip(circuits).enumerate()
+    {
+        if round > 0 {
+            // The calendar between rounds shows completed results and locks.
+            let next_label = format!("Round {}/5 next", round + 1);
+            let enter_label = format!(
+                "Enter start Round {}/5   N new Career   Esc back",
+                round + 1
+            );
+            session.wait_for_screen(&["130R - Career - Calendar", &next_label, &enter_label]);
+            session.send(b"\r");
+        }
+        let round_title = format!("130R - Career - Round {}/5", round + 1);
+        let circuit_line = format!("Circuit: {circuit}");
+        let weather_line = format!("Weather preset: {weather_label} (drawn for this round)");
+        session.wait_for_screen(&[
+            &round_title,
+            &circuit_line,
+            &weather_line,
+            "Team: Asterion Motorsport (teammate M. Quintero)",
+            "Scheme: Beginner",
+            "Race distance: Short (3 laps)",
+            "AI difficulty: Pro",
+            "Starting Compound: Medium (dry rounds; wet rounds force Intermediate or Wet)",
+            "Enter start Qualifying   Esc back to the Career calendar",
+        ]);
+        let at_intro = read_career_profile(dir.path());
+        assert_eq!(at_intro.current_round(), round);
+        assert_eq!(at_intro.current_weather(), Some(*expected_weather));
+        assert_eq!(at_intro.rounds.len(), round);
+
+        // Qualifying: shortened laps with the debug sprint hook.
+        session.send(b"\r");
+        let qualifying_title = format!(
+            "130R | {circuit} | Career Qualifying | Beginner | Pro | Yash (Asterion Motorsport)"
+        );
+        let weather_hud = format!("WEATHER {weather_label}");
+        session.wait_for_screen_within(Duration::from_secs(5), &[&qualifying_title, &weather_hud]);
+        let classification_title = format!(
+            "130R - Career - Round {}/5 - Qualifying classification",
+            round + 1
+        );
+        session.hold_keys_until(
+            b"w",
+            Duration::from_secs(10),
+            &[&classification_title, "Press Enter to start the race."],
+        );
+        let classification = session.screen();
+        let qualifying_header = format!(
+            "Circuit: {circuit}   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: {weather_label}"
+        );
+        assert!(
+            classification.contains(&qualifying_header),
+            "Qualifying classification shows the drawn weather; screen:\n{classification}"
+        );
+        assert!(
+            classification
+                .lines()
+                .any(|line| line.trim_start().starts_with("> 1 ") && line.contains("Yash")),
+            "the clean sprint lap takes pole; screen:\n{classification}"
+        );
+
+        // Race: the fast-start hook puts the player 20 m from the line on the
+        // final lap, so the race finishes shortly after Enter.
+        session.send(b"\r");
+        let results_title = format!("130R - Career - Round {}/5 - Results", round + 1);
+        let results_weather = format!("Weather: {weather_label}");
+        session.wait_for_screen_within(
+            Duration::from_secs(10),
+            &[
+                &results_title,
+                "Press Enter for the standings.",
+                &results_weather,
+            ],
+        );
+        let results = session.screen();
+        assert!(
+            results.contains("Player: Yash   Team: Asterion Motorsport"),
+            "results header; screen:\n{results}"
+        );
+        assert!(
+            results
+                .lines()
+                .any(|line| line.trim_start().starts_with('>') && line.contains("Yash")),
+            "the player's race row carries the > marker; screen:\n{results}"
+        );
+
+        // The round was auto-saved and locked before the results appeared.
+        let saved = read_career_profile(dir.path());
+        assert_eq!(saved.current_round(), round + 1);
+        assert_eq!(saved.rounds.len(), round + 1);
+        assert_eq!(saved.pending_weather, None);
+        let locked = saved.round_result(round).expect("locked round");
+        assert_eq!(locked.circuit, CAREER_CALENDAR[round]);
+        assert_eq!(locked.weather, *expected_weather);
+        assert_eq!(locked.classification[0].driver, saved.player_driver());
+        assert_eq!(locked.classification[0].points, 25);
+        let player_line = saved
+            .driver_standings()
+            .iter()
+            .find(|line| line.driver == saved.player_driver())
+            .expect("player standing");
+        assert_eq!(player_line.points, 25 * (round as u32 + 1));
+        assert_eq!(player_line.finishes[0], round as u16 + 1);
+        assert_eq!(saved.champion().is_some(), round == 4);
+
+        session.send(b"\r");
+    }
+
+    // After Round 5 the season end screen shows the champion and the final
+    // drivers' standings; Right shows the teams' final standings.
+    let finished = read_career_profile(dir.path());
+    assert!(finished.is_complete());
+    assert_eq!(finished.champion(), Some(finished.player_driver()));
+    let team_champion = finished.team_champion().expect("team champion");
+    let team_champion_name = selected_team(team_champion).name;
+    let teams_champion_line = format!("Teams' champion: {team_champion_name}");
+    session.wait_for_screen(&[
+        "130R - Career - Season complete",
+        "Champion: Yash (125 pts)",
+        &teams_champion_line,
+        "POS",
+        "DRIVER",
+        "TEAM",
+        "PTS",
+        "WINS",
+        "Ties: countback   Left/Right standings   Enter back to the main menu   N new Career",
+    ]);
+    let drivers = session.screen();
+    assert!(
+        drivers
+            .lines()
+            .any(|line| line.trim_start().starts_with("> 1")
+                && line.contains("Yash")
+                && line.contains("125")),
+        "the champion leads the final drivers' standings with 125 points; screen:\n{drivers}"
+    );
+    for team in TEAMS {
+        assert!(
+            drivers.contains(team.name),
+            "the final drivers' standings name every team; missing {}; screen:\n{drivers}",
+            team.name
+        );
+    }
+    session.send(RIGHT);
+    session.wait_for_screen(&[
+        "130R - Career - Season complete",
+        "Champion: Yash (125 pts)",
+        &teams_champion_line,
+        "POS",
+        "TEAM",
+        "PTS",
+        "WINS",
+        "Ties: countback (both cars)",
+    ]);
+    let teams = session.screen();
+    let champion_row = teams
+        .lines()
+        .find(|line| {
+            let trimmed = line.trim_start();
+            (trimmed.starts_with("1 ") || trimmed.starts_with("> 1 "))
+                && line.contains(team_champion_name)
+        })
+        .unwrap_or("");
+    assert!(
+        !champion_row.is_empty(),
+        "the team champion leads the final teams' standings; screen:\n{teams}"
+    );
+    assert!(
+        teams
+            .lines()
+            .any(|line| line.trim_start().starts_with(">") && line.contains("Asterion Motorsport")),
+        "the player's team is marked in the teams' standings; screen:\n{teams}"
+    );
+    let raw = fs::read_to_string(profile_path(dir.path())).unwrap();
+    assert!(raw.contains("\"rounds\""), "{raw}");
+    assert!(raw.contains("\"standings\""), "{raw}");
+    assert!(!raw.contains("\"pending_weather\""), "{raw}");
+
+    session.send(LEFT);
+    session.wait_for_screen(&["130R - Career - Season complete", "DRIVER"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    assert!(
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Career")),
+        "the season end screen returns to the main menu with Career highlighted"
+    );
+    session.send(b"q");
     let status = session.wait_for_exit();
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
     session.drain_output();
