@@ -161,6 +161,10 @@ impl TrackModel for TestTrack {
         TestTrack::is_on_track(self, d_m)
     }
 
+    fn tarmac_width(&self, _s_m: f64) -> Option<(f64, f64)> {
+        Some((self.half_width, self.half_width))
+    }
+
     fn in_straight_zone(&self, s_m: f64) -> bool {
         TestTrack::in_straight_zone(self, s_m)
     }

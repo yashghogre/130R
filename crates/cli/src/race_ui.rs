@@ -354,11 +354,11 @@ pub(crate) fn results_lines(
         ),
         String::new(),
         format!(
-            "  {:<4} {:<16} {:<18} {:<12} {:<10} {}",
-            "POS", "DRIVER", "TIME / GAP", "BEST LAP", "TYRE", "STOPS"
+            "  {:<4} {:<16} {:<18} {:<12} {:<10} {:<6} {}",
+            "POS", "DRIVER", "TIME / GAP", "BEST LAP", "TYRE", "STOPS", "PEN"
         ),
     ];
-    let winner_time = snapshot.cars[usize::from(snapshot.order[0])].finish_time_ms;
+    let winner_time = snapshot.cars[usize::from(snapshot.order[0])].final_time_ms;
     for (rank, &car_index) in snapshot.order.iter().enumerate() {
         let car = snapshot.cars[usize::from(car_index)];
         let name = if car.is_player {
@@ -366,7 +366,7 @@ pub(crate) fn results_lines(
         } else {
             car.name.to_string()
         };
-        let time = match car.finish_time_ms {
+        let time = match car.final_time_ms {
             Some(ms) if rank == 0 => format_race_time(ms),
             Some(ms) => match winner_time {
                 Some(winner) => format!("+{:.3} s", ms.saturating_sub(winner) as f64 / 1000.0),
@@ -384,15 +384,21 @@ pub(crate) fn results_lines(
             .best_lap_ms
             .map(format_race_time)
             .unwrap_or_else(|| "-:--.---".to_string());
+        let penalty = if car.penalty_ms > 0 {
+            format!("+{}s", car.penalty_ms / 1000)
+        } else {
+            "-".to_string()
+        };
         let marker = if car.is_player { ">" } else { " " };
         lines.push(format!(
-            "{marker} {:<4} {:<16} {:<18} {:<12} {:<10} {}",
+            "{marker} {:<4} {:<16} {:<18} {:<12} {:<10} {:<6} {}",
             rank + 1,
             name,
             time,
             best,
             car.compound.label(),
-            car.pit_stops
+            car.pit_stops,
+            penalty
         ));
     }
     lines.push(String::new());

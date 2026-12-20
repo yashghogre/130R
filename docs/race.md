@@ -3,8 +3,9 @@
 This note documents **Quick Race**: the setup screen, the six-car grid, the
 five-red-light start (Advanced manual launch and Beginner assisted launch),
 jump-start detection, the five AI drivers with their four AI difficulty
-presets, AI pit strategy, positions, race-end classification and the results
-screen. It works in both the **3D view** and **Textmode**.
+presets, AI pit strategy, positions, race-end classification, track limits,
+race penalties and the results screen. It works in both the **3D view** and
+**Textmode**.
 
 Rules come from the spec's Simulation contract and Sessions/rules sections and
 the design research report (`.devlocal/research/terminal-f1-game-design.md`
@@ -109,9 +110,11 @@ idle with no throttle (`LAUNCH_REV_TAU_S = 0.35` s). The clean launch window is
   light is not flagged until the third light is on; the test releases the
   clutch just after the first light (tick 2,561): the car is moving for almost
   a second before the third light, and the jump start is recorded at tick
-  3,500, the tick the third light switches on. Ticket 15 adds the +5 s
-  penalty; this ticket only records the offence and resets the lap clock at
-  lights out.
+  3,500, the tick the third light switches on. The start HUD shows
+  `JUMP START - +5s penalty at lights out.` once it is recorded. Race control
+  serves the **+5 s jump-start penalty at lights out** (see
+  [Track limits, penalties and race control](#track-limits-penalties-and-race-control))
+  and resets the lap clock at lights out.
 - Launch outcome from the revs at clutch release:
 
 | Revs at release | Outcome | Effect | Measured speed at 1 / 2 / 3 / 5 s after lights out |
@@ -295,6 +298,158 @@ above every car records **0 contacts**. The player never leaves their car
 unsteered into an AI in those tests; the model only pushes cars apart and
 never changes grip or power.
 
+## Track limits, penalties and race control
+
+Every penalty is **race time added at the end**: each car carries a total
+`penalty_ms`, its **final time** is `final_time_ms = finish_time_ms +
+penalty_ms`, and the results order finished cars by final time. The player
+and the five AI cars follow the same rules and receive the same penalties.
+The penalty amounts and notice length are constants beside their definitions
+in `crates/engine/src/race.rs`; the standard amounts come from the spec's
+Penalties rules.
+
+### Out-of-track detection and the track-limit boundary
+
+A car is out of track when **no part of the car touches the track-limit
+boundary or the track inside it** (`TrackModel::car_touches_track` in
+`crates/engine/src/track.rs`). The car body is the same three circles used
+for car-to-car contact: radius 1.0 m (`TRACK_LIMIT_CAR_RADIUS_M`) at 1.8 m
+ahead, at and 1.8 m behind the car centre (`TRACK_LIMIT_CAR_OFFSET_M`), so
+about 5.2 m long and 2.0 m wide. Each circle is projected onto the centreline
+and touches the track when its lateral gap past the `track_limit_boundary`
+edge (the pack width profile, validated to within 0.05 m of the stored
+boundary points) is 1.0 m or less. A car in the pit lane corridor is never
+off track.
+
+Measured on Monza (headless test, station s = 300 m, left and right
+half-widths about 7.25 m, car aligned with the track):
+
+| Car centre lateral offset | `off_track` | Meaning |
+| --- | --- | --- |
+| Centreline, or 0.5 m inside the edge | false | On track |
+| 0.99 m past the left edge | false | Part of the car still overlaps the boundary |
+| 1.00 m past the left edge | false | Car just touches the boundary (counts as on track) |
+| 1.01 m past the left edge | true | No part of the car touches the track or boundary |
+| 1.00 m past the right edge | false | Car just touches the right boundary |
+| 1.02 m past the right edge | true | Fully outside the right boundary |
+| Sideways car, centre 2.75 m past the left edge | false | Tail still touches the boundary |
+| Sideways car, centre 2.90 m past the left edge | true | Whole body outside |
+
+### Timed sessions: lap invalidation
+
+In timed sessions (Time Trial, and Qualifying later) any out-of-track tick
+invalidates the current lap. `SessionSnapshot::lap_invalid` is true from the
+first off-track tick until the lap ends; on the line the lap is recorded as
+`last_lap_ms` with `last_lap_invalid = true`, but it **never** becomes
+`best_lap_ms`, never sets a best sector time and never updates the live-delta
+best-lap trace. A record or Ghost can therefore only come from a lap with
+`last_lap_invalid == false`. The Time Trial HUD flags row shows
+`LAP INVALID` while the current lap is invalid and `LAST LAP INVALID` after an
+invalidated lap (the last-lap time turns red). In a race lap invalidation is
+off: excursions become track-limit strikes instead.
+
+Measured (headless Monza test): a clean scenario lap (30 m before the line)
+becomes the best lap; a faster scenario lap (10 m before the line) that
+leaves the right edge before the line and crosses it off track reports
+`last_lap_invalid = true`, keeps `best_lap_ms` equal to the earlier valid lap
+and keeps `lap_invalid = true` on the new lap while the car is still outside
+the boundary.
+
+### Race track limits: warning, then +5 s from the third strike
+
+In a race each new excursion from on track to out of track is one **strike**
+(a rising edge; staying off track for many ticks is still one strike, and the
+car must return on track before another strike counts):
+
+| Strike | What happens | HUD notice |
+| --- | --- | --- |
+| 1st | Warning only, 0 s | `TRACK LIMITS WARNING` |
+| 2nd | No time added | none |
+| 3rd and every later strike | +5 s (`TRACK_LIMITS_PENALTY_MS`) | `+5s TRACK LIMITS` |
+
+`RaceCarSnapshot::track_limit_strikes` exposes each car's strike count. The
+rule applies to the player and AI cars alike.
+
+### Pit-lane speeding: +5 s on dedicated lane tarmac
+
+Pit speeding is measured only while the car is **in the pit lane**
+(`pit_phase != OnTrack`, or an AI car in `InLane`/`Stopped`/`Released`), its
+centre is **off the track ribbon** inside the pit corridor (the dedicated pit
+lane tarmac past the entry overlap, i.e. after the pit entry limiter line),
+and its speed is above the circuit's `pit_lane.speed_limit_kmh` (80 km/h on
+every shipped pack) plus `PIT_SPEEDING_TOLERANCE_KMH = 1.0` km/h, so above
+81.0 km/h. The entry-overlap exclusion keeps a car that is still braking on
+shared track tarmac from counting. **Beginner's Pit Assist is exempt**: it
+owns the throttle and brakes automatically in the lane, so a Beginner is
+never penalised for Pit Assist's speed settling. Advanced drivers and AI cars
+are penalised. One speeding episode adds **+5 s**
+(`PIT_SPEEDING_PENALTY_MS`) once; the flag clears when the car comes back to
+or below the threshold or leaves the lane, so a second later episode adds
+another +5 s.
+
+Measured (headless Monza tests, lane station 200 m): Advanced at 110 km/h on
+dedicated lane tarmac gets `+5s PIT SPEEDING` once and keeps 5,000 ms over
+the next 5 ticks; Advanced at 70 km/h gets nothing; Beginner Pit Assist
+entering at 110 km/h gets nothing (exempt); an AI car at 110 km/h gets the
+same +5 s once. A clean Beginner Pit Assist stop peaks at or below 80.6 km/h
+off the track ribbon, and a clean five-lap Pro race with all five AI cars
+pitting ends with 0 penalties and 0 track-limit strikes for every AI car.
+
+### Collisions: +5 s, or +10 s for a heavy hit
+
+Every new contact episode between a pair of cars on the circuit (the first
+tick two bodies overlap after not overlapping, with a 1.0 s
+`CONTACT_PENALTY_COOLDOWN_TICKS` cooldown between penalised episodes for the
+same pair) is a collision:
+
+- The **car at fault** is the one with the larger speed towards the other at
+  impact (`approach = velocity · contact normal`); a tie goes to the higher
+  car index. Being hit does not add time to the innocent car.
+- **+5 s** (`COLLISION_PENALTY_MS`, `+5s COLLISION`) for a normal hit.
+- **+10 s** (`HEAVY_COLLISION_PENALTY_MS`, `+10s HEAVY COLLISION`) when the
+  closing speed is at least 12.0 m/s (`AERO_DAMAGE_HEAVY_IMPACT_MS`, the same
+  heavy-impact threshold as Aero damage).
+
+Measured (headless Monza): a player closing at 5 m/s gets +5 s and at 20 m/s
+gets +10 s while the struck AI car gets nothing; an AI car closing at 5 m/s
+on the stationary player gets +5 s and at 20 m/s gets +10 s while the player
+gets nothing.
+
+### Jump start and reset to track
+
+- **Jump start +5 s** (`JUMP_START_PENALTY_MS`): recorded as before after the
+  third red light, served at lights out with the notice ticked at lights out.
+- **Reset to track +5 s** (`RESET_TO_TRACK_PENALTY_MS`): pressing the reset
+  key (`R` in Advanced) during a race adds +5 s of race time with a
+  `+5s RESET TO TRACK` notice. Race cars do not also add the 5 s to the lap
+  time (Time Trial keeps its lap-time reset penalty).
+
+Measured: a jump start from pole adds 5,000 ms at lights out with a
+`JUMP START` notice whose tick equals the lights-out tick and expires from
+the HUD after 4.0 s while the 5,000 ms stays; a reset adds 5,000 ms race
+time without adding 5 s to the player's lap clock.
+
+### HUD notices and results
+
+- Race control posts a `PenaltyNotice { kind, car, time_ms, tick }` for every
+  warning or penalty. `RaceSnapshot::current_notice()` returns it for
+  `PENALTY_NOTICE_MS = 4.0 s`. Both Textmode and the 3D view's race HUD draw
+  the notice first in the flags row: `TRACK LIMITS WARNING`, `+5s TRACK
+  LIMITS`, `+5s PIT SPEEDING`, `+5s JUMP START`, `+5s COLLISION`,
+  `+10s HEAVY COLLISION`, `+5s RESET TO TRACK`. An AI car's notice carries
+  its driver name, for example `+5s K. Vale PIT SPEEDING`.
+- The results screen uses `final_time_ms` for the winner's total time and the
+  gaps to the winner, and has a `PEN` column showing each car's total time
+  added (`+5s`, `+10s`, or `-`). Unfinished cars still show their lap gap;
+  their penalty total is still shown in `PEN`.
+- Fastest lap and lap times stay raw lap times; penalties are added to the
+  final race time only.
+
+Measured (headless final-lap diagnostic race, Beginner from last): T. Okafor
+finishes before the player; three track-limit strikes add +5 s to T. Okafor,
+so its final time moves behind the player and the player is classified ahead
+of it. The results order equals the order of `final_time_ms`.
+
 ## Results screen
 
 When the player crosses the line on the final lap the 3D view image is deleted
@@ -302,10 +457,11 @@ When the player crosses the line on the final lap the 3D view image is deleted
 
 - Header: `130R - Quick Race - Results`, the Player profile name, circuit,
   Race distance with lap count, AI difficulty and Weather preset.
-- Columns: `POS`, `DRIVER`, `TIME / GAP`, `BEST LAP`, `TYRE`, `STOPS`. The
-  winner shows total time; other finishers show the gap to the winner
-  (`+0.812 s`); unfinished AI cars show `+1 lap`, `+2 laps`, ... and `-:--.---`
-  for best lap; the player's row is marked with `>`.
+- Columns: `POS`, `DRIVER`, `TIME / GAP`, `BEST LAP`, `TYRE`, `STOPS`, `PEN`.
+  The winner shows final total time including penalties; other finishers show
+  the gap to the winner (`+0.812 s`); unfinished AI cars show `+1 lap`,
+  `+2 laps`, ... and `-:--.---` for best lap; `PEN` shows the total penalty
+  (`+5s`, `+10s` or `-`); the player's row is marked with `>`.
 - Fastest lap line with the driver name and time.
 - Enter, Esc or Q returns to the main menu (Ctrl-C quits the app).
 
@@ -355,24 +511,41 @@ When the player crosses the line on the final lap the 3D view image is deleted
   `ai_keeps_a_cars_width_when_side_by_side`,
   `ai_overtakes_a_slower_car_on_the_straight_and_holds_back_into_a_corner`,
   `ai_pace_does_not_depend_on_the_players_position_along_the_track`.
+- Headless track limits and penalties (`crates/engine/tests/penalties.rs`,
+  9 tests): `out_of_track_fires_only_when_no_part_of_the_car_touches_boundary_or_track`,
+  `timed_session_invalidates_out_of_track_laps_and_never_makes_them_best`,
+  `race_track_limits_warn_on_the_first_strike_and_penalise_from_the_third`,
+  `pit_speeding_adds_five_seconds_once_per_overspeed_episode_and_exempts_pit_assist`,
+  `jump_start_adds_five_seconds_at_lights_out_with_a_notice`,
+  `collisions_add_five_seconds_or_ten_for_a_heavy_hit_to_the_car_at_fault`,
+  `reset_to_track_key_adds_five_seconds_of_race_time_and_a_notice`,
+  `ai_cars_receive_track_limit_strikes_and_time_penalties_like_the_player`,
+  `penalties_are_added_to_final_times_and_reorder_the_results`.
 - Terminal boundary, Textmode (`crates/cli/tests/terminal.rs`):
-  `quick_race_setup_lists_and_changes_every_option` and
+  `quick_race_setup_lists_and_changes_every_option`,
   `quick_race_beginner_textmode_shows_lights_race_hud_and_results` (setup,
-  pre-start banner, pause/resume, five lights, race HUD, final lap, results).
+  pre-start banner, pause/resume, five lights, race HUD, final lap, results)
+  and `quick_race_advanced_reset_shows_penalty_notice_and_results_penalty`
+  (Advanced reset key: `+5s RESET TO TRACK` HUD notice and `PEN +5s` on the
+  player's results row).
 - Terminal boundary, 3D view with the fake Kitty terminal
   (`crates/cli/tests/view3d.rs`):
   `three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results`
   (Advanced manual launch with clutch/half throttle through the red lights,
-  `OPTIMAL` revs, race HUD, six-car frames, image deletion, results screen).
+  `OPTIMAL` revs, race HUD, six-car frames, `+5s RESET TO TRACK` HUD notice
+  after pressing R, image deletion, results screen with the `PEN` column).
 - Diagnostic hooks (debug builds only): `130R_RACE_FINAL_LAP=1` starts every
   car on its final lap so the results screen appears a few seconds after
   lights out; `130R_RACE_SEED=<u64>` chooses the session seed.
 
 ## Known limits in this version
 
-- Jump starts are recorded in the snapshot but not penalised yet; track-limit
-  strikes, pit-lane speeding and collision penalties arrive with race control
-  (ticket 15).
+- Penalties are added immediately to the penalty ledger and served as time
+  added to the final race time; there is no separate penalty lap or in-race
+  pit-box serving. `RaceSession::place_player` and `RaceSession::place_ai_car`
+  are scenario setup helpers for tests and diagnostic hooks.
+- Jump starts are recorded from the third red light and penalised at lights
+  out. AI cars wait for their reaction delay and never jump start.
 - AI drivers use automatic gears, Active Aero, traction control and ABS; they
   do not press Boost or Overtake Mode, and they do not defend a pass beyond
   keeping a car's width when alongside.

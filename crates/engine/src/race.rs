@@ -20,8 +20,8 @@ use crate::ai::{
     ai_requests_pit, ai_wheelspin, steer_to_point, with_gear_shift, wrap_delta,
 };
 use crate::car::{
-    AERO_DAMAGE_MIN_IMPACT_MS, AeroDamage, AeroMode, Assists, Car, CarControls, CarParams,
-    Compound, HIGH_WEAR_THRESHOLD, WeatherPreset,
+    AERO_DAMAGE_HEAVY_IMPACT_MS, AERO_DAMAGE_MIN_IMPACT_MS, AeroDamage, AeroMode, Assists, Car,
+    CarControls, CarParams, Compound, HIGH_WEAR_THRESHOLD, WeatherPreset,
 };
 use crate::input::{ActionState, Preset, SteeringCalibration};
 use crate::session::{
@@ -88,6 +88,101 @@ pub const CONTACT_RADIUS_M: f64 = 1.0;
 pub const CONTACT_CIRCLE_OFFSET_M: f64 = 1.8;
 /// Restitution of car-to-car contact (near-inelastic).
 pub const CONTACT_RESTITUTION: f64 = 0.1;
+/// Race track-limit rule (spec): the first out-of-track excursion is a
+/// warning, the third strike and every strike after adds a time penalty.
+pub const TRACK_LIMITS_PENALTY_STRIKE: u32 = 3;
+/// Time added for each track-limit penalty from the third strike on, ms (spec +5 s).
+pub const TRACK_LIMITS_PENALTY_MS: u64 = 5_000;
+/// Time added for pit-lane speeding, ms (spec +5 s).
+pub const PIT_SPEEDING_PENALTY_MS: u64 = 5_000;
+/// Margin over the pit-lane limit before speeding counts, km/h (tuned: covers
+/// limiter and Pit Assist speed settling and pedal noise; 1 km/h = 0.28 m/s).
+pub const PIT_SPEEDING_TOLERANCE_KMH: f64 = 1.0;
+/// Time added for a jump start, ms (spec +5 s).
+pub const JUMP_START_PENALTY_MS: u64 = 5_000;
+/// Time added for causing a collision, ms (spec +5 s).
+pub const COLLISION_PENALTY_MS: u64 = 5_000;
+/// Time added for causing a heavy collision (closing speed at or above
+/// `AERO_DAMAGE_HEAVY_IMPACT_MS`), ms (spec +10 s).
+pub const HEAVY_COLLISION_PENALTY_MS: u64 = 10_000;
+/// Time added for the reset-to-track key in a race, ms (the same 5 s as the
+/// Reset to track penalty in Time Trial, served as race time at the end).
+pub const RESET_TO_TRACK_PENALTY_MS: u64 = 5_000;
+/// Minimum ticks between two collision penalties for the same pair of cars
+/// (tuned: 1 s stops one long rub from being penalised every tick).
+pub const CONTACT_PENALTY_COOLDOWN_TICKS: u64 = 500;
+/// How long a penalty notice stays on the race HUD, ms (4 s gives the driver
+/// time to read each notice).
+pub const PENALTY_NOTICE_MS: u64 = 4_000;
+
+/// What race control issued a notice for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PenaltyKind {
+    /// First track-limit offence: warning only, no time added.
+    TrackLimitsWarning,
+    /// Third and every later track-limit strike: +5 s.
+    TrackLimits,
+    /// Pit-lane speeding: +5 s.
+    PitSpeeding,
+    /// Jump start: +5 s.
+    JumpStart,
+    /// Causing a collision: +5 s.
+    Collision,
+    /// Causing a heavy collision: +10 s.
+    HeavyCollision,
+    /// Reset to track key: +5 s.
+    ResetToTrack,
+}
+
+impl PenaltyKind {
+    /// Time added to the car's final race time, ms (0 for a warning).
+    pub fn time_ms(self) -> u64 {
+        match self {
+            PenaltyKind::TrackLimitsWarning => 0,
+            PenaltyKind::TrackLimits => TRACK_LIMITS_PENALTY_MS,
+            PenaltyKind::PitSpeeding => PIT_SPEEDING_PENALTY_MS,
+            PenaltyKind::JumpStart => JUMP_START_PENALTY_MS,
+            PenaltyKind::Collision => COLLISION_PENALTY_MS,
+            PenaltyKind::HeavyCollision => HEAVY_COLLISION_PENALTY_MS,
+            PenaltyKind::ResetToTrack => RESET_TO_TRACK_PENALTY_MS,
+        }
+    }
+
+    /// Short upper-case label for the HUD and results.
+    pub fn label(self) -> &'static str {
+        match self {
+            PenaltyKind::TrackLimitsWarning => "TRACK LIMITS WARNING",
+            PenaltyKind::TrackLimits => "TRACK LIMITS",
+            PenaltyKind::PitSpeeding => "PIT SPEEDING",
+            PenaltyKind::JumpStart => "JUMP START",
+            PenaltyKind::Collision => "COLLISION",
+            PenaltyKind::HeavyCollision => "HEAVY COLLISION",
+            PenaltyKind::ResetToTrack => "RESET TO TRACK",
+        }
+    }
+}
+
+/// A penalty or warning issued by race control, shown as a HUD notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PenaltyNotice {
+    pub kind: PenaltyKind,
+    /// Car index: 0 is the player, 1..=5 are the AI cars.
+    pub car: u8,
+    /// Time added to the car's final race time, ms (0 for a warning).
+    pub time_ms: u64,
+    /// Race session tick when it was issued.
+    pub tick: u64,
+}
+
+/// Per-car race control state: penalty time, track-limit strikes and the
+/// rising-edge detectors for out-of-track excursions and pit speeding.
+#[derive(Debug, Clone, Copy, Default)]
+struct CarPenaltyState {
+    penalty_ms: u64,
+    track_limit_strikes: u32,
+    off_track: bool,
+    pit_speeding: bool,
+}
 
 /// Race distance: Short (3 laps), Standard (5 laps) or Full (the circuit's
 /// official race lap count).
@@ -254,7 +349,14 @@ pub struct RaceCarSnapshot {
     /// Running position, 1 (leader) to 6.
     pub position: u8,
     pub finished: bool,
+    /// Race time at the flag / line crossing, ms (road time before penalties).
     pub finish_time_ms: Option<u64>,
+    /// Total race-time penalty added by race control, ms.
+    pub penalty_ms: u64,
+    /// Finish time including penalties, ms (`finish_time_ms + penalty_ms`).
+    pub final_time_ms: Option<u64>,
+    /// Track-limit strikes recorded this race (out-of-track excursions).
+    pub track_limit_strikes: u32,
     pub last_lap_ms: Option<u64>,
     pub best_lap_ms: Option<u64>,
     /// Time gap to the car ahead, milliseconds (None for the leader or when
@@ -313,6 +415,21 @@ pub struct RaceSnapshot {
     pub jump_start_tick: Option<u64>,
     pub fastest_lap_ms: Option<u64>,
     pub fastest_lap_car: Option<u8>,
+    /// Most recent penalty or warning issued by race control.
+    pub last_notice: Option<PenaltyNotice>,
+}
+
+impl RaceSnapshot {
+    /// The penalty notice to show on the HUD right now, if one was issued
+    /// within the last `PENALTY_NOTICE_MS`.
+    pub fn current_notice(&self) -> Option<PenaltyNotice> {
+        self.last_notice.filter(|notice| {
+            self.tick
+                .saturating_sub(notice.tick)
+                .saturating_mul(TICK_MS)
+                < PENALTY_NOTICE_MS
+        })
+    }
 }
 
 /// How far along its pit visit an AI car is.
@@ -409,6 +526,12 @@ pub struct RaceSession {
     player_was_stopped: bool,
     player_off_track_ticks: u64,
     contacts: [u32; RACE_CAR_COUNT],
+    /// Race control state for every car (index 0 is the player).
+    penalties: [CarPenaltyState; RACE_CAR_COUNT],
+    /// Per-pair contact latch and cooldown for collision penalties.
+    contact_active: [[bool; RACE_CAR_COUNT]; RACE_CAR_COUNT],
+    contact_ready_tick: [[u64; RACE_CAR_COUNT]; RACE_CAR_COUNT],
+    last_notice: Option<PenaltyNotice>,
     /// True once the player has crossed the start line from the grid once
     /// (the roll-off; lap 1 is still in progress).
     player_roll_off_done: bool,
@@ -504,6 +627,10 @@ impl RaceSession {
             1,
         );
         player.set_grid_start(true);
+        // Races use track-limit strikes and a race-time reset penalty instead
+        // of timed-session lap invalidation and a lap-time reset penalty.
+        player.set_lap_invalidation(false);
+        player.set_reset_penalty_ms(0);
 
         // AI cars on the remaining grid slots, on the Compound rule
         // (Dry: Short -> soft, Standard/Full -> medium; wet presets force
@@ -592,6 +719,10 @@ impl RaceSession {
             player_was_stopped: false,
             player_off_track_ticks: 0,
             contacts: [0; RACE_CAR_COUNT],
+            penalties: [CarPenaltyState::default(); RACE_CAR_COUNT],
+            contact_active: [[false; RACE_CAR_COUNT]; RACE_CAR_COUNT],
+            contact_ready_tick: [[0; RACE_CAR_COUNT]; RACE_CAR_COUNT],
+            last_notice: None,
             player_roll_off_done: false,
             ai,
             lights_on_at,
@@ -644,6 +775,85 @@ impl RaceSession {
         }
         self.player.set_laps_completed(self.total_laps - 1);
         self.player_roll_off_done = true;
+        self.penalties = [CarPenaltyState::default(); RACE_CAR_COUNT];
+        self.contact_active = [[false; RACE_CAR_COUNT]; RACE_CAR_COUNT];
+        self.contact_ready_tick = [[0; RACE_CAR_COUNT]; RACE_CAR_COUNT];
+        self.last_notice = None;
+    }
+
+    /// Scenario setup helper for tests and diagnostic hooks: places the
+    /// player's car on the circuit at station `s_m` (metres), signed lateral
+    /// offset `d_m` (positive left), heading offset `yaw_offset_rad` from the
+    /// track tangent, at `speed_ms` in `gear`. Keeps the race clock, AI cars
+    /// and penalties; the player's lap clock restarts as in `Session::place_car`.
+    pub fn place_player(
+        &mut self,
+        s_m: f64,
+        d_m: f64,
+        yaw_offset_rad: f64,
+        speed_ms: f64,
+        gear: i8,
+    ) {
+        let frame = self.track.frame(s_m);
+        let x = frame.x + frame.left_x * d_m;
+        let z = frame.z + frame.left_z * d_m;
+        let yaw = frame.tangent_z.atan2(frame.tangent_x) + yaw_offset_rad;
+        self.player.place_car(x, z, yaw, speed_ms, gear);
+        if self.phase == RacePhase::Racing {
+            self.player_launch.clutch_out = true;
+        }
+        let snap = self.player.snapshot();
+        self.locs[0] = CarLoc {
+            s_m: snap.s_m,
+            d_m: snap.d_m,
+            speed_ms: snap.speed_kmh / 3.6,
+            on_track: snap.pit_phase == PitPhase::OnTrack,
+        };
+    }
+
+    /// Scenario setup helper for tests and diagnostic hooks: places AI car
+    /// `car_index` (1..=5) on the circuit at station `s_m`, signed lateral
+    /// offset `d_m`, heading offset `yaw_offset_rad` from the track tangent,
+    /// at `speed_ms` in `gear`. Placing it inside the pit corridor off the
+    /// track ribbon puts it in the pit lane (`InLane`); otherwise it is on
+    /// track. Keeps the race clock, penalties and the car's timing.
+    pub fn place_ai_car(
+        &mut self,
+        car_index: usize,
+        s_m: f64,
+        d_m: f64,
+        yaw_offset_rad: f64,
+        speed_ms: f64,
+        gear: i8,
+    ) {
+        if !(1..RACE_CAR_COUNT).contains(&car_index) {
+            return;
+        }
+        let index = car_index - 1;
+        let frame = self.track.frame(s_m);
+        let x = frame.x + frame.left_x * d_m;
+        let z = frame.z + frame.left_z * d_m;
+        let yaw = frame.tangent_z.atan2(frame.tangent_x) + yaw_offset_rad;
+        let track_point = self.track.project_near(x, z, s_m);
+        let in_corridor = self.track.in_pit_corridor(x, z);
+        let off_ribbon = !self.track.is_on_track(track_point.s, track_point.d);
+        let car = &mut self.ai[index];
+        car.car.place_at_speed(x, z, yaw, speed_ms, gear);
+        car.track_point = track_point;
+        if in_corridor && off_ribbon {
+            car.pit_stage = AiPitStage::InLane;
+            car.pit_box_slot = AI_PIT_BOX_SLOTS[index.min(AI_PIT_BOX_SLOTS.len() - 1)];
+            car.pit_stop_ticks = 0;
+        } else {
+            car.pit_stage = AiPitStage::OnTrack;
+            car.pit_box_slot = 0;
+        }
+        self.locs[car_index] = CarLoc {
+            s_m: track_point.s,
+            d_m: track_point.d,
+            speed_ms: car.car.speed(),
+            on_track: !car.pit_stage.in_lane(),
+        };
     }
 
     /// Advances the race by one fixed 2 ms tick with the player's canonical
@@ -675,6 +885,10 @@ impl RaceSession {
                 self.player.begin_launch(outcome);
                 self.player_launch.clutch_out = true;
             }
+            // Jump-start penalty is served at lights out, when the race starts.
+            if self.jump_start_tick.is_some() {
+                self.award_penalty(0, PenaltyKind::JumpStart);
+            }
         }
         let race_tick = t - self.race_start_tick;
 
@@ -683,6 +897,9 @@ impl RaceSession {
 
         // Player under the production session rules.
         let player_prev_s = self.locs[0].s_m;
+        if actions.reset() {
+            self.award_penalty(0, PenaltyKind::ResetToTrack);
+        }
         self.player.tick(actions);
         let player_snap = self.player.snapshot();
         if !self.player_roll_off_done
@@ -705,6 +922,7 @@ impl RaceSession {
             self.player.reset_lap_timing();
             self.player_roll_off_done = false;
         }
+        self.update_player_penalties();
 
         // AI cars: every controller sees the same start-of-tick locations.
         let locs = self.locs;
@@ -736,6 +954,7 @@ impl RaceSession {
                 dt,
             );
         }
+        self.update_ai_penalties();
 
         // Car-to-car contact impulses and Aero damage.
         self.resolve_contacts();
@@ -802,6 +1021,87 @@ impl RaceSession {
         // AI cars wait on the grid during the start sequence; nothing steps.
         for car in &mut self.ai {
             car.last_controls = CarControls::default();
+        }
+    }
+
+    /// Adds a penalty's time to `car`'s final race time and posts a HUD notice.
+    fn award_penalty(&mut self, car: usize, kind: PenaltyKind) {
+        let time_ms = kind.time_ms();
+        let state = &mut self.penalties[car];
+        state.penalty_ms = state.penalty_ms.saturating_add(time_ms);
+        self.last_notice = Some(PenaltyNotice {
+            kind,
+            car: car as u8,
+            time_ms,
+            tick: self.tick,
+        });
+    }
+
+    /// Rising-edge track-limit rule for one car: each excursion from on track
+    /// to out of track is one strike; the first strike warns, the third and
+    /// every later strike adds `TRACK_LIMITS_PENALTY_MS`.
+    fn record_track_limit_state(&mut self, car: usize, off_track: bool) {
+        let was_off = self.penalties[car].off_track;
+        self.penalties[car].off_track = off_track;
+        if !off_track || was_off {
+            return;
+        }
+        let strikes = self.penalties[car].track_limit_strikes.saturating_add(1);
+        self.penalties[car].track_limit_strikes = strikes;
+        if strikes == 1 {
+            self.award_penalty(car, PenaltyKind::TrackLimitsWarning);
+        } else if strikes >= TRACK_LIMITS_PENALTY_STRIKE {
+            self.award_penalty(car, PenaltyKind::TrackLimits);
+        }
+    }
+
+    /// Rising-edge pit-lane speeding rule for one car: one penalty per
+    /// speeding episode while the car is over the limit on dedicated lane
+    /// tarmac (off the track ribbon, inside the pit corridor).
+    fn record_pit_speeding_state(&mut self, car: usize, speeding: bool) {
+        if !speeding {
+            self.penalties[car].pit_speeding = false;
+            return;
+        }
+        if self.penalties[car].pit_speeding {
+            return;
+        }
+        self.penalties[car].pit_speeding = true;
+        self.award_penalty(car, PenaltyKind::PitSpeeding);
+    }
+
+    /// Race control checks for the player after its tick: track-limit strike
+    /// and pit-lane speeding. Beginner's Pit Assist owns the throttle in the
+    /// pit lane (and brakes automatically), so a Beginner is not penalised for
+    /// Pit Assist's speed settling.
+    fn update_player_penalties(&mut self) {
+        let snap = self.player.snapshot();
+        self.record_track_limit_state(0, snap.off_track);
+        let limit_kmh = self.track.pit_lane_speed_limit_kmh();
+        let in_lane = snap.pit_phase != PitPhase::OnTrack;
+        let dedicated_lane = in_lane
+            && !self.track.is_on_track(snap.s_m, snap.d_m)
+            && self.track.in_pit_corridor(snap.x, snap.z);
+        let exempt = self.config.preset.assists().pit_assist;
+        let speeding =
+            dedicated_lane && !exempt && snap.speed_kmh > limit_kmh + PIT_SPEEDING_TOLERANCE_KMH;
+        self.record_pit_speeding_state(0, speeding);
+    }
+
+    /// Race control checks for the five AI cars after their ticks. AI cars
+    /// follow the same track-limit and pit-speeding rules as the player.
+    fn update_ai_penalties(&mut self) {
+        let limit_kmh = self.track.pit_lane_speed_limit_kmh();
+        for index in 0..AI_CAR_COUNT {
+            let car = &self.ai[index];
+            let off_track = car.off_track;
+            let dedicated_lane = car.pit_stage.in_lane()
+                && !self.track.is_on_track(car.track_point.s, car.track_point.d)
+                && self.track.in_pit_corridor(car.car.state.x, car.car.state.y);
+            let speeding =
+                dedicated_lane && car.car.speed_kmh() > limit_kmh + PIT_SPEEDING_TOLERANCE_KMH;
+            self.record_track_limit_state(1 + index, off_track);
+            self.record_pit_speeding_state(1 + index, speeding);
         }
     }
 
@@ -891,9 +1191,13 @@ impl RaceSession {
         for a in 0..RACE_CAR_COUNT {
             for b in (a + 1)..RACE_CAR_COUNT {
                 if bodies[a].in_pit || bodies[b].in_pit {
+                    self.contact_active[a][b] = false;
                     continue;
                 }
-                let Some((nx, nz, penetration)) = deepest_overlap(&bodies[a], &bodies[b]) else {
+                let overlap = deepest_overlap(&bodies[a], &bodies[b]);
+                let was_active = self.contact_active[a][b];
+                self.contact_active[a][b] = overlap.is_some();
+                let Some((nx, nz, penetration)) = overlap else {
                     continue;
                 };
                 self.contacts[a] = self.contacts[a].saturating_add(1);
@@ -907,6 +1211,21 @@ impl RaceSession {
                     (bodies[a].vx - bodies[b].vx) * nx + (bodies[a].vz - bodies[b].vz) * nz;
                 if closing_velocity < 0.0 {
                     let closing_speed = -closing_velocity;
+                    // A new contact episode is a collision: the car with the
+                    // larger speed towards the other is at fault (+5 s, or
+                    // +10 s when the closing speed is a heavy hit).
+                    if !was_active && self.tick >= self.contact_ready_tick[a][b] {
+                        let approach_a = -(bodies[a].vx * nx + bodies[a].vz * nz);
+                        let approach_b = bodies[b].vx * nx + bodies[b].vz * nz;
+                        let fault = if approach_a > approach_b { a } else { b };
+                        let kind = if closing_speed >= AERO_DAMAGE_HEAVY_IMPACT_MS {
+                            PenaltyKind::HeavyCollision
+                        } else {
+                            PenaltyKind::Collision
+                        };
+                        self.award_penalty(fault, kind);
+                        self.contact_ready_tick[a][b] = self.tick + CONTACT_PENALTY_COOLDOWN_TICKS;
+                    }
                     // Equal masses: each car changes velocity by (1 + e) / 2 * closing.
                     let dv = 0.5 * (1.0 + CONTACT_RESTITUTION) * closing_speed;
                     bodies[a].vx += nx * dv;
@@ -999,6 +1318,9 @@ impl RaceSession {
             position: 1,
             finished: false,
             finish_time_ms: None,
+            penalty_ms: 0,
+            final_time_ms: None,
+            track_limit_strikes: 0,
             last_lap_ms: None,
             best_lap_ms: None,
             gap_ahead_ms: None,
@@ -1034,6 +1356,11 @@ impl RaceSession {
             position: 1,
             finished: self.player_finish_time_ms.is_some(),
             finish_time_ms: self.player_finish_time_ms,
+            penalty_ms: self.penalties[0].penalty_ms,
+            final_time_ms: self
+                .player_finish_time_ms
+                .map(|ms| ms.saturating_add(self.penalties[0].penalty_ms)),
+            track_limit_strikes: self.penalties[0].track_limit_strikes,
             last_lap_ms: player_snap.last_lap_ms,
             best_lap_ms: player_snap.best_lap_ms,
             gap_ahead_ms: None,
@@ -1071,6 +1398,11 @@ impl RaceSession {
                 position: 1,
                 finished: car.finish_time_ms.is_some(),
                 finish_time_ms: car.finish_time_ms,
+                penalty_ms: self.penalties[1 + index].penalty_ms,
+                final_time_ms: car
+                    .finish_time_ms
+                    .map(|ms| ms.saturating_add(self.penalties[1 + index].penalty_ms)),
+                track_limit_strikes: self.penalties[1 + index].track_limit_strikes,
                 last_lap_ms: car.last_lap_ms,
                 best_lap_ms: car.best_lap_ms,
                 gap_ahead_ms: None,
@@ -1088,9 +1420,9 @@ impl RaceSession {
             };
         }
 
-        // Running order: finished cars by finish time, then unfinished cars by
-        // progress from the grid (laps completed, then distance along the lap;
-        // the roll-off crossing keeps progress continuous).
+        // Running order: finished cars by final time including penalties, then
+        // unfinished cars by progress from the grid (laps completed, then
+        // distance along the lap; the roll-off crossing keeps progress continuous).
         let mut progress = [0.0_f64; RACE_CAR_COUNT];
         progress[0] = race_progress(
             player_laps,
@@ -1122,7 +1454,7 @@ impl RaceSession {
             let me_index = usize::from(order[rank]);
             let ahead = cars[ahead_index];
             let me = cars[me_index];
-            let gap = match (ahead.finish_time_ms, me.finish_time_ms) {
+            let gap = match (ahead.final_time_ms, me.final_time_ms) {
                 (Some(ahead_ms), Some(me_ms)) => Some(me_ms.saturating_sub(ahead_ms)),
                 (Some(_), None) => None,
                 _ => {
@@ -1180,6 +1512,7 @@ impl RaceSession {
             jump_start_tick: self.jump_start_tick,
             fastest_lap_ms,
             fastest_lap_car,
+            last_notice: self.last_notice,
         }
     }
 }
@@ -1271,8 +1604,13 @@ impl AiCar {
         if !in_corridor {
             after = resolve_ai_wall(&mut self.car, track, after);
         }
-        let on_ribbon = track.is_on_track(after.s, after.d);
-        self.off_track = !on_ribbon && !in_corridor;
+        let touches_track = track.car_touches_track(
+            self.car.state.x,
+            self.car.state.y,
+            self.car.state.yaw,
+            Some(prev_s),
+        );
+        self.off_track = !touches_track && !in_corridor;
         if self.off_track {
             self.off_track_ticks += 1;
         }
@@ -1658,7 +1996,7 @@ fn race_progress(laps_completed: u32, s_m: f64, roll_off_done: bool, length_m: f
 /// cars by laps completed; the caller breaks remaining ties by progress from
 /// the grid and then by car index.
 fn compare_running(a: &RaceCarSnapshot, b: &RaceCarSnapshot) -> Ordering {
-    match (a.finish_time_ms, b.finish_time_ms) {
+    match (a.final_time_ms, b.final_time_ms) {
         (Some(ta), Some(tb)) => ta.cmp(&tb).then_with(|| a.index.cmp(&b.index)),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,

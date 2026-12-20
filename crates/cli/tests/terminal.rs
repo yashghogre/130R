@@ -2799,3 +2799,73 @@ fn plain_terminal_expires_a_held_key_after_the_250_ms_timeout_while_steering_rep
         "steering repeats should keep steering active, lasted {steer_ticks} ticks"
     );
 }
+
+#[test]
+fn quick_race_advanced_reset_shows_penalty_notice_and_results_penalty() {
+    let dir = TempDir::new("quick-reset-penalty");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_RACE_FINAL_LAP", "1"),
+        ("130R_RACE_SEED", "130"),
+    ]);
+    open_quick_race_setup(&mut session);
+    // Default scheme is Advanced. Enter starts the race from any row.
+    session.send(b"\r");
+
+    // Hold the clutch (S) and half throttle (F) through the start sequence
+    // until the race HUD appears on the final-lap diagnostic start.
+    session.hold_keys_until(
+        b"sf",
+        Duration::from_secs(14),
+        &["POS", "LAP 3/3", "FINAL LAP", "LIGHTS OUT"],
+    );
+    let race_screen = session.parser.screen().contents();
+    assert!(
+        race_screen.contains("130R | Monza | Quick Race | Advanced | Pro"),
+        "race title on the HUD; screen:\n{race_screen}"
+    );
+
+    // Press R (reset to track): race control serves +5 s and the Textmode
+    // race HUD shows the penalty notice in its top rows.
+    session.send(b"r");
+    session.wait_for_screen(&["+5s RESET TO TRACK", "FLAGS"]);
+    let screen = session.parser.screen().contents();
+    assert!(
+        screen.contains("+5s RESET TO TRACK"),
+        "Textmode race HUD shows the reset penalty notice; screen:\n{screen}"
+    );
+
+    // Hold throttle to the flag: the results screen shows the penalty in the
+    // PEN column of the player's row.
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(12),
+        &[
+            "130R - Quick Race - Results",
+            "Press Enter to return to the main menu.",
+        ],
+    );
+    let results = session.parser.screen().contents();
+    assert!(
+        results.contains("PEN"),
+        "results screen has a penalty column; screen:\n{results}"
+    );
+    assert!(
+        results
+            .lines()
+            .any(|line| line.trim_start().starts_with('>')
+                && line.contains("Yash")
+                && line.contains("+5s")),
+        "the player's results row shows the +5s penalty; screen:\n{results}"
+    );
+
+    session.send(b"\r");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}

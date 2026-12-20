@@ -1543,12 +1543,25 @@ fn three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results() {
         race_screen.contains("130R | Monza | Quick Race | Advanced | Pro"),
         "race title stays on the top row; screen:\n{race_screen}"
     );
+    // Press R (reset to track): race control adds +5 s and the race HUD shows
+    // the penalty notice in the top text rows around the image.
+    session.send(b"r");
+    session.wait_for_screen(&["+5s RESET TO TRACK"]);
+    assert!(
+        session.screen().contains("+5s RESET TO TRACK"),
+        "3D view race HUD shows the reset penalty notice; screen:\n{}",
+        session.screen()
+    );
     // Release the clutch (S) and the half-throttle key (F) with key-release
-    // events, then hold throttle until the player crosses the line on the
-    // final lap: the results screen lists the classification and times.
+    // events, let the reset penalty notice clear while the field moves away,
+    // then hold throttle until the player crosses the line on the final lap:
+    // the results screen lists the classification and times.
     let mut releases = kitty_release(b's');
     releases.extend_from_slice(&kitty_release(b'f'));
     session.send(&releases);
+    session.wait_until("reset penalty notice clears", |session| {
+        !session.screen().contains("+5s RESET TO TRACK")
+    });
     session.hold_keys_until(
         b"w",
         Duration::from_secs(12),
@@ -1584,6 +1597,15 @@ fn three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results() {
     assert!(
         session.raw_text().contains("\x1b_Ga=d,d=A"),
         "leaving the 3D view for the results screen must delete its terminal image"
+    );
+    assert!(
+        results.lines().any(|line| line.contains("PEN"))
+            && results
+                .lines()
+                .any(|line| line.trim_start().starts_with('>')
+                    && line.contains("Yash")
+                    && line.contains("+5s")),
+        "3D view results show the player's +5s reset penalty; screen:\n{results}"
     );
 
     // Enter returns to the main menu; q quits cleanly with the terminal restored.
