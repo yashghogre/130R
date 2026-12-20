@@ -125,7 +125,8 @@ fn main() -> ExitCode {
 fn run_game() -> ExitCode {
     // Diagnostic hook used to measure the 3D view inside a real terminal:
     // skips the menu and the Player profile and starts the Monza Time Trial
-    // directly. Pair it with 130R_BENCH_FRAMES and 130R_FRAME_STATS.
+    // directly (set 130R_CIRCUIT=monaco for Monaco). Pair it with
+    // 130R_BENCH_FRAMES and 130R_FRAME_STATS.
     if std::env::var_os("130R_AUTOSTART").is_some() {
         let _guard = match TerminalGuard::enter() {
             Ok(guard) => guard,
@@ -135,7 +136,11 @@ fn run_game() -> ExitCode {
             }
         };
         let settings = engine::profile::Settings::default();
-        return match session_ui::run(TrackId::Monza, &settings.bindings, &settings) {
+        let track_id = std::env::var("130R_CIRCUIT")
+            .ok()
+            .and_then(|value| TrackId::for_circuit(&value.to_ascii_lowercase()))
+            .unwrap_or(TrackId::Monza);
+        return match session_ui::run(track_id, &settings.bindings, &settings) {
             Ok(_) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("130r: {err}");
@@ -870,7 +875,11 @@ fn run_replay(args: &[String]) -> ExitCode {
             };
             let result = match log.track {
                 TrackId::TestTrack => engine::sim::replay_log(&log),
-                TrackId::Monza | TrackId::Buddh | TrackId::Cota | TrackId::Suzuka => {
+                TrackId::Monza
+                | TrackId::Buddh
+                | TrackId::Cota
+                | TrackId::Suzuka
+                | TrackId::Monaco => {
                     let track = match session_ui::load_track(log.track) {
                         Ok(track) => track,
                         Err(err) => {

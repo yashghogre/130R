@@ -1,5 +1,6 @@
 //! Textmode cell-grid presenter: a reused cell grid, a palette that renders in
-//! 24-bit colour or 256-colour fallback, and the static circuit map layer.
+//! 24-bit colour or 256-colour fallback, and the static circuit map layer drawn
+//! from any loaded track pack.
 
 use std::env;
 use std::f64::consts::PI;
@@ -101,6 +102,13 @@ pub const INK_ROAD: Ink = Ink {
     g: 120,
     b: 135,
     c256: 244,
+};
+/// Tunnel spans are drawn in a cooler blue-grey so they stand out on the map.
+pub const INK_TUNNEL: Ink = Ink {
+    r: 70,
+    g: 115,
+    b: 175,
+    c256: 67,
 };
 pub const INK_START: Ink = Ink {
     r: 255,
@@ -271,9 +279,10 @@ enum MapOrientation {
     Rotated,
 }
 
-/// Static circuit map rasterised once per terminal size from any track pack's
+/// Static track map rasterised once per terminal size from any track pack's
 /// centreline, plus the transform from world metres to cells for drawing the
-/// car. Bridges (the Suzuka overpass) are marked with a `╬` glyph.
+/// car. Bridges (the Suzuka overpass) are marked with a `╬` glyph and tunnel
+/// spans use the tunnel ink.
 pub struct TrackMap {
     cols: usize,
     map_rows: usize,
@@ -340,9 +349,24 @@ impl TrackMap {
             map.line(a.x, a.z, b.x, b.z, INK_ROAD);
         }
 
+        // Tunnel spans recoloured so features such as the Monaco tunnel read.
+        let pack = track.pack();
+        for tunnel in &pack.features.tunnels {
+            for frame in frames {
+                let inside = if tunnel.start_s_m <= tunnel.end_s_m {
+                    frame.s_m >= tunnel.start_s_m && frame.s_m <= tunnel.end_s_m
+                } else {
+                    frame.s_m >= tunnel.start_s_m || frame.s_m <= tunnel.end_s_m
+                };
+                if inside {
+                    let (col, row) = map.cell_of(frame.x, frame.z);
+                    map.put_base(col, row, '█', INK_TUNNEL, false);
+                }
+            }
+        }
+
         // Start/finish line and the two sector lines across the track width.
         map.cross_line(track, 0.0, INK_START, 'S');
-        let pack = track.pack();
         for (index, sector) in pack.sectors.iter().enumerate().take(2) {
             let marker = char::from_digit(index as u32 + 1, 10).unwrap_or('|');
             map.cross_line(track, sector.end_s_m, INK_SECTOR, marker);

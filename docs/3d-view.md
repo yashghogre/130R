@@ -1,8 +1,8 @@
 # 3D view: renderer, Kitty presenter, circuit scenes, cameras and doctor
 
 The 3D view streams GPU-rendered frames of the selected circuit (Monza,
-Buddh, COTA or Suzuka from the Time Trial circuit picker) into Ghostty 1.4+ or
-kitty. The same code runs everywhere else in **Textmode**. Both paths drive the
+Suzuka, Buddh, COTA or Monaco from the Time Trial circuit picker) into Ghostty
+1.4+ or kitty. The same code runs everywhere else in **Textmode**. Both paths drive the
 same fixed 500 Hz simulation and produce the same session input log. Decision
 record: [ADR 0001](adr/0001-kitty-graphics-3d-primary.md); transport and
 resolution evidence: [Spike 1](spikes/spike-01-frame-pipeline.md).
@@ -93,24 +93,36 @@ session starts (inside the menu's raw-mode terminal guard):
   pit building with 20 garage bays facing the pit lane, tree clusters, park
   trees scattered past the local barriers, marshal posts with flags, big
   screens, towers (the COTA observation tower), fictional trackside boards
-  and a 96×96-cell terrain skirt with rolling hills and distant ridges. The
-  layout, counts and elevation come from the loaded pack: Monza's pack has 8
-  grandstands, 2 big screens and 25 scenery anchors, Suzuka's has the bridge
-  deck, Buddh's has 14 grandstands, 4 big screens and 37 anchors with its
-  Turn 10–12 corners carrying `bank_deg`, and COTA's has 8 grandstands, 2 big
-  screens, 27 anchors, a 40 m elevation range and an observation tower.
-  Banked corners tilt the road, kerbs, run-off and barriers, and terrain
-  corners near the track are dropped to the lowest road within one grid cell,
-  so the skirt follows COTA's elevation change and never covers the road at
-  the Turn 1 crest or the hairpins. Around a bridge the terrain follows the
-  road passing underneath and drops beside the approach embankment so the
-  underpass stays clear.
+  (kept off the harbour side), tunnels (enclosed side walls, a ceiling with
+  warm strip lights, a covered deck above and portal frames at both mouths —
+  Monaco's `portier_gallery` and `monaco_tunnel`), a harbour basin (blue water
+  with rippled bands, stone quay walls and caps, moored white yachts with
+  coloured waterline stripes, two-deck superstructures and tall masts, and a
+  lowered seabed), landmarks (an ornate multi-storey building with a stone
+  plaza, window rows on front and side walls, a columned portico, cornice and
+  mansard roof — Monaco's Casino Square) and a terrain skirt with rolling
+  hills and distant ridges. The layout, counts and elevation come from the
+  loaded pack: Monza's pack has 8 grandstands, 2 big screens and 25 scenery
+  anchors, Suzuka's has the bridge deck, Buddh's has 14 grandstands, 4 big
+  screens and 37 anchors with its Turn 10–12 corners carrying `bank_deg`,
+  COTA's has 8 grandstands, 2 big screens, 27 anchors, a 40 m elevation range
+  and an observation tower, and Monaco's has the narrow street circuit, two
+  tunnels, the harbour basin and Casino Square landmark. Banked corners tilt
+  the road, kerbs, run-off and barriers, and terrain corners near the track
+  are dropped to the lowest road within one grid cell, so the skirt follows
+  COTA's elevation change and never covers the road at the Turn 1 crest or
+  the hairpins. Around a bridge the terrain follows the road passing
+  underneath and drops beside the approach embankment so the underpass stays
+  clear. Large parkland circuits get the 1400 m, 96×96-cell terrain skirt;
+  compact street circuits (packs with a harbour) get a tighter, finer 480 m,
+  192×192-cell skirt with gentler ground undulation and muted
+  stone-and-garden colour so hillsides do not bury quays or landmarks.
 - **Scene orientation**: track data uses x east, z north, y up, which with y
   up is a left-handed compass frame (left of travel is `(-tangent_z,
-  tangent_x)`). The game camera builds its screen right as `up × forward` so
-  circuits appear in their true orientation (a right-hand corner turns right
-  on screen); the shadow-map light view keeps the ordinary right-handed
-  `Mat4::look_at`.
+  tangent_x)`). `Mat4::look_at` and the camera pose build screen right as
+  `up × forward` so circuits appear in their true orientation (a right-hand
+  corner turns right on screen); the ordinary right-handed `forward × up`
+  would mirror every circuit left to right.
 - **Shading** (`render/mod.rs` WGSL): sky gradient with sun glow and cloud
   bands, directional sunlight + hemispheric ambient, 3×3 PCF shadow map,
   a specular/fresnel highlight on car paint, distance fog, and wet mode
@@ -152,7 +164,7 @@ cargo run --release -p cli -- gallery --out docs/screenshots/3d-view
 # optional: --width 960 --height 540 (default 960×540)
 ```
 
-Writes 41 scripted 960×540 PNG frames with no terminal, one set per shipped
+Writes 53 scripted 960×540 PNG frames with no terminal, one set per shipped
 circuit:
 
 - **Monza** (files 01–10): main straight (Chase, T-cam, Cockpit), Variante del
@@ -170,9 +182,20 @@ circuit:
 - **COTA** (files 34–41): main straight climb (Chase, T-cam, Cockpit), the
   Turn 1 hill, the Esses, the T11–12 back straight in Straight Mode, the
   stadium section with the observation tower, and Turn 20.
+- **Monaco** (files 42–53): the harbour straight in Chase, T-cam and Cockpit
+  (harbour basin, yachts, pit wall), Casino Square, the Fairmont hairpin,
+  tunnel entry, tunnel interior in Cockpit, tunnel exit in T-cam, the Nouvelle
+  Chicane, the Swimming Pool section, La Rascasse and a Heavy rain variant.
 
 Committed samples live in [`docs/screenshots/3d-view/`](screenshots/3d-view/).
 They are visual review aids, not pass/fail tests.
+
+The Time Trial circuit picker lists all five shipped circuits (Monza, Buddh,
+COTA, Suzuka and Monaco), and every one is covered by the gallery and the PTY
+3D view tests. Textmode draws the same packs generically: the map is the
+centreline ribbon from the pack, with the start/finish gate, the two sector
+gates, bridge spans marked `╬` (the Suzuka overpass) and tunnel spans
+recoloured blue-grey.
 
 ## Frame measurements in real terminals
 
@@ -231,16 +254,18 @@ is frames presented ÷ wall seconds.
 - Linux/Vulkan and Windows were not run. Windows starts on Textmode because
   local-media and probe code paths are Unix-gated.
 - Heavy rain, the 20-car pack in motion, and the remaining circuits are
-  represented only in the gallery/offscreen renders. Live sessions (Textmode
-  and 3D view) cover the Monza, Buddh, COTA and Suzuka Dry Time Trials, and
-  Textmode also covers the Suzuka overpass marker; the frame measurements
-  above were taken on Monza only.
+  represented only in the gallery/offscreen renders or short PTY framing
+  tests. Live sessions (Textmode and 3D view) cover the Monza, Buddh, COTA,
+  Suzuka and Monaco Dry Time Trials, and Textmode also covers the Suzuka
+  overpass marker and the Monaco tunnel; the frame measurements above were
+  taken on Monza only. Monaco was rendered in the gallery and in a PTY 3D
+  view test, but its live frame timing in a real terminal was not benchmarked.
 
 ## Diagnostic environment variables
 
 | Variable | Purpose |
 | --- | --- |
-| `130R_AUTOSTART=1` | Skip the menu and Player profile and start the Monza Time Trial directly (used for real-terminal measurements). |
+| `130R_AUTOSTART=1` | Skip the menu and Player profile and start the Monza Time Trial directly (used for real-terminal measurements); add `130R_CIRCUIT=monaco` (or any shipped circuit key) to start another circuit instead. |
 | `130R_TRACK_PATH=<file>` | Load a specific track pack file instead of `data/tracks/<circuit>.json` (for tests and authoring checks). |
 | `130R_BENCH_FRAMES=<n>` | Leave the 3D view cleanly after presenting `n` frames. |
 | `130R_FRAME_STATS=<file>` | On exit, write adapter, transport, frame count, work p50/p95/max, start/end tier and tier changes. |

@@ -26,15 +26,17 @@ pub enum TrackId {
     Buddh,
     Cota,
     Suzuka,
+    Monaco,
 }
 
 impl TrackId {
     /// Shipped circuit packs in picker order (the flat test track is not a pack).
-    pub const SHIPPED: [TrackId; 4] = [
+    pub const SHIPPED: [TrackId; 5] = [
         TrackId::Monza,
         TrackId::Buddh,
         TrackId::Cota,
         TrackId::Suzuka,
+        TrackId::Monaco,
     ];
 
     pub fn label(self) -> &'static str {
@@ -44,9 +46,11 @@ impl TrackId {
             TrackId::Buddh => "buddh",
             TrackId::Cota => "cota",
             TrackId::Suzuka => "suzuka",
+            TrackId::Monaco => "monaco",
         }
     }
 
+    /// Display name used in the HUD and circuit pickers.
     pub fn display_name(self) -> &'static str {
         match self {
             TrackId::TestTrack => "Test track",
@@ -54,6 +58,19 @@ impl TrackId {
             TrackId::Buddh => "Buddh",
             TrackId::Cota => "COTA",
             TrackId::Suzuka => "Suzuka",
+            TrackId::Monaco => "Monaco",
+        }
+    }
+
+    /// Shipped track pack file name for this circuit, when it has one.
+    pub fn pack_file(self) -> Option<&'static str> {
+        match self {
+            TrackId::TestTrack => None,
+            TrackId::Monza => Some("monza.json"),
+            TrackId::Buddh => Some("buddh.json"),
+            TrackId::Cota => Some("cota.json"),
+            TrackId::Suzuka => Some("suzuka.json"),
+            TrackId::Monaco => Some("monaco.json"),
         }
     }
 
@@ -64,6 +81,7 @@ impl TrackId {
             TrackId::Buddh => 2,
             TrackId::Cota => 3,
             TrackId::Suzuka => 4,
+            TrackId::Monaco => 5,
         }
     }
 
@@ -74,6 +92,7 @@ impl TrackId {
             2 => Some(TrackId::Buddh),
             3 => Some(TrackId::Cota),
             4 => Some(TrackId::Suzuka),
+            5 => Some(TrackId::Monaco),
             _ => None,
         }
     }
@@ -85,6 +104,7 @@ impl TrackId {
             "suzuka" => Some(TrackId::Suzuka),
             "buddh" => Some(TrackId::Buddh),
             "cota" => Some(TrackId::Cota),
+            "monaco" => Some(TrackId::Monaco),
             _ => None,
         }
     }

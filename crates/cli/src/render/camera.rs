@@ -72,10 +72,9 @@ pub struct CameraPose {
 impl CameraPose {
     pub fn look_at(eye: Vec3, target: Vec3, fov_y_rad: f32, aspect: f32) -> Self {
         let forward = (target - eye).normalized();
-        // Track data uses x east, z north, y up: with y up that is a
-        // left-handed frame in which left of travel is (-tangent_z, tangent_x).
-        // Screen right is therefore up × forward; the ordinary right-handed
-        // forward × up would show every circuit mirrored left to right.
+        // x east, y up, z north: facing north (+z), east (+x) is screen right.
+        // Track data left is (-tangent_z, tangent_x), so screen right is
+        // up x forward; forward x up would mirror every circuit.
         let right = Vec3::UP.cross(forward).normalized();
         let up = forward.cross(right);
         let tan_half_y = (fov_y_rad * 0.5).tan();

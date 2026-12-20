@@ -33,25 +33,27 @@ cargo run -p track-import
 ## Production packs
 
 `*.json` directly in this folder (currently `monza.json`, `suzuka.json`,
-`buddh.json` and `cota.json`) are shipped track packs (`130r.track-pack/1`).
-They are loaded and validated
-through the public library API (`engine::track::TrackPack::load`), and the CI
-test `every_shipped_track_pack_passes_validation` in
+`buddh.json`, `cota.json` and `monaco.json`) are shipped track packs
+(`130r.track-pack/1`). They are loaded and validated through the public
+library API (`engine::track::TrackPack::load`), and the CI test
+`every_shipped_track_pack_passes_validation` in
 `crates/engine/tests/track.rs` validates every shipped pack.
 
 Each pack is generated from its reviewed draft plus curated metadata (`monza`
 from `crates/track-author/src/monza.rs`, `suzuka` from
 `crates/track-author/src/suzuka.rs`, `buddh` from
 `crates/track-author/src/buddh.rs`, `cota` from
-`crates/track-author/src/cota.rs`) by the developer-only authoring tool. The
+`crates/track-author/src/cota.rs`, `monaco` from
+`crates/track-author/src/monaco.rs`) by the developer-only authoring tool. The
 tool validates the pack with the public validator before writing it:
 
 ```sh
-cargo run -p track-author                          # all four circuits
+cargo run -p track-author                          # all five circuits
 cargo run -p track-author -- --circuit monza       # Monza only
 cargo run -p track-author -- --circuit suzuka      # Suzuka only
 cargo run -p track-author -- --circuit buddh       # Buddh only
 cargo run -p track-author -- --circuit cota        # COTA only
+cargo run -p track-author -- --circuit monaco      # Monaco only
 ```
 
 The command reads `data/tracks/drafts/<circuit>.json` and overwrites
@@ -67,7 +69,7 @@ seconds. Top-level fields:
 - `format`: `"130r.track-pack/1"`.
 - `circuit`, `name`, `official_length_m`: circuit id, display name and the
   official lap length the validator measures against (Monza 5793.0 m, Suzuka
-  5807.0 m).
+  5807.0 m, Buddh 5125.0 m, COTA 5513.0 m, Monaco 3337.0 m).
 - `provenance`: source, source URL, query, OSM snapshot timestamp, `license`
   (ODbL 1.0) and `attribution`, flags
   `official_f1_fia_maps_or_satellite_imagery_used` (must be false) and
@@ -106,12 +108,16 @@ seconds. Top-level fields:
 - `straight_mode_zones`: named station intervals (`name`, `start_s_m`,
   `end_s_m`), listed in ascending start order and non-overlapping. An
   interval with `end_s_m < start_s_m` wraps across the start/finish line
-  (used by Monza's, Buddh's and COTA's `start_finish` zones).
+  (used by Monza's, Buddh's, COTA's and Suzuka's wrap zones). The list may be
+  empty: Monaco runs with Straight Mode disabled for the whole lap, so Active
+  Aero never opens and the car stays in Corner Mode.
 - `overtake`: list of Overtake Mode point pairs, in ascending detection
   station order; each has `detection_s_m`/`detection_x`/`detection_z` and
-  `activation_s_m`/`activation_x`/`activation_z`. Monza and COTA each have
-  one pair; Buddh has two, one on each former DRS straight. Activation may
-  wrap past the start/finish line relative to detection.
+  `activation_s_m`/`activation_x`/`activation_z`. Monza, COTA, Suzuka and
+  Monaco each have one pair; Buddh has two, one on each former DRS straight.
+  Monaco's detection sits between Turns 16 and 17 and its activation between
+  Turns 18 and 19 onto the start/finish straight. Activation may wrap past
+  the start/finish line relative to detection.
 - `kerbs`: kerb strips (`corner`, `start_s_m`, `end_s_m`, `side`, `width_m`);
   ordered and non-overlapping per side.
 - `run_off`: run-off areas (`corner`, `start_s_m`, `end_s_m`, `side`,
@@ -131,11 +137,16 @@ seconds. Top-level fields:
   `estimated_lap_time_s` within 0.5 s.
 - `scenery_anchors`: 3D-view anchors (`kind`, `label`, `s_m`, `lateral_m`,
   `x`, `z`); kinds are `grandstand`, `pit_building`, `start_gantry`,
-  `tree_cluster`, `marshal_post`, `big_screen` and `tower`; all kinds except
-  `start_gantry` sit off the track surface.
+  `tree_cluster`, `marshal_post`, `big_screen`, `tower`, `harbour` (a water
+  basin, quay walls and moored yachts) and `landmark` (an ornate building;
+  Monaco's Casino Square); all kinds except `start_gantry` sit off the track
+  surface.
 - `features`: `bridges` and `tunnels` spans (`name`, `start_s_m`, `end_s_m`,
   `clearance_m`); both empty for Monza, Buddh and COTA; Suzuka has one bridge
-  (`crossover_overpass`, 4966–5022 m, 5.0 m clearance).
+  (`crossover_overpass`, 4966–5022 m, 5.0 m clearance); Monaco has two tunnels
+  (`portier_gallery`, 1472–1490 m; `monaco_tunnel`, 1576–1933 m), which the
+  3D view builds as enclosed walls, a ceiling with strip lights, a deck and
+  portal frames.
 
 ### Geometry and direction conventions
 
@@ -167,7 +178,8 @@ them joined together. It rejects:
   match the points;
 - missing metadata: absent JSON fields, empty sections, wrong counts (grid
   slots, pit boxes, sectors), empty or short arrays, missing attribution or
-  field sources;
+  field sources (an empty `straight_mode_zones` list is valid and disables
+  Straight Mode for the whole lap);
 - unordered or overlapping zones: Straight Mode zones (including across the
   start/finish wrap), sectors, corners, kerbs, run-off, barriers, Overtake
   point pairs and bridge or tunnel spans;
@@ -292,3 +304,36 @@ The COTA pack follows the same split as Monza, with every section labelled in
   width profile); racing line (minimum-curvature elastic band clamped to the
   track width minus 0.6 m); speed profile (same assumed limits as Monza). The
   model is a baseline for the AI, not measured telemetry.
+
+### Monaco pack: sourced versus estimated
+
+Sourced values are marked `sourced` or `OpenStreetMap` in
+`provenance.field_sources`; everything hand-authored or computed is marked
+`estimated`:
+
+- **Sourced**: centreline geometry and OSM provenance (OpenStreetMap relation
+  148194 via Overpass, snapshot `2026-12-20T09:18:33Z`, ODbL 1.0, ©
+  OpenStreetMap contributors): 42 member ways stitched into one loop, the
+  duplicate pit-exit way `1388331347` removed, the 5.40 m node-mismatch prefix
+  of way `1551240829` trimmed, and the Portier gap closed with an authored
+  18.22 m straight chord between nodes `918118157` and `12571844664`; the
+  start/finish node `4937755860`; the two tunnel ways tagged `tunnel=yes`
+  (`1470365907` and `4230891`, carried as the `portier_gallery` and
+  `monaco_tunnel` spans); Straight Mode disabled for the whole lap (2026
+  Monaco Grand Prix reporting); the Overtake Mode placement (detection between
+  Turns 16 and 17, activation between Turns 18 and 19 onto the start/finish
+  straight) from 2026 Monaco Grand Prix reporting; the 80 km/h pit-lane limit
+  from the 2026 pit-lane rule.
+- **Estimated (hand-authored in `crates/track-author/src/monaco.rs`)**: narrow
+  track widths around the FIA 10 m reference (7–12 m total, ~7 m at the
+  hairpin), elevation anchors spanning the published ~42 m change (harbour
+  level at the start, climb to Casino Square, descent through the tunnel),
+  sector boundaries, corner stations and turn grouping from T1 to T19, 20
+  grid slots, pit entry, exit, lane path and 20 boxes, kerbs, minimal asphalt
+  run-off, close lap-covering barriers, scenery anchors (harbour basin, Casino
+  Square landmark, grandstands, marshal posts) and tunnel span stations,
+  clearances and Overtake stations.
+- **Estimated (computed)**: track-limit boundary, racing line and speed
+  profile by the same tool model as Monza, with a 290 km/h top-speed cap
+  suited to Monaco's longest straight (the tunnel run). The model is a
+  baseline for the AI, not measured telemetry.

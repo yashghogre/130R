@@ -1,6 +1,7 @@
 //! Offscreen wgpu renderer for the 3D view.
 //!
-//! One static world mesh (circuit scenery from the track pack) plus instanced car parts are drawn
+//! One static world mesh (circuit scenery built from the track pack) plus
+//! instanced car parts are drawn
 //! into an offscreen sRGB target with a shadow map, sky pass and distance fog,
 //! then copied into double-buffered staging buffers for readback. There is no
 //! surface and no vsync: the presenter paces frames on a 60 Hz deadline.

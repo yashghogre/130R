@@ -439,6 +439,12 @@ pub enum SceneryKind {
     BigScreen,
     #[serde(rename = "tower")]
     Tower,
+    /// A harbour basin and quay beside the track (Monaco).
+    #[serde(rename = "harbour")]
+    Harbour,
+    /// A landmark building or square (for example Casino Square at Monaco).
+    #[serde(rename = "landmark")]
+    Landmark,
 }
 
 /// Scenery object placed by station and signed lateral offset.
@@ -687,6 +693,8 @@ impl TrackGeometry {
         d_m <= left && d_m >= -right
     }
 
+    /// True when `s_m` sits inside a Straight Mode zone. An empty zone list
+    /// (Monaco) keeps Active Aero in Corner Mode for the whole lap.
     pub fn in_straight_zone(&self, s_m: f64) -> bool {
         let length = self.samples.length_m();
         if length <= 0.0 {
@@ -1796,10 +1804,8 @@ impl TrackPack {
     }
 
     fn validate_straight_mode_zones(&self, length_m: f64, problems: &mut Vec<String>) {
-        if self.straight_mode_zones.is_empty() {
-            problems.push("missing metadata: straight_mode_zones is empty".to_string());
-            return;
-        }
+        // An empty list is valid: circuits such as Monaco run with Straight
+        // Mode disabled for the whole lap.
         let mut previous: Option<(&str, f64)> = None;
         for zone in &self.straight_mode_zones {
             if zone.name.trim().is_empty() {

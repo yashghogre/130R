@@ -3,13 +3,15 @@
 //! It reads a reviewed OpenStreetMap draft (`data/tracks/drafts/<circuit>.json`)
 //! and writes the production pack (`data/tracks/<circuit>.json`) from the draft
 //! centreline plus the curated metadata in the circuit module (`monza.rs`,
-//! `suzuka.rs`, `buddh.rs` or `cota.rs`). The generated pack is validated with
-//! the public library validator before it is written. `--circuit` selects one
-//! preset: `monza`, `suzuka`, `buddh` or `cota`; without it all four are built.
+//! `suzuka.rs`, `buddh.rs`, `cota.rs` or `monaco.rs`). The generated pack is
+//! validated with the public library validator before it is written.
+//! `--circuit` selects one preset: `monza`, `suzuka`, `buddh`, `cota` or
+//! `monaco`; without it all five are built.
 
 mod buddh;
 mod common;
 mod cota;
+mod monaco;
 mod monza;
 mod pack;
 mod racing_line;
@@ -44,10 +46,14 @@ const CIRCUITS: &[(&str, &str, &str)] = &[
         "data/tracks/drafts/cota.json",
         "data/tracks/cota.json",
     ),
+    (
+        "monaco",
+        "data/tracks/drafts/monaco.json",
+        "data/tracks/monaco.json",
+    ),
 ];
 
-const USAGE: &str =
-    "usage: track-author [--circuit monza|suzuka|buddh|cota] [--draft <path>] [--out <path>]";
+const USAGE: &str = "usage: track-author [--circuit monza|suzuka|buddh|cota|monaco] [--draft <path>] [--out <path>]";
 
 #[derive(Debug, Deserialize)]
 pub struct Draft {
@@ -180,6 +186,7 @@ fn build_circuit(
         "suzuka" => suzuka::build(&draft),
         "buddh" => buddh::build(&draft),
         "cota" => cota::build(&draft),
+        "monaco" => monaco::build(&draft),
         other => return Err(format!("unknown circuit `{other}`")),
     };
     pack.validate().map_err(|problems| {

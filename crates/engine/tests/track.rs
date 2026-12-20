@@ -71,6 +71,10 @@ fn suzuka_path() -> PathBuf {
     shipped_tracks_dir().join("suzuka.json")
 }
 
+fn monaco_path() -> PathBuf {
+    shipped_tracks_dir().join("monaco.json")
+}
+
 fn load_monza() -> TrackPack {
     TrackPack::load(&monza_path()).expect("the shipped Monza pack loads and validates")
 }
@@ -85,6 +89,10 @@ fn load_cota() -> TrackPack {
 
 fn load_suzuka() -> TrackPack {
     TrackPack::load(&suzuka_path()).expect("the shipped Suzuka pack loads and validates")
+}
+
+fn load_monaco() -> TrackPack {
+    TrackPack::load(&monaco_path()).expect("the shipped Monaco pack loads and validates")
 }
 
 fn joint(problems: &[String]) -> String {
@@ -107,7 +115,13 @@ fn every_shipped_track_pack_passes_validation() {
                 .into_owned()
         })
         .collect();
-    for expected in ["monza.json", "suzuka.json", "buddh.json", "cota.json"] {
+    for expected in [
+        "monza.json",
+        "suzuka.json",
+        "buddh.json",
+        "cota.json",
+        "monaco.json",
+    ] {
         assert!(
             names.iter().any(|name| name == expected),
             "missing shipped track pack {expected}: {names:?}"
@@ -1633,7 +1647,8 @@ fn input_log_round_trips_the_cota_track_id() {
     assert_eq!(TrackId::Cota.label(), "cota");
     assert_eq!(TrackId::Cota.as_u8(), 3);
     assert_eq!(TrackId::from_u8(3), Some(TrackId::Cota));
-    assert_eq!(TrackId::from_u8(5), None);
+    assert_eq!(TrackId::from_u8(5), Some(TrackId::Monaco));
+    assert_eq!(TrackId::from_u8(6), None);
     let log = engine::InputLog {
         preset: engine::Preset::Advanced,
         calibration: engine::SteeringCalibration::X,
@@ -1736,9 +1751,11 @@ fn validator_rejects_missing_metadata() {
     pack.pit_lane.boxes.truncate(19);
     assert!(joint(&pack.validate().unwrap_err()).contains("pit_lane.boxes must contain 20"));
 
+    // An empty Straight Mode zone list is valid (Monaco ships none); any
+    // other missing section is still rejected below.
     let mut pack = load_monza();
     pack.straight_mode_zones.clear();
-    assert!(joint(&pack.validate().unwrap_err()).contains("straight_mode_zones is empty"));
+    assert_eq!(pack.validate(), Ok(()));
 
     let mut pack = load_monza();
     pack.overtake.clear();
@@ -2406,6 +2423,392 @@ fn buddh_racing_line_and_provenance_are_labelled() {
         "sectors",
         "corners",
         "banking",
+        "width_profile",
+        "elevation_profile",
+        "grid_slots",
+        "pit_lane",
+        "kerbs",
+        "run_off",
+        "barriers",
+        "racing_line",
+        "racing_line_speed_profile",
+        "scenery_anchors",
+    ] {
+        assert!(
+            sources[estimated].contains("estimated"),
+            "{estimated} must be labelled estimated: {}",
+            sources[estimated]
+        );
+    }
+}
+
+#[test]
+fn monaco_lap_length_sits_within_the_half_percent_target_and_closes() {
+    let pack = load_monaco();
+
+    assert_eq!(pack.circuit, "monaco");
+    assert_eq!(pack.name, "Circuit de Monaco");
+    assert_eq!(pack.official_length_m, 3337.0);
+    let delta_pct =
+        (pack.centerline.length_m - pack.official_length_m).abs() / pack.official_length_m * 100.0;
+    assert!(
+        delta_pct <= LENGTH_TARGET_PCT,
+        "Monaco is {delta_pct:.3} % from the official 3.337 km; target is within {LENGTH_TARGET_PCT} %"
+    );
+    assert!(pack.centerline.closed);
+    assert!(pack.centerline.points.len() > 1000);
+    let samples = CenterlineSamples::new(&pack.centerline);
+    for frame in samples.frames() {
+        let next = samples.at_s(frame.s_m + 2.5);
+        let gap = (next.x - frame.x).hypot(next.z - frame.z);
+        assert!(
+            (2.0..=5.0).contains(&gap),
+            "centreline spacing near s = {} m is {gap:.2} m",
+            frame.s_m
+        );
+    }
+
+    // Geometry conventions: x east, z north, clockwise, start/finish at origin.
+    let geometry = &pack.geometry;
+    assert_eq!(geometry.units, "metres");
+    assert_eq!(geometry.x_axis, "east");
+    assert_eq!(geometry.z_axis, "north");
+    assert_eq!(geometry.y_axis, "up");
+    assert_eq!(geometry.direction_of_travel, Direction::Clockwise);
+    assert!(geometry.signed_area_m2 < -100_000.0);
+    assert!((geometry.origin_lat_deg - 43.7350269).abs() < 1e-6);
+    assert!((geometry.origin_lon_deg - 7.4212652).abs() < 1e-6);
+    assert_eq!(pack.centerline.points[0], [0.0, 0.0]);
+    assert_eq!(pack.start_finish.s_m, 0.0);
+    assert_eq!(pack.start_finish.x, 0.0);
+    assert_eq!(pack.start_finish.z, 0.0);
+}
+
+#[test]
+fn monaco_metadata_covers_the_street_circuit_features() {
+    let pack = load_monaco();
+    let length_m = pack.centerline.length_m;
+
+    // Narrow estimated widths around the FIA 10 m reference (7-12 m total).
+    assert!(pack.width_profile.anchors.len() >= 12);
+    for anchor in &pack.width_profile.anchors {
+        let total = anchor.left_m + anchor.right_m;
+        assert!(
+            (7.0..=12.0).contains(&total),
+            "width {}–{} m at s = {} m is outside the 7–12 m range",
+            anchor.left_m,
+            anchor.right_m,
+            anchor.s_m
+        );
+    }
+    let (widest_left, _) = pack.width_profile.sample(0.0, length_m);
+    let (hairpin_left, _) = pack.width_profile.sample(1265.0, length_m);
+    assert!(
+        hairpin_left < widest_left,
+        "the hairpin is the narrowest section"
+    );
+
+    // About 42 m of elevation, closed loop.
+    let elevation = &pack.elevation_profile;
+    assert!((elevation.published_range_m - 42.0).abs() < 0.05);
+    assert!((elevation.range_m() - 42.0).abs() < 0.05);
+    assert_eq!(elevation.anchors[0].s_m, 0.0);
+    let last = &elevation.anchors[elevation.anchors.len() - 1];
+    assert!((last.s_m - length_m).abs() < 0.01);
+    assert!((last.y_m - elevation.anchors[0].y_m).abs() < 0.01);
+
+    // Three sectors tiling the lap.
+    assert_eq!(pack.sectors.len(), SECTOR_COUNT);
+    assert_eq!(pack.sectors[0].start_s_m, 0.0);
+    for pair in pack.sectors.windows(2) {
+        assert_eq!(pair[0].end_s_m, pair[1].start_s_m);
+    }
+    assert!((pack.sectors[2].end_s_m - length_m).abs() < 0.01);
+
+    // Named Monaco corners from Sainte-Dévote to Antony Noghès, in lap order.
+    let labels: Vec<&str> = pack
+        .corners
+        .iter()
+        .map(|corner| corner.turns.as_str())
+        .collect();
+    for expected in [
+        "T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10-11", "T12", "T13-14", "T15-16",
+        "T17", "T18-19",
+    ] {
+        assert!(
+            labels.contains(&expected),
+            "missing corner {expected}: {labels:?}"
+        );
+    }
+    let corner = |turns: &str| {
+        pack.corners
+            .iter()
+            .find(|corner| corner.turns == turns)
+            .unwrap_or_else(|| panic!("missing corner {turns}"))
+    };
+    assert_eq!(corner("T1").name, "Sainte-Dévote");
+    assert_eq!(corner("T6").name, "Fairmont Hairpin");
+    assert_eq!(corner("T18-19").name, "Antony Noghès");
+    assert!(
+        corner("T6").exit_s_m - corner("T6").entry_s_m < 100.0,
+        "the hairpin should be a compact corner complex"
+    );
+
+    // 20 staggered grid slots before the start/finish line on the main straight.
+    assert_eq!(pack.grid_slots.len(), GRID_SLOT_COUNT);
+    for (index, slot) in pack.grid_slots.iter().enumerate() {
+        assert_eq!(slot.slot as usize, index + 1);
+        assert!(slot.s_m > corner("T18-19").exit_s_m && slot.s_m < length_m);
+        if index > 0 {
+            assert!(slot.s_m < pack.grid_slots[index - 1].s_m);
+            assert!(slot.lateral_m * pack.grid_slots[index - 1].lateral_m < 0.0);
+        }
+    }
+
+    // Pit lane: left side, 80 km/h, 20 boxes, path from entry to exit.
+    let pit = &pack.pit_lane;
+    assert_eq!(pit.speed_limit_kmh, 80.0);
+    assert_eq!(pit.side, Side::Left);
+    assert_eq!(pit.boxes.len(), PIT_BOX_COUNT);
+    assert_eq!(pit.boxes.len(), 20);
+    assert!(pit.entry_s_m > corner("T18-19").exit_s_m && pit.entry_s_m < length_m);
+    assert!(pit.exit_s_m > 0.0 && pit.exit_s_m < 300.0);
+    assert!(pit.lane_offset_m > 6.5);
+    assert!(pit.path.len() >= 20);
+    for (index, pit_box) in pit.boxes.iter().enumerate() {
+        assert_eq!(pit_box.slot as usize, index + 1);
+    }
+
+    // Rossa kerbs, minimal run-off and close lap-covering barriers.
+    assert!(!pack.kerbs.is_empty());
+    assert!(pack.kerbs.iter().all(|kerb| kerb.width_m >= 0.8));
+    assert!(!pack.run_off.is_empty());
+    assert!(pack.run_off.len() <= 8, "Monaco has minimal run-off");
+    assert!(pack.run_off.iter().all(|area| area.width_m <= 4.0));
+    for side in [Side::Left, Side::Right] {
+        let mut covered_to = 0.0;
+        for barrier in pack.barriers.iter().filter(|barrier| barrier.side == side) {
+            assert!((barrier.start_s_m - covered_to).abs() < 0.01);
+            assert!(barrier.end_s_m > barrier.start_s_m);
+            covered_to = barrier.end_s_m;
+            let (left, right) = pack.width_profile.sample(barrier.start_s_m, length_m);
+            let half_width = match side {
+                Side::Left => left,
+                Side::Right => right,
+            };
+            assert!(
+                barrier.offset_m >= half_width + 0.25,
+                "barrier {} clears the track edge",
+                barrier.name
+            );
+            // Close barriers: most walls sit within a couple of metres of the edge.
+            if !matches!(barrier.kind, BarrierKind::PitWall) {
+                assert!(
+                    barrier.offset_m - half_width <= 4.0,
+                    "barrier {} at s = {} m is far from the track edge",
+                    barrier.name,
+                    barrier.start_s_m
+                );
+            }
+        }
+        assert!((covered_to - length_m).abs() < 0.01);
+    }
+
+    // Track-limit boundary and derived racing line.
+    assert_eq!(
+        pack.track_limit_boundary.left.len(),
+        pack.centerline.points.len()
+    );
+    assert_eq!(
+        pack.track_limit_boundary.right.len(),
+        pack.centerline.points.len()
+    );
+    assert!(!pack.racing_line.offset_m.is_empty());
+
+    // Scenery: gantry, pit building, harbour, Casino Square, tunnel, grandstands.
+    assert!(
+        pack.scenery_anchors
+            .iter()
+            .any(|anchor| anchor.kind == SceneryKind::StartGantry)
+    );
+    assert!(
+        pack.scenery_anchors
+            .iter()
+            .any(|anchor| anchor.kind == SceneryKind::PitBuilding)
+    );
+    assert!(
+        pack.scenery_anchors
+            .iter()
+            .any(|anchor| anchor.kind == SceneryKind::Harbour && anchor.label.contains("harbour"))
+    );
+    assert!(
+        pack.scenery_anchors
+            .iter()
+            .any(|anchor| anchor.kind == SceneryKind::Landmark && anchor.label.contains("casino"))
+    );
+    assert!(
+        pack.scenery_anchors
+            .iter()
+            .any(|anchor| anchor.kind == SceneryKind::Grandstand)
+    );
+
+    // The Monaco tunnel and the Portier gallery from the two OSM tunnel ways.
+    assert!(pack.features.bridges.is_empty());
+    assert_eq!(pack.features.tunnels.len(), 2);
+    assert_eq!(pack.features.tunnels[0].name, "portier_gallery");
+    assert_eq!(pack.features.tunnels[1].name, "monaco_tunnel");
+    assert!(pack.features.tunnels[1].start_s_m < corner("T9").apex_s_m);
+    assert!(pack.features.tunnels[1].end_s_m > corner("T9").apex_s_m);
+    assert!(pack.features.tunnels[1].clearance_m >= 4.5);
+}
+
+#[test]
+fn monaco_has_no_straight_mode_zones_and_overtake_between_t16_17_and_t18_19() {
+    let pack = load_monaco();
+    let geometry = engine::track::TrackGeometry::new(pack.clone());
+    let length_m = pack.centerline.length_m;
+
+    assert!(
+        pack.straight_mode_zones.is_empty(),
+        "Monaco must not have any Straight Mode zones"
+    );
+    for step in 0..=200 {
+        let s_m = length_m * step as f64 / 200.0;
+        assert!(
+            !geometry.in_straight_zone(s_m),
+            "Straight Mode must stay closed at s = {s_m:.1} m"
+        );
+    }
+
+    let corner = |turns: &str| {
+        pack.corners
+            .iter()
+            .find(|corner| corner.turns == turns)
+            .unwrap_or_else(|| panic!("missing corner {turns}"))
+    };
+    let pool_exit = corner("T15-16").exit_s_m;
+    let rascasse_entry = corner("T17").entry_s_m;
+    let noghes = corner("T18-19");
+    assert_eq!(pack.overtake.len(), 1, "Monaco has one Overtake pair");
+    let overtake = &pack.overtake[0];
+
+    // Detection sits between Turn 16 (Swimming Pool exit) and Turn 17 (La Rascasse).
+    assert!(
+        overtake.detection_s_m > pool_exit && overtake.detection_s_m < rascasse_entry,
+        "detection {} m must lie between T16 exit {pool_exit} m and T17 entry {rascasse_entry} m",
+        overtake.detection_s_m
+    );
+    // Activation sits at the T18–19 exit, leading onto the start/finish straight.
+    assert!(overtake.activation_s_m > noghes.exit_s_m);
+    assert!(overtake.activation_s_m > overtake.detection_s_m);
+    assert!(overtake.activation_s_m < pack.pit_lane.entry_s_m);
+    assert!(overtake.activation_s_m < pack.grid_slots[19].s_m);
+    assert!(overtake.activation_s_m < length_m);
+}
+
+#[test]
+fn monaco_racing_line_and_speed_profile_are_usable_by_the_ai() {
+    let pack = load_monaco();
+    let line = &pack.racing_line;
+    let count = pack.centerline.points.len();
+    let length_m = pack.centerline.length_m;
+    let samples = CenterlineSamples::new(&pack.centerline);
+
+    assert!(line.source.starts_with("estimated"));
+    assert_eq!(line.offset_m.len(), count);
+    assert_eq!(line.speed_kmh.len(), count);
+    for (index, frame) in samples.frames().iter().enumerate() {
+        let (left_width, right_width) = pack.width_profile.sample(frame.s_m, length_m);
+        let offset = line.offset_m[index];
+        assert!(
+            offset <= left_width - line.lateral_margin_m + 0.01
+                && offset >= -(right_width - line.lateral_margin_m) - 0.01,
+            "racing line offset {offset:.2} m leaves the corridor at s = {:.1} m",
+            frame.s_m
+        );
+        assert!(line.speed_kmh[index] > 20.0 && line.speed_kmh[index] <= 400.0);
+    }
+    let slowest = line.speed_kmh.iter().copied().fold(f64::INFINITY, f64::min);
+    let fastest = line
+        .speed_kmh
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        (40.0..=90.0).contains(&slowest),
+        "slowest speed {slowest:.1} km/h"
+    );
+    assert!(
+        (250.0..=300.0).contains(&fastest),
+        "top speed {fastest:.1} km/h"
+    );
+    let model = &line.speed_model;
+    assert!((model.top_speed_kmh - fastest).abs() < 0.01);
+    assert!(
+        (60.0..=90.0).contains(&model.estimated_lap_time_s),
+        "estimated lap time {:.2} s",
+        model.estimated_lap_time_s
+    );
+}
+
+#[test]
+fn monaco_provenance_records_odbl_repairs_and_no_official_sources() {
+    let pack = load_monaco();
+    let provenance = &pack.provenance;
+
+    assert_eq!(provenance.source, "OpenStreetMap");
+    assert!(
+        provenance
+            .source_url
+            .contains("openstreetmap.org/relation/148194")
+    );
+    assert_eq!(provenance.osm_base_timestamp, "2026-12-20T09:18:33Z");
+    assert_eq!(provenance.license, "ODbL 1.0");
+    assert_eq!(provenance.attribution, "© OpenStreetMap contributors");
+    assert!(!provenance.official_f1_fia_maps_or_satellite_imagery_used);
+    assert!(!provenance.tum_racetrack_database_used);
+    assert!(provenance.tum_license.is_none());
+    assert!(provenance.importer.starts_with("track-import"));
+    assert!(provenance.authoring_tool.starts_with("track-author"));
+    assert_eq!(provenance.draft, "data/tracks/drafts/monaco.json");
+
+    let sources = &provenance.field_sources;
+    for key in [
+        "centerline",
+        "start_finish",
+        "sectors",
+        "corners",
+        "width_profile",
+        "elevation_profile",
+        "grid_slots",
+        "pit_lane",
+        "straight_mode_zones",
+        "overtake",
+        "kerbs",
+        "run_off",
+        "barriers",
+        "track_limit_boundary",
+        "racing_line",
+        "racing_line_speed_profile",
+        "scenery_anchors",
+        "features",
+    ] {
+        assert!(
+            sources
+                .get(key)
+                .is_some_and(|value| !value.trim().is_empty()),
+            "missing field source for {key}"
+        );
+    }
+    assert!(sources["centerline"].contains("OpenStreetMap"));
+    assert!(sources["centerline"].contains("Portier"));
+    assert!(sources["centerline"].contains("duplicate"));
+    assert!(sources["start_finish"].contains("OpenStreetMap"));
+    assert!(sources["straight_mode_zones"].contains("sourced"));
+    assert!(sources["overtake"].contains("sourced"));
+    assert!(sources["features"].contains("OpenStreetMap"));
+    assert!(sources["features"].contains("tunnel"));
+    for estimated in [
         "width_profile",
         "elevation_profile",
         "grid_slots",

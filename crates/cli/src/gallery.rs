@@ -1,7 +1,8 @@
 //! Screenshot gallery: renders scripted 3D scenes offscreen to PNG files with
 //! no terminal and no GPU window, so the player and the agent can review the
 //! real 3D graphics and catch visual regressions. Every shipped circuit has its
-//! own scene list: each camera, signature corners and the Suzuka overpass.
+//! own scene list: each camera, signature corners, the Suzuka overpass and
+//! Monaco's tunnel, harbour and landmarks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -89,6 +90,7 @@ fn scenes() -> Vec<Scene<'static>> {
     use Camera::Tcam;
     use TrackId::Buddh;
     use TrackId::Cota;
+    use TrackId::Monaco;
     use TrackId::Monza;
     use TrackId::Suzuka;
     vec![
@@ -270,6 +272,50 @@ fn scenes() -> Vec<Scene<'static>> {
         )
         .speed(148.0),
         Scene::new(Cota, "41-cota-turn-20-chase.png", 5018.0, 1.0, Chase).speed(104.0),
+        // Monaco: each camera along the harbour straight, then the signature
+        // sections (Casino Square, hairpin, tunnel, chicane, pool, Rascasse).
+        Scene::new(Monaco, "42-monaco-harbour-chase.png", 105.0, -1.8, Chase).speed(185.0),
+        Scene::new(Monaco, "43-monaco-harbour-tcam.png", 105.0, -1.8, Tcam).speed(185.0),
+        Scene::new(
+            Monaco,
+            "44-monaco-harbour-cockpit.png",
+            105.0,
+            -1.8,
+            Cockpit,
+        )
+        .speed(185.0),
+        Scene::new(
+            Monaco,
+            "45-monaco-casino-square-chase.png",
+            835.0,
+            1.0,
+            Chase,
+        )
+        .speed(95.0),
+        Scene::new(Monaco, "46-monaco-hairpin-chase.png", 1225.0, -1.0, Chase).speed(55.0),
+        Scene::new(
+            Monaco,
+            "47-monaco-tunnel-entry-chase.png",
+            1545.0,
+            0.0,
+            Chase,
+        )
+        .speed(225.0),
+        Scene::new(Monaco, "48-monaco-tunnel-cockpit.png", 1700.0, 0.5, Cockpit).speed(240.0),
+        Scene::new(Monaco, "49-monaco-tunnel-exit-tcam.png", 1870.0, 0.0, Tcam).speed(250.0),
+        Scene::new(
+            Monaco,
+            "50-monaco-nouvelle-chicane-chase.png",
+            2075.0,
+            1.5,
+            Chase,
+        )
+        .speed(100.0),
+        Scene::new(Monaco, "51-monaco-piscine-chase.png", 2545.0, -1.0, Chase).speed(110.0),
+        Scene::new(Monaco, "52-monaco-rascasse-chase.png", 2880.0, 1.0, Chase).speed(75.0),
+        Scene::new(Monaco, "53-monaco-heavy-rain-chase.png", 300.0, 1.0, Chase)
+            .wet()
+            .speed(140.0),
     ]
 }
 
@@ -454,6 +500,10 @@ mod tests {
         load_track(TrackId::Monza).expect("Monza pack")
     }
 
+    fn monaco() -> TrackGeometry {
+        load_track(TrackId::Monaco).expect("Monaco pack")
+    }
+
     #[test]
     fn gallery_scenes_cover_buddh_cameras_back_straight_and_banked_corners() {
         let all = scenes();
@@ -556,6 +606,57 @@ mod tests {
         // Compile-time guard: the function exists and returns a Result.
         let _ = render_gallery
             as fn(&std::path::Path, u32, u32) -> Result<Vec<std::path::PathBuf>, String>;
+    }
+
+    #[test]
+    fn monaco_gallery_poses_follow_elevation_and_tunnel() {
+        let track = monaco();
+        let low = pose_on_track(&track, 60.0, -1.5);
+        let high = pose_on_track(&track, 897.0, 0.0);
+        let tunnel = pose_on_track(&track, 1700.0, 0.5);
+        assert!(low.position.y < 2.0, "harbour elevation {}", low.position.y);
+        assert!(
+            (high.position.y - 42.0).abs() < 3.0,
+            "Casino Square elevation {}",
+            high.position.y
+        );
+        assert!(tunnel.position.y > 5.0 && tunnel.position.y < 14.0);
+        let frame = track.frame(1700.0);
+        let expected_x = frame.x + frame.left_x * 0.5;
+        assert!((tunnel.position.x - expected_x as f32).abs() < 1e-3);
+        let tunnel_span = &track.pack().features.tunnels[1];
+        assert!(1700.0 > tunnel_span.start_s_m && 1700.0 < tunnel_span.end_s_m);
+    }
+
+    #[test]
+    fn monaco_gallery_scenes_cover_every_camera_and_landmark() {
+        let list = scenes();
+        for camera in Camera::ALL {
+            assert!(
+                list.iter()
+                    .any(|scene| scene.track == TrackId::Monaco && scene.camera == camera),
+                "Monaco gallery is missing {camera:?}"
+            );
+        }
+        let monaco_files: Vec<&str> = list
+            .iter()
+            .filter(|scene| scene.track == TrackId::Monaco)
+            .map(|scene| scene.file)
+            .collect();
+        assert_eq!(monaco_files.len(), 12);
+        assert!(
+            monaco_files.iter().all(|file| !scene_straight(&list, file)),
+            "Monaco has no Straight Mode, so no Monaco scene should enable it"
+        );
+        assert!(monaco_files.iter().any(|file| file.contains("tunnel")));
+        assert!(monaco_files.iter().any(|file| file.contains("harbour")));
+        assert!(monaco_files.iter().any(|file| file.contains("casino")));
+    }
+
+    fn scene_straight(list: &[super::Scene<'_>], file: &str) -> bool {
+        list.iter()
+            .find(|scene| scene.file == file)
+            .is_some_and(|scene| scene.straight_mode)
     }
 
     #[test]

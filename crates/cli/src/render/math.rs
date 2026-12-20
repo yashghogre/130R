@@ -179,8 +179,10 @@ impl Mat4 {
     /// Right-handed look-at view matrix (camera looks down its own -z).
     pub fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
         let forward = (target - eye).normalized();
-        let right = forward.cross(up).normalized();
-        let real_up = right.cross(forward);
+        // World x is east, y is up and z is north: facing +z (north), +x
+        // (east) is on the right, so screen right is up x forward.
+        let right = up.cross(forward).normalized();
+        let real_up = forward.cross(right);
         Mat4::from_cols(
             [right.x, real_up.x, -forward.x, 0.0],
             [right.y, real_up.y, -forward.y, 0.0],
@@ -283,8 +285,8 @@ mod tests {
         let proj = Mat4::orthographic(40.0, 40.0, 1.0, 200.0).mul(&view);
         let clip = proj.transform_vec4([10.0, 0.0, 0.0, 1.0]);
         let ndc = [clip[0] / clip[3], clip[1] / clip[3], clip[2] / clip[3]];
-        // With up = +z the light camera's right axis is -x, so +x maps to -0.25.
-        assert_close(ndc[0], -0.25);
+        // With up = +z the light camera's right axis is +x, so +x maps to +0.25.
+        assert_close(ndc[0], 0.25);
         assert_close(ndc[1], 0.0);
         assert!(
             ndc[2] > 0.0 && ndc[2] < 1.0,
