@@ -74,7 +74,7 @@ quits the app.
 
 | Key | Action | What it does |
 | --- | --- | --- |
-| `W` / `S` | Throttle / Brake | Ramped pedals; holding brake at rest selects reverse (except during the 2 s stationary pit stop, when the car is held in the box). |
+| `W` / `S` | Throttle / Brake | Ramped pedals; holding brake at rest selects reverse (except during the 2 s stationary pit stop, when the car is held in the box). In Beginner, holding `S` at rest selects reverse and keeping `S` held drives backward, while `W` is the only key that leaves reverse; in Advanced, `W` is the reverse throttle. |
 | `A` / `D` | Steer left / right | Ramped, speed-sensitive steering lock. |
 | `F` / `G` | Half throttle / half brake | 50% pedal modulation; full key overrides. |
 | `Q` / `E` | Gear down / up | Manual 8-speed gearbox; over-rev downshifts are rejected. |
@@ -135,13 +135,40 @@ corridor) it takes over steering, engages the 80 km/h limiter, brakes for the
 player's box, holds the 2 s stationary stop, fits the chosen Compound, repairs
 Aero damage and releases the car back onto the circuit.
 
+In Beginner, `S` is both brake and reverse. Holding `S` brakes the car to a
+standstill; once the car is at rest, the 0.35 s reverse hold selects reverse
+gear (`−1`), and keeping `S` held drives the car backward with the throttle
+pedal at 1.0 and the brake pedal at 0 on the normal ramps. The HUD throttle bar
+fills and the brake bar stays empty while `S` is held in reverse, matching the
+physics. Releasing `S` ends reverse drive and the car coasts to rest in
+reverse; pressing `W` shifts `−1 → 0 → 1` in two ticks and drives forward;
+holding `W` and `S` together lets `W` leave reverse while `S` brakes the car to
+rest. `W` never drives the car backward in Beginner, and the automatic gearbox
+leaves reverse only on `W`. Boost (`Space`) still adds its +150 kW of
+deployment while reversing under the same rule as Advanced, though the 1 s
+reverse speed and distance stay the same because rear grip limits acceleration.
+In Advanced, `S` stays the brake and `W` stays the reverse throttle.
+
+**Measured reverse (headless test track):** holding `S` from rest selects
+reverse at 0.438 s (tick 219), and 1 s later the car is in gear `−1` at
+18.82 km/h, 2.116 m backward (throttle 1.0 after 0.25 s, brake 0.0 after
+0.12 s). Releasing `S` ramps the throttle off in 0.15 s and the car coasts to
+rest 5.09 s after release, 13.63 m further back (peak 20.8 km/h just after
+release, 16.3 km/h 1 s after release, 0.32 km/h at 5 s). `W` from rest reaches
+27.57 km/h and 2.957 m forward in 1 s; from reverse, `W` shifts `−1 → 0 → 1`
+in two ticks and reaches 31.60 km/h and 3.71 m forward in the first second.
+Holding `W` and `S` together from reverse leaves reverse in two ticks, rolls
+0.80 m further backward while the brake ramps and holds the car at rest in
+first gear. In Advanced reverse, held `S` stays at 0.00 km/h and 0.000 m, while
+`W` reaches 20.82 km/h and 2.495 m backward in 1 s.
+
 | Aid | Source / tuning | What Beginner does | Measured (headless Monza or test track) |
 | --- | --- | --- | --- |
 | Assisted launch | research §1.3 pre-start window and start procedure; tuned in `race.rs` | On the Quick Race grid, holds the car at optimal launch revs (10,500 rpm, inside the 8,500–11,800 rpm clean window) and the clutch through the pre-start window and red lights, then releases cleanly at lights out; Brake is ignored and a Beginner cannot jump start | Speed 2 s after lights out 70.3 km/h and 3 s 108.8 km/h with zero bog or over-rev ticks; Advanced manual launch: a clean 9,500 rpm launch reaches 54.4 km/h at 2 s against 42.5 km/h after an over-rev launch (rear grip × 0.70 for 0.8 s) and 44.6 km/h after a bogged launch (torque × 0.55 for 0.7 s) |
 | Steering assist | research §7.1; tuned in Spike 2 | 0.30 s steer-in ramp (speed scaled), lock capped at 0.92× the grip-limited angle; self-centres on release | Rest ramp 116 ticks vs Advanced 85; at 200 km/h held steer the angle is 0.0374 vs 0.0512 rad (0.73×) and peak front slip 1.42° vs 3.21° |
 | Slow pedal ramps | research §7.1 | Throttle 0.25 s rise / 0.15 s fall, brake 0.18 s rise / 0.12 s fall | After 60 ms: throttle 0.24 vs 0.50, brake 0.33 vs 0.75 |
 | Slip-limited pedal help | research §4.1; thresholds in `car.rs` | Trims throttle above 0.12 rear slip (floor 0.48–0.72 by speed) and brake on lock-up slip (floor 0.15) at 28/s cut, 3/s recovery | Full-throttle launch help throttle falls to 0.54; full brake from 200 km/h brake help falls to 0.15; Advanced stays at 1.00 |
-| Automatic gearbox | spec Beginner preset | Upshifts at 12,500 rpm, downshifts below 7,000 rpm one gear at a time, ignores manual shift actions; throttle in reverse or neutral walks back to first | Climbs 1→8 under full throttle; braking from 8th steps down one gear at a time; Advanced stays in first until `E` is pressed |
+| Automatic gearbox | spec Beginner preset | Upshifts at 12,500 rpm, downshifts below 7,000 rpm one gear at a time, ignores manual shift actions; throttle (`W`) in reverse or neutral walks back to first; in reverse, held brake (`S`) with `W` not held drives backward (throttle 1.0, brake 0) and never upshifts | Climbs 1→8 under full throttle; braking from 8th steps down one gear at a time; holding `S` at rest selects reverse at 0.438 s (tick 219), and 1 s more of held `S` leaves gear `−1` at 18.82 km/h, 2.116 m backward; releasing `S` coasts to rest 13.63 m further back; `W` shifts `−1→0→1` in two ticks; holding `W`+`S` leaves reverse in two ticks and holds at rest; Advanced stays in first until `E` is pressed, and in Advanced reverse `S` holds at rest while `W` reaches 20.82 km/h and 2.495 m backward in 1 s |
 | Full traction control | research §7.1; tune in `car.rs` | Cuts rear drive torque from 0.10 rear slip to zero over the next 0.06 | 1.5 s full-throttle launch: 0 wheelspin ticks and peak rear slip 0.122, 50.3 km/h; Advanced 390 wheelspin ticks, slip clamped at 4.0, 40.6 km/h |
 | ABS | research §7.1; tune in `car.rs` | Reduces brake torque from 0.10 lock-up slip to a 5% floor | Full brake from 200 km/h in 6th: 0 locked-wheel ticks, stops in 1,277 ticks; Advanced locks the fronts 1,272 and rears 1,254 ticks, stops in 1,359 |
 | Braking assist | research §7.1 (auto-brake at braking zones); tuned | Target speed is 0.76 × the track pack racing-line speed profile at the current station, multiplied by the current tyre grip (Compound, Weather preset and Tyre wear relative to dry soft). Brake pedal rises from 0 to full over 4 km/h above target; while it brakes, throttle is cut and Active Aero counts as braking | Scripted throttle-and-steer lap brakes on 25,577 ticks, 81 of them above half brake at over 120 km/h; Advanced never brakes automatically (0 ticks); wet Beginner laps stay on track on intermediates and wets |
