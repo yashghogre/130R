@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/one30r-core", "crates/one30r-cli"]
+members = ["crates/one30r-core", "crates/one30r-cli", "crates/one30r-track-import"]
 
 [workspace.package]
 version = "0.1.0"
