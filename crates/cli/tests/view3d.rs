@@ -42,6 +42,12 @@ fn fake_kitty() -> TerminalKind {
     }
 }
 
+/// Row text without leading whitespace or Paddock panel border glyphs, so
+/// assertions work whether a row sits on a plain screen or inside a panel.
+fn row_text(line: &str) -> &str {
+    line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '│' | '┃' | '║'))
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -107,6 +113,8 @@ impl PtyTerminal {
         }
         // PTY tests never open a real audio device unless a test overrides this.
         command.env("130R_NO_AUDIO", "1");
+        // PTY tests never wait on launch splash timing unless they test it.
+        command.env("130R_SKIP_SPLASH", "1");
         for (key, value) in env {
             command.env(key, value);
         }
@@ -439,14 +447,14 @@ fn enter_time_trial(session: &mut PtyTerminal) {
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Beginner"))
+            .any(|line| row_text(line).starts_with("> Beginner"))
     });
     session.send(b"\x1b[B");
     session.wait_until("Advanced highlighted", |session| {
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Advanced"))
+            .any(|line| row_text(line).starts_with("> Advanced"))
     });
     session.send(b"\r");
     session.wait_for_screen(&[
@@ -478,6 +486,22 @@ fn fake_kitty_terminal_gets_the_3d_view_with_valid_framing_hud_cameras_and_clean
     seed_profile(dir.path(), "Yash", None);
     let config = dir.path().to_str().expect("utf-8 config dir");
     let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+
+    // The Paddock hub renders in the wide two-column layout as terminal text
+    // even on a 3D-capable terminal; no Kitty graphics are sent before a session.
+    session.wait_for_screen(&[
+        "Terminal Formula Racing",
+        "Player profile: Yash",
+        "DRIVE",
+        "GARAGE",
+        "NEXT UP · MONZA",
+        "Controls tip",
+        "Press q to quit",
+    ]);
+    assert!(
+        !session.raw_text().contains("\x1b_G"),
+        "the Paddock menu must stay terminal text with no graphics escape before a session"
+    );
 
     enter_time_trial(&mut session);
     session.wait_for_raw("first 3D view frame", |raw| {
@@ -576,7 +600,7 @@ fn three_d_view_beginner_scheme_shows_racing_line_hud_and_reduced_keys() {
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Beginner"))
+            .any(|line| row_text(line).starts_with("> Beginner"))
     });
     // Advanced is one key away: Down highlights it, Up returns to Beginner.
     session.send(b"\x1b[B");
@@ -584,14 +608,14 @@ fn three_d_view_beginner_scheme_shows_racing_line_hud_and_reduced_keys() {
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Advanced"))
+            .any(|line| row_text(line).starts_with("> Advanced"))
     });
     session.send(b"\x1b[A");
     session.wait_until("Beginner highlighted again", |session| {
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Beginner"))
+            .any(|line| row_text(line).starts_with("> Beginner"))
     });
     session.send(b"\r");
     session.wait_for_screen(&[
@@ -1481,7 +1505,7 @@ fn three_d_view_quick_race_shows_grid_lights_twenty_cars_hud_and_results() {
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Quick Race"))
+            .any(|line| row_text(line).starts_with("> Quick Race"))
     });
     session.send(b"\r");
     session.wait_for_screen(&[
@@ -1617,11 +1641,9 @@ fn three_d_view_quick_race_shows_grid_lights_twenty_cars_hud_and_results() {
     );
     assert!(
         results.lines().any(|line| line.contains("PEN"))
-            && results
-                .lines()
-                .any(|line| line.trim_start().starts_with('>')
-                    && line.contains("Yash")
-                    && line.contains("+5s")),
+            && results.lines().any(|line| row_text(line).starts_with('>')
+                && line.contains("Yash")
+                && line.contains("+5s")),
         "3D view results show the player's +5s reset penalty; screen:\n{results}"
     );
 
@@ -1659,7 +1681,7 @@ fn three_d_view_grand_prix_shows_qualifying_out_lap_flying_lap_and_results_from_
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Grand Prix"))
+            .any(|line| row_text(line).starts_with("> Grand Prix"))
     });
     session.send(b"\r");
     session.wait_for_screen(&[
@@ -1753,10 +1775,10 @@ fn three_d_view_grand_prix_shows_qualifying_out_lap_flying_lap_and_results_from_
     }
     let player_row = qualifying
         .lines()
-        .find(|line| line.trim_start().starts_with('>'))
+        .find(|line| row_text(line).starts_with('>'))
         .expect("the player's Qualifying row carries the > marker");
     assert!(
-        player_row.trim_start().starts_with("> 1 ") && player_row.contains("Yash"),
+        row_text(player_row).starts_with("> 1 ") && player_row.contains("Yash"),
         "the clean flying lap puts the player on pole; row:\n{player_row}"
     );
     assert!(
@@ -1832,7 +1854,7 @@ fn three_d_view_grand_prix_shows_qualifying_out_lap_flying_lap_and_results_from_
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> 1 ") && line.contains("Yash")),
+            .any(|line| row_text(line).starts_with("> 1 ") && line.contains("Yash")),
         "the Qualifying classification after the race still shows the player on pole; screen:\n{}",
         session.screen()
     );
@@ -1867,7 +1889,7 @@ fn three_d_view_career_runs_round_intro_qualifying_race_results_and_standings() 
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Career"))
+            .any(|line| row_text(line).starts_with("> Career"))
     });
     session.send(b"\r");
     session.wait_for_screen(&[
@@ -1920,7 +1942,7 @@ fn three_d_view_career_runs_round_intro_qualifying_race_results_and_standings() 
     assert!(
         qualifying
             .lines()
-            .any(|line| line.trim_start().starts_with("> 1 ") && line.contains("Yash")),
+            .any(|line| row_text(line).starts_with("> 1 ") && line.contains("Yash")),
         "the player takes pole in the 3D view Career Qualifying; screen:\n{qualifying}"
     );
     assert!(
@@ -1982,7 +2004,7 @@ fn three_d_view_career_runs_round_intro_qualifying_race_results_and_standings() 
     assert!(
         results
             .lines()
-            .any(|line| line.trim_start().starts_with('>') && line.contains("Yash")),
+            .any(|line| row_text(line).starts_with('>') && line.contains("Yash")),
         "the player's Career race row carries the > marker; screen:\n{results}"
     );
 
@@ -2011,7 +2033,7 @@ fn three_d_view_career_runs_round_intro_qualifying_race_results_and_standings() 
     assert!(
         standings
             .lines()
-            .any(|line| line.trim_start().starts_with("> 1")
+            .any(|line| row_text(line).starts_with("> 1")
                 && line.contains("Yash")
                 && line.contains("25")),
         "the player leads the 3D view Career drivers' standings; screen:\n{standings}"
@@ -2022,7 +2044,7 @@ fn three_d_view_career_runs_round_intro_qualifying_race_results_and_standings() 
         session
             .screen()
             .lines()
-            .any(|line| line.trim_start().starts_with("> Career")),
+            .any(|line| row_text(line).starts_with("> Career")),
         "leaving the Career standings returns to the main menu with Career highlighted"
     );
     session.send(b"q");

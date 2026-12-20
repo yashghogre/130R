@@ -1,11 +1,10 @@
+use std::cell::OnceCell;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-use crossterm::cursor;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::queue;
-use crossterm::terminal::{Clear, ClearType};
 use engine::car::{Compound, WeatherPreset};
 use engine::career::{CAREER_CALENDAR, CAREER_ROUND_COUNT, Career};
 use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
@@ -15,6 +14,7 @@ use engine::race::{AiDifficulty, RaceConfig, RaceDistance, official_lap_count};
 use engine::roster::{TEAMS, selected_team};
 use engine::sim::DEFAULT_SUBSTEPS;
 use engine::teams::{cycle_team, team_name};
+use engine::track::TrackGeometry;
 use engine::{InputLog, RACE_CAR_COUNT};
 
 mod audio_demo;
@@ -26,6 +26,7 @@ mod drive;
 mod gallery;
 mod keyboard;
 mod kitty;
+mod paddock;
 mod presenter;
 mod race_ui;
 mod render;
@@ -35,7 +36,11 @@ mod textmode;
 mod tier;
 mod view3d;
 
+use paddock::{HeaderProfile, MenuItem, SelectionPage, SideCard, TextLine};
 use terminal::TerminalGuard;
+use textmode::{
+    ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DIM, INK_GOOD, INK_LABEL, INK_VALUE, Ink,
+};
 
 const USAGE: &str = "\
 130R - a formula racing game for the terminal
@@ -66,16 +71,6 @@ Options:
   -V, --version   Print the version
 ";
 
-const LOGO_LINES: &[&str] = &[
-    r"  _ ____    ___   ____  ",
-    r" / |___ \  / _ \ |  _ \ ",
-    r" | | __) | | | | || |_) |",
-    r" | |/ __/ | |_| ||  _ < ",
-    r" |_|_____| \___/ |_| \_\",
-    "",
-    "  Terminal F1 Racing",
-];
-
 const MAIN_ITEMS: &[&str] = &[
     "Time Trial",
     "Quick Race",
@@ -85,6 +80,21 @@ const MAIN_ITEMS: &[&str] = &[
     "Settings",
     "Quit",
 ];
+
+/// One-line description of each highlighted main-menu item, in `MAIN_ITEMS`
+/// order. Uses the glossary words (Time Trial, Ghost, Weather preset, ...).
+const MAIN_DESCRIPTIONS: [&str; 7] = [
+    "A solo session against the clock. Your best lap is saved as a Ghost.",
+    "Pick circuit, Race distance, AI difficulty and grid slot, then go straight to lights out.",
+    "Qualifying sets the grid, then comes the race.",
+    "One season of five Grand Prix rounds with your team.",
+    "Best laps and sector times for every circuit and Weather preset.",
+    "Rename driver, rebind keys, camera, display, sound and volume.",
+    "Leave the Paddock and return to the terminal.",
+];
+/// Footer hints for the main menu; `Press q to quit` is part of the product
+/// wording checked by PTY tests.
+const MAIN_HINTS: &str = "Up/Down move   Enter select   Press q to quit   Ctrl-C quit";
 
 const MENU_TIME_TRIAL: usize = 0;
 const MENU_QUICK_RACE: usize = 1;
@@ -658,6 +668,10 @@ struct App {
     dir: PathBuf,
     profile: Option<Profile>,
     screen: Screen,
+    colour: ColourMode,
+    /// Lazily loaded track packs for the Paddock mini maps (one slot per
+    /// shipped circuit, in `TrackId::SHIPPED` order).
+    tracks: Vec<OnceCell<Option<TrackGeometry>>>,
 }
 
 fn game_ui(dir: PathBuf, loaded: Option<Profile>) -> Result<(), String> {
@@ -672,13 +686,21 @@ fn game_ui(dir: PathBuf, loaded: Option<Profile>) -> Result<(), String> {
             error: None,
         }
     };
+    let colour = ColourMode::detect();
     let mut app = App {
         dir,
         profile: loaded,
         screen,
+        colour,
+        tracks: (0..TrackId::SHIPPED.len())
+            .map(|_| OnceCell::new())
+            .collect(),
     };
 
     let _guard = TerminalGuard::enter().map_err(|err| format!("terminal error: {err}"))?;
+    if !paddock::skip_splash() {
+        run_splash(colour)?;
+    }
     app.draw().map_err(|err| format!("terminal error: {err}"))?;
 
     // Test seam: lets the PTY test check that a panic restores the terminal.
@@ -699,6 +721,42 @@ fn game_ui(dir: PathBuf, loaded: Option<Profile>) -> Result<(), String> {
         }
         app.draw().map_err(|err| format!("terminal error: {err}"))?;
     }
+}
+
+/// Plays the short launch splash: animated wordmark, checkered stripes and
+/// five start lights. Any key press skips it at once; it also ends on its own
+/// after `SPLASH_FRAMES` frames (about one second).
+fn run_splash(colour: ColourMode) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    'frames: for frame in 0..paddock::SPLASH_FRAMES {
+        let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 30));
+        let cols = usize::from(cols).max(1);
+        let rows = usize::from(rows).max(1);
+        let mut grid = Grid::new(cols, rows);
+        paddock::draw_splash(&mut grid, frame);
+        let mut ansi = String::new();
+        grid.render(colour, &mut ansi);
+        out.write_all(ansi.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|err| format!("terminal error: {err}"))?;
+        let deadline = Instant::now() + Duration::from_millis(paddock::SPLASH_FRAME_MS);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let ready = event::poll(remaining).map_err(|err| format!("terminal error: {err}"))?;
+            if !ready {
+                break;
+            }
+            match event::read().map_err(|err| format!("terminal error: {err}"))? {
+                Event::Key(_) => return Ok(()),
+                Event::Resize(_, _) => {
+                    // Redraw immediately at the new size and hold the timing.
+                    continue 'frames;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn plain_char(key: &KeyEvent, c: char) -> bool {
@@ -1474,54 +1532,104 @@ impl App {
     }
 
     fn draw(&self) -> io::Result<()> {
-        let lines = match &self.screen {
-            Screen::FirstRun { input, error } => self.first_run_lines(input, error.as_deref()),
-            Screen::MainMenu { selected, message } => {
-                self.main_menu_lines(*selected, message.as_deref())
+        let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 30));
+        let cols = usize::from(cols).max(1);
+        let rows = usize::from(rows).max(1);
+        let mut grid = Grid::new(cols, rows);
+        match &self.screen {
+            Screen::FirstRun { input, error } => {
+                self.draw_first_run(&mut grid, cols, rows, input, error.as_deref());
             }
-            Screen::CircuitPicker { selected } => self.circuit_picker_lines(*selected),
+            Screen::MainMenu { selected, message } => {
+                self.draw_main_menu(&mut grid, cols, rows, *selected, message.as_deref());
+            }
+            Screen::CircuitPicker { selected } => {
+                self.draw_circuit_picker(&mut grid, cols, rows, *selected);
+            }
             Screen::SchemePicker {
                 track_index,
                 selected,
-            } => self.scheme_picker_lines(*track_index, *selected),
-            Screen::Records => self.records_lines(),
+            } => {
+                self.draw_scheme_picker(&mut grid, cols, rows, *track_index, *selected);
+            }
+            Screen::Records => self.draw_records(&mut grid, cols, rows),
             Screen::WeatherPicker {
                 track_index,
                 preset,
                 selected,
-            } => self.weather_picker_lines(*track_index, *preset, *selected),
+            } => {
+                self.draw_weather_picker(&mut grid, cols, rows, *track_index, *preset, *selected);
+            }
             Screen::CompoundPicker {
                 track_index,
                 preset,
                 selected,
-            } => self.compound_picker_lines(*track_index, *preset, *selected),
+            } => {
+                self.draw_compound_picker(&mut grid, cols, rows, *track_index, *preset, *selected);
+            }
             Screen::QuickRaceSetup { selected, choices } => {
-                self.quick_race_setup_lines(*selected, choices)
+                self.draw_setup(
+                    &mut grid,
+                    cols,
+                    rows,
+                    SetupKind::QuickRace,
+                    *selected,
+                    choices,
+                );
             }
             Screen::GrandPrixSetup { selected, choices } => {
-                self.grand_prix_setup_lines(*selected, choices)
+                self.draw_setup(
+                    &mut grid,
+                    cols,
+                    rows,
+                    SetupKind::GrandPrix,
+                    *selected,
+                    choices,
+                );
             }
             Screen::CareerSetup {
                 selected,
                 choices,
                 overwrite,
-            } => self.career_setup_lines(*selected, choices, *overwrite),
-            Screen::CareerRoundIntro => self.career_round_intro_lines(),
-            Screen::CareerHub { tab } => self.career_hub_lines(*tab),
-            Screen::CareerSeasonEnd { tab } => self.career_season_end_lines(*tab),
-            Screen::CareerConfirmNew => self.career_confirm_new_lines(),
-            Screen::Settings { selected, message } => {
-                self.settings_lines(*selected, message.as_deref())
+            } => {
+                self.draw_career_setup(&mut grid, cols, rows, *selected, choices, *overwrite);
             }
-            Screen::Rename { input, error } => self.rename_lines(input, error.as_deref()),
+            Screen::CareerRoundIntro => self.draw_career_round_intro(&mut grid, cols, rows),
+            Screen::CareerHub { tab } => self.draw_career_hub(&mut grid, cols, rows, *tab),
+            Screen::CareerSeasonEnd { tab } => {
+                self.draw_career_season_end(&mut grid, cols, rows, *tab);
+            }
+            Screen::CareerConfirmNew => self.draw_career_confirm_new(&mut grid, cols, rows),
+            Screen::Settings { selected, message } => {
+                self.draw_settings(&mut grid, cols, rows, *selected, message.as_deref());
+            }
+            Screen::Rename { input, error } => {
+                self.draw_rename(&mut grid, cols, rows, input, error.as_deref());
+            }
             Screen::KeyBindings {
                 layout,
                 action,
                 capturing,
                 message,
-            } => self.key_bindings_lines(*layout, *action, *capturing, message.as_deref()),
-        };
-        draw_lines(&lines)
+            } => {
+                self.draw_key_bindings(
+                    &mut grid,
+                    cols,
+                    rows,
+                    *layout,
+                    *action,
+                    *capturing,
+                    message.as_deref(),
+                );
+            }
+        }
+        let mut ansi = String::new();
+        grid.render(self.colour, &mut ansi);
+        let mut out = io::stdout().lock();
+        // Clear first so a partially drawn frame never shows the previous screen.
+        out.write_all(b"\x1b[0m\x1b[2J")?;
+        out.write_all(ansi.as_bytes())?;
+        out.flush()
     }
 
     fn profile(&self) -> &Profile {
@@ -1530,329 +1638,1250 @@ impl App {
             .expect("the Player profile exists on this screen")
     }
 
-    fn first_run_lines(&self, input: &str, error: Option<&str>) -> Vec<String> {
-        let mut lines = logo();
-        lines.push(String::new());
-        lines.push("  Welcome to 130R.".to_string());
-        lines.push(String::new());
-        lines.push("  Enter your name (1-16 printable characters):".to_string());
-        lines.push(format!("  > {input}"));
-        if let Some(error) = error {
-            lines.push(String::new());
-            lines.push(format!("  {error}"));
-        }
-        lines.push(String::new());
-        lines.push("  Enter saves. Ctrl-C quits.".to_string());
-        lines
+    /// Header details for the Paddock shell, once first-run has saved a name.
+    fn header(&self) -> Option<HeaderProfile<'_>> {
+        self.profile.as_ref().map(|profile| HeaderProfile {
+            name: &profile.name,
+            team: team_name(profile.settings.team),
+            team_ink: team_ink_for(profile.settings.team),
+            sound_on: profile.settings.sound_on,
+        })
     }
 
-    fn main_menu_lines(&self, selected: usize, message: Option<&str>) -> Vec<String> {
-        let mut lines = logo();
-        lines.push(String::new());
-        lines.push(format!("  Player profile: {}", self.profile().name));
-        lines.push(String::new());
-        for (index, item) in MAIN_ITEMS.iter().enumerate() {
-            let marker = if index == selected { ">" } else { " " };
-            lines.push(format!("  {marker} {item}"));
-        }
-        lines.push(String::new());
-        lines.push("  Press q to quit".to_string());
-        if let Some(message) = message {
-            lines.push(String::new());
-            lines.push(format!("  {message}"));
-        }
-        lines
+    /// Loads a shipped track pack once for the mini maps and caches it.
+    fn track(&self, track_id: TrackId) -> Option<&TrackGeometry> {
+        let index = TrackId::SHIPPED
+            .iter()
+            .position(|candidate| *candidate == track_id)?;
+        self.tracks[index]
+            .get_or_init(|| session_ui::load_track(track_id).ok())
+            .as_ref()
     }
 
-    fn circuit_picker_lines(&self, selected: usize) -> Vec<String> {
-        let mut lines = vec![
-            "  130R - Time Trial - Select circuit".to_string(),
-            String::new(),
-        ];
-        for (index, track_id) in TrackId::SHIPPED.iter().enumerate() {
-            let marker = if index == selected { ">" } else { " " };
-            lines.push(format!("  {marker} {}", track_id.display_name()));
+    /// Circuit length, corners, direction and official race distance.
+    fn circuit_stats_lines(track_id: TrackId, track: Option<&TrackGeometry>) -> Vec<TextLine> {
+        match track {
+            Some(track) => {
+                let pack = track.pack();
+                vec![
+                    TextLine::new(format!(
+                        "{:.3} km · {} corners · {}",
+                        pack.official_length_m / 1000.0,
+                        pack.corners.len(),
+                        pack.geometry.direction_of_travel.label()
+                    )),
+                    TextLine::new(format!(
+                        "Official race distance: {} laps",
+                        official_lap_count(track_id.label())
+                    )),
+                ]
+            }
+            None => vec![TextLine::warn("Circuit map unavailable.")],
         }
-        lines.push(String::new());
-        lines.push("  Up/Down move   Enter start   Esc back".to_string());
-        lines
     }
 
-    fn scheme_picker_lines(&self, track_index: usize, selected: usize) -> Vec<String> {
-        let track_id = TrackId::SHIPPED[track_index.min(TrackId::SHIPPED.len() - 1)];
-        let mut lines = vec![
-            "  130R - Time Trial - Select scheme".to_string(),
-            String::new(),
-            format!("  Circuit: {}", track_id.display_name()),
-            format!("  Team: {}", team_name(self.profile().settings.team)),
-            String::new(),
-        ];
-        for (index, (name, detail)) in SCHEME_ITEMS.iter().enumerate() {
-            let marker = if index == selected { ">" } else { " " };
-            lines.push(format!("  {marker} {name:<8}  {detail}"));
-        }
-        lines.push(String::new());
-        lines.push("  Up/Down move   Left/Right team   Enter next   Esc back".to_string());
-        lines
-    }
-
-    fn weather_picker_lines(
-        &self,
-        track_index: usize,
-        preset: Preset,
-        selected: usize,
-    ) -> Vec<String> {
-        let track_id = TrackId::SHIPPED[track_index.min(TrackId::SHIPPED.len() - 1)];
-        let mut lines = vec![
-            "  130R - Time Trial - Select weather".to_string(),
-            String::new(),
-            format!("  Circuit: {}", track_id.display_name()),
-            format!("  Team: {}", team_name(self.profile().settings.team)),
-            format!("  Scheme: {}", preset.name()),
-            String::new(),
-        ];
-        for (index, (name, detail)) in WEATHER_ITEMS.iter().enumerate() {
-            let marker = if index == selected { ">" } else { " " };
-            lines.push(format!("  {marker} {name:<10}  {detail}"));
-        }
-        lines.push(String::new());
-        lines.push("  Up/Down move   Enter next   Esc back".to_string());
-        lines
-    }
-
-    fn compound_picker_lines(
-        &self,
-        track_index: usize,
-        preset: Preset,
-        selected: usize,
-    ) -> Vec<String> {
-        let track_id = TrackId::SHIPPED[track_index.min(TrackId::SHIPPED.len() - 1)];
-        let mut lines = vec![
-            "  130R - Time Trial - Select starting Compound".to_string(),
-            String::new(),
-            format!("  Circuit: {}", track_id.display_name()),
-            format!("  Team: {}", team_name(self.profile().settings.team)),
-            format!("  Scheme: {}", preset.name()),
-            format!("  Weather: {}", WeatherPreset::Dry.label()),
-            String::new(),
-        ];
-        for (index, (name, detail)) in COMPOUND_ITEMS.iter().enumerate() {
-            let marker = if index == selected { ">" } else { " " };
-            lines.push(format!("  {marker} {name:<8}  {detail}"));
-        }
-        lines.push(String::new());
-        lines.push("  Up/Down move   Enter start   Esc back".to_string());
-        lines
-    }
-
-    fn quick_race_setup_lines(&self, selected: usize, choices: &QuickRaceChoices) -> Vec<String> {
-        let mut lines = vec![
-            "  130R - Quick Race - Setup".to_string(),
-            format!("  Player profile: {}", self.profile().name),
-            String::new(),
-        ];
-        for (index, label) in QUICK_RACE_ROW_LABELS.iter().enumerate() {
-            let marker = if index == selected { ">" } else { " " };
-            lines.push(format!(
-                "  {marker} {label:<18} {}",
-                choices.value_text(index)
-            ));
-        }
-        lines.push(String::new());
-        lines.push("  Up/Down move   Left/Right change   Enter start race   Esc back".to_string());
-        lines
-    }
-
-    fn records_lines(&self) -> Vec<String> {
-        let profile = self.profile();
-        let mut lines = vec![
-            "  130R - Records".to_string(),
-            format!("  Player profile: {}", profile.name),
-            String::new(),
-            format!(
-                "  {:<10} {:<14} {:>10} {:>10} {:>10} {:>10}",
-                "Circuit", "Weather preset", "Best lap", "S1", "S2", "S3"
-            ),
-        ];
-        for track in TrackId::SHIPPED {
-            for weather in WeatherPreset::ALL {
-                let (lap, sectors) = match profile.records.get(track, weather) {
-                    Some(record) => (
-                        format_lap_ms(record.lap_ms),
-                        record.sector_ms.map(format_sector_ms),
+    /// Live Career context line for the main menu.
+    fn career_context(&self) -> String {
+        let Some(profile) = self.profile.as_ref() else {
+            return "Career: Start a season".to_string();
+        };
+        match &profile.career {
+            None => "Career: Start a season".to_string(),
+            Some(career) if career.is_complete() => {
+                let champion = career
+                    .champion()
+                    .map(|driver| driver.name(career.team, &profile.name))
+                    .unwrap_or_default();
+                format!("Career: Season complete · Champion {champion}")
+            }
+            Some(career) => {
+                let round = career.current_round() + 1;
+                let circuit = career
+                    .current_track()
+                    .map(TrackId::display_name)
+                    .unwrap_or("next round");
+                match career.current_weather() {
+                    Some(weather) => format!(
+                        "Career: Round {round}/{CAREER_ROUND_COUNT} · {circuit} · {}",
+                        weather.label()
                     ),
-                    None => (
-                        "-:--.---".to_string(),
-                        [
-                            "--.---".to_string(),
-                            "--.---".to_string(),
-                            "--.---".to_string(),
-                        ],
+                    None => format!(
+                        "Career: Round {round}/{CAREER_ROUND_COUNT} · {circuit} · weather pending"
                     ),
-                };
-                lines.push(format!(
-                    "  {:<10} {:<14} {:>10} {:>10} {:>10} {:>10}",
-                    track.display_name(),
-                    weather.label(),
-                    lap,
-                    sectors[0],
-                    sectors[1],
-                    sectors[2]
-                ));
+                }
             }
         }
-        lines.push(String::new());
-        lines.push("  Esc or Enter back to the main menu".to_string());
-        lines
     }
 
-    fn grand_prix_setup_lines(&self, selected: usize, choices: &QuickRaceChoices) -> Vec<String> {
-        let mut lines = vec![
-            "  130R - Grand Prix - Setup".to_string(),
-            format!("  Player profile: {}", self.profile().name),
-            String::new(),
-        ];
-        for (index, label) in QUICK_RACE_ROW_LABELS[..GRAND_PRIX_ROW_COUNT]
+    /// Live Records count line for the main menu.
+    fn records_context(&self) -> String {
+        let profile = self.profile();
+        let mut set = 0usize;
+        for track in TrackId::SHIPPED {
+            for weather in WeatherPreset::ALL {
+                if profile.records.get(track, weather).is_some() {
+                    set += 1;
+                }
+            }
+        }
+        format!(
+            "Records: {set}/{} records",
+            TrackId::SHIPPED.len() * WeatherPreset::ALL.len()
+        )
+    }
+
+    /// Live sound status line for the main menu.
+    fn sound_context(&self) -> String {
+        let profile = self.profile();
+        let state = if profile.settings.sound_on {
+            "On"
+        } else {
+            "Off"
+        };
+        if audio_out::audio_available() {
+            format!("Sound: {state} · Volume {}%", profile.settings.volume)
+        } else {
+            format!("Sound: {state} (audio unavailable)")
+        }
+    }
+
+    /// Next circuit shown in the main-menu info card: the Career's next round
+    /// when a season is under way, otherwise Time Trial at Monza.
+    fn next_up(&self) -> (TrackId, WeatherPreset, String) {
+        if let Some(profile) = self.profile.as_ref()
+            && let Some(career) = profile.career.as_ref()
+            && !career.is_complete()
+            && let Some(track) = career.current_track()
+        {
+            let round = career.current_round() + 1;
+            let weather = career.current_weather().unwrap_or(WeatherPreset::Dry);
+            let weather_label = career
+                .current_weather()
+                .map(WeatherPreset::label)
+                .unwrap_or("weather pending");
+            return (
+                track,
+                weather,
+                format!(
+                    "Next up: Career Round {round}/{CAREER_ROUND_COUNT} · {} · {weather_label}",
+                    track.display_name()
+                ),
+            );
+        }
+        (
+            TrackId::Monza,
+            WeatherPreset::Dry,
+            "Next up: Time Trial at Monza".to_string(),
+        )
+    }
+
+    /// Paddock hub: branded header, Drive and Garage groups with a red
+    /// selection bar, description, live context lines and a right-hand info
+    /// card (the rectangle reserved for the 3D showroom hero).
+    fn draw_main_menu(
+        &self,
+        grid: &mut Grid,
+        cols: usize,
+        rows: usize,
+        selected: usize,
+        message: Option<&str>,
+    ) {
+        let header = self.header();
+        let shell = paddock::begin(grid, cols, rows, header.as_ref(), MAIN_HINTS);
+        let body = shell.body;
+        if body.is_empty() {
+            return;
+        }
+        let selected = selected.min(MAIN_ITEMS.len() - 1);
+        let showroom = paddock::showroom_rect(&shell);
+        let left_w = if showroom.is_some() {
+            paddock::MAIN_MENU_LEFT_W
+        } else {
+            body.w
+        };
+        let items: Vec<MenuItem> = MAIN_ITEMS
             .iter()
             .enumerate()
-        {
-            let marker = if index == selected { ">" } else { " " };
-            lines.push(format!(
-                "  {marker} {label:<18} {}",
-                choices.value_text(index)
-            ));
+            .map(|(index, label)| match index {
+                0 => MenuItem::with_section("DRIVE", *label),
+                4 => MenuItem::with_section("GARAGE", *label),
+                _ => MenuItem::new(*label),
+            })
+            .collect();
+        let item_rows: usize = items
+            .iter()
+            .map(|item| 1 + usize::from(item.section.is_some()))
+            .sum();
+        let panel_rect = paddock::Rect::new(body.x, body.y, left_w, (item_rows + 2).min(body.h));
+        let inner = paddock::panel(grid, panel_rect, "PADDOCK");
+        let mut item_y = inner.y;
+        for (index, item) in items.iter().enumerate() {
+            if item_y >= inner.bottom() {
+                break;
+            }
+            if let Some(section) = item.section {
+                paddock::section_row(grid, inner.x, item_y, inner.w, section);
+                item_y += 1;
+                if item_y >= inner.bottom() {
+                    break;
+                }
+            }
+            if index == selected {
+                paddock::selection_bar(grid, inner.x, item_y, inner.w, &item.text);
+            } else {
+                let text = format!("   {}", item.text);
+                paddock::put_clipped(grid, inner.x, item_y, inner.w, &text, INK_VALUE, false);
+            }
+            item_y += 1;
         }
-        lines.push(String::new());
-        lines.push(
-            "  Qualifying first: one out-lap and one timed flying lap set the grid.".to_string(),
-        );
-        lines.push(
-            "  Up/Down move   Left/Right change   Enter start Qualifying   Esc back".to_string(),
-        );
-        lines
+        let text_w = left_w.saturating_sub(2).max(1);
+        let mut y = panel_rect.bottom();
+        if showroom.is_some() {
+            y += 1;
+        }
+        let description = vec![
+            TextLine::accent(MAIN_ITEMS[selected]).bold(),
+            TextLine::new(MAIN_DESCRIPTIONS[selected]),
+        ];
+        y = paddock::draw_wrapped(grid, body.x, y, text_w, body.bottom(), &description);
+        let (next_track, next_weather, next_text) = self.next_up();
+        let next_track_geom = self.track(next_track);
+        if showroom.is_some() {
+            // Wide layout: live context in the left column, info card on the right.
+            let mut context = vec![
+                TextLine::new(self.career_context()),
+                TextLine::new(self.records_context()),
+                TextLine::new(self.sound_context()),
+            ];
+            if let Some(message) = message {
+                context.push(TextLine::good(message));
+            }
+            if y < body.bottom() {
+                paddock::section_row(grid, body.x, y, left_w, "LIVE");
+                y += 1;
+            }
+            paddock::draw_wrapped(grid, body.x, y, text_w, body.bottom(), &context);
+        } else {
+            // Narrow layout: next-up facts and the controls tip stay in one column.
+            let facts = match next_track_geom {
+                Some(track) => format!(
+                    " · {:.3} km · {} corners",
+                    track.pack().official_length_m / 1000.0,
+                    track.pack().corners.len()
+                ),
+                None => String::new(),
+            };
+            let mut context = vec![
+                TextLine::new(self.career_context()),
+                TextLine::new(self.records_context()),
+                TextLine::new(self.sound_context()),
+                TextLine::new(format!("{next_text}{facts}")),
+            ];
+            if let Some(message) = message {
+                context.push(TextLine::good(message));
+            }
+            context.push(TextLine::new(
+                "Tip: Esc pauses a session; Q then Y returns to the Paddock.",
+            ));
+            if y < body.bottom() {
+                paddock::section_row(grid, body.x, y, left_w, "LIVE");
+                y += 1;
+            }
+            paddock::draw_wrapped(grid, body.x, y, text_w, body.bottom(), &context);
+        }
+        if let Some(card_rect) = showroom {
+            let mut lines = Self::circuit_stats_lines(next_track, next_track_geom);
+            lines.push(TextLine::dim(""));
+            lines.push(TextLine::accent(next_text).bold());
+            lines.push(TextLine::dim(""));
+            lines.push(TextLine::accent("Controls tip").bold());
+            lines.push(TextLine::new(
+                "Esc pauses a session; Q then Y returns to the Paddock. Up/Down moves, Enter selects.",
+            ));
+            let mut card = SideCard::new(
+                format!("NEXT UP · {}", next_track.display_name().to_uppercase()),
+                lines,
+            );
+            if let Some(track) = next_track_geom {
+                card = card.with_map(track, next_weather, 7);
+            }
+            paddock::draw_side_card(grid, card_rect, &card);
+        }
     }
 
-    fn career_setup_lines(
+    fn draw_first_run(
         &self,
+        grid: &mut Grid,
+        cols: usize,
+        rows: usize,
+        input: &str,
+        error: Option<&str>,
+    ) {
+        let hints = "Enter save   Ctrl-C quit";
+        let shell = paddock::begin(grid, cols, rows, None, hints);
+        let body = shell.body;
+        if body.is_empty() {
+            return;
+        }
+        let card = SideCard::new(
+            "PLAYER PROFILE",
+            vec![
+                TextLine::new(
+                    "One local Player profile stores your driver name, settings, records, Ghosts and Career progress.",
+                ),
+                TextLine::dim(""),
+                TextLine::new("Your name appears on timing screens, Records and Career standings."),
+                TextLine::dim(""),
+                TextLine::new("Enter saves. Ctrl-C quits."),
+            ],
+        );
+        let panel_w = if shell.wide {
+            62.min(
+                body.w
+                    .saturating_sub(paddock::COLUMN_GAP + paddock::MIN_CARD_WIDTH),
+            )
+        } else {
+            body.w
+        };
+        let panel_h = 14.min(body.h);
+        let top = body.y + usize::from(body.h > panel_h);
+        let rect = paddock::Rect::new(body.x, top, panel_w, panel_h);
+        let inner = paddock::panel(grid, rect, "WELCOME TO 130R");
+        if !inner.is_empty() {
+            let x = inner.x;
+            let w = inner.w;
+            let mut y = inner.y;
+            paddock::put_clipped(grid, x, y, w, "Terminal Formula Racing", INK_ACCENT, true);
+            y += 2;
+            paddock::put_clipped(grid, x, y, w, "Welcome to 130R.", INK_VALUE, true);
+            y += 2;
+            paddock::put_clipped(
+                grid,
+                x,
+                y,
+                w,
+                "Enter your name (1-16 printable characters):",
+                INK_LABEL,
+                false,
+            );
+            y += 1;
+            paddock::input_field(grid, x, y, w, input);
+            y += 1;
+            if let Some(error) = error {
+                paddock::put_clipped(grid, x, y, w, error, INK_BAD, true);
+            }
+            y += 2;
+            if y < inner.bottom() {
+                paddock::put_clipped(grid, x, y, w, "Enter saves. Ctrl-C quits.", INK_DIM, false);
+            }
+        }
+        if shell.wide {
+            let card_x = rect.right() + paddock::COLUMN_GAP;
+            let card_w = body.right().saturating_sub(card_x);
+            if card_w >= paddock::MIN_CARD_WIDTH {
+                paddock::draw_side_card(
+                    grid,
+                    paddock::Rect::new(card_x, rect.y, card_w, panel_h),
+                    &card,
+                );
+            }
+        } else {
+            let card_top = rect.bottom() + 1;
+            let remaining = body.bottom().saturating_sub(card_top);
+            if remaining >= 4 {
+                paddock::draw_side_card(
+                    grid,
+                    paddock::Rect::new(body.x, card_top, body.w, remaining),
+                    &card,
+                );
+            }
+        }
+    }
+
+    fn draw_circuit_picker(&self, grid: &mut Grid, cols: usize, rows: usize, selected: usize) {
+        let selected = selected.min(TrackId::SHIPPED.len() - 1);
+        let track_id = TrackId::SHIPPED[selected];
+        let track = self.track(track_id);
+        let items = TrackId::SHIPPED
+            .iter()
+            .map(|id| MenuItem::new(id.display_name()))
+            .collect();
+        let mut lines = Self::circuit_stats_lines(track_id, track);
+        lines.push(TextLine::dim(""));
+        lines.push(TextLine::new(
+            "Time Trial: a solo session against the clock; your best lap is saved as a Ghost.",
+        ));
+        let mut card = SideCard::new(
+            format!("CIRCUIT · {}", track_id.display_name().to_uppercase()),
+            lines,
+        );
+        if let Some(track) = track {
+            card = card.with_map(track, WeatherPreset::Dry, 6);
+        }
+        let page = SelectionPage {
+            title: "130R - Time Trial - Select circuit".to_string(),
+            panel_title: "CIRCUITS",
+            note: None,
+            context: Vec::new(),
+            items,
+            selected,
+            description: vec![TextLine::new(format!(
+                "{} — pick a circuit to set your Time Trial time on.",
+                track_id.display_name()
+            ))],
+            notes: Vec::new(),
+            message: None,
+            card: Some(card),
+            hints: "Up/Down move   Enter start   Esc back".to_string(),
+            narrow_hints: None,
+        };
+        let header = self.header();
+        paddock::draw_selection(grid, cols, rows, header.as_ref(), &page);
+    }
+
+    fn draw_scheme_picker(
+        &self,
+        grid: &mut Grid,
+        cols: usize,
+        rows: usize,
+        track_index: usize,
+        selected: usize,
+    ) {
+        let track_index = track_index.min(TrackId::SHIPPED.len() - 1);
+        let track_id = TrackId::SHIPPED[track_index];
+        let profile = self.profile();
+        let team_index = profile.settings.team;
+        let team = selected_team(team_index);
+        let items = SCHEME_ITEMS
+            .iter()
+            .map(|(name, detail)| MenuItem::new(format!("{name:<8}  {detail}")))
+            .collect();
+        let selected = selected.min(SCHEME_ITEMS.len() - 1);
+        let preset = if selected == 0 {
+            Preset::Beginner
+        } else {
+            Preset::Advanced
+        };
+        let (scheme_note, keys) = scheme_keys(preset);
+        let lines = vec![
+            TextLine::with_ink(format!("■ {}", team.name), team_ink_for(team_index)).bold(),
+            TextLine::new(format!("Teammate: {}", team.drivers[1])),
+            TextLine::new(scheme_note),
+            TextLine::new(keys),
+            TextLine::new("Left/Right cycles the ten fictional teams and saves the choice."),
+        ];
+        let card = SideCard::new(format!("SCHEME · {}", preset.name().to_uppercase()), lines);
+        let page = SelectionPage {
+            title: "130R - Time Trial - Select scheme".to_string(),
+            panel_title: "SCHEME",
+            note: None,
+            context: vec![
+                TextLine::new(format!("Circuit: {}", track_id.display_name())),
+                TextLine::new(format!("Team: {}", team.name)),
+            ],
+            items,
+            selected,
+            description: vec![TextLine::new(match preset {
+                Preset::Beginner => "Beginner keeps the aids on and drives with WASD plus Boost.",
+                Preset::Advanced => "Advanced turns the aids off and uses the full 2026 controls.",
+            })],
+            notes: Vec::new(),
+            message: None,
+            card: Some(card),
+            hints: "Up/Down move   Left/Right team   Enter next   Esc back".to_string(),
+            narrow_hints: None,
+        };
+        let header = self.header();
+        paddock::draw_selection(grid, cols, rows, header.as_ref(), &page);
+    }
+
+    fn draw_weather_picker(
+        &self,
+        grid: &mut Grid,
+        cols: usize,
+        rows: usize,
+        track_index: usize,
+        preset: Preset,
+        selected: usize,
+    ) {
+        let track_index = track_index.min(TrackId::SHIPPED.len() - 1);
+        let track_id = TrackId::SHIPPED[track_index];
+        let track = self.track(track_id);
+        let profile = self.profile();
+        let team = selected_team(profile.settings.team);
+        let selected = selected.min(WeatherPreset::ALL.len() - 1);
+        let weather = WeatherPreset::ALL[selected];
+        let items = WEATHER_ITEMS
+            .iter()
+            .map(|(name, detail)| MenuItem::new(format!("{name:<10}  {detail}")))
+            .collect();
+        let lines = vec![
+            TextLine::new(weather_effect(weather)),
+            TextLine::accent(format!(
+                "Starting tyres: {}",
+                weather.starting_compound(Compound::Medium).label()
+            )),
+            TextLine::new("Fixed for the whole Time Trial; it never changes mid-session."),
+        ];
+        let mut card = SideCard::new(
+            format!("WEATHER · {}", weather.label().to_uppercase()),
+            lines,
+        );
+        if let Some(track) = track {
+            card = card.with_map(track, weather, 5);
+        }
+        let page = SelectionPage {
+            title: "130R - Time Trial - Select weather".to_string(),
+            panel_title: "WEATHER PRESET",
+            note: None,
+            context: vec![
+                TextLine::new(format!("Circuit: {}", track_id.display_name())),
+                TextLine::new(format!("Team: {}", team.name)),
+                TextLine::new(format!("Scheme: {}", preset.name())),
+            ],
+            items,
+            selected,
+            description: vec![TextLine::new(format!(
+                "{}: {}",
+                weather.label(),
+                weather_effect(weather)
+            ))],
+            notes: Vec::new(),
+            message: None,
+            card: Some(card),
+            hints: "Up/Down move   Enter next   Esc back".to_string(),
+            narrow_hints: None,
+        };
+        let header = self.header();
+        paddock::draw_selection(grid, cols, rows, header.as_ref(), &page);
+    }
+
+    fn draw_compound_picker(
+        &self,
+        grid: &mut Grid,
+        cols: usize,
+        rows: usize,
+        track_index: usize,
+        preset: Preset,
+        selected: usize,
+    ) {
+        let track_index = track_index.min(TrackId::SHIPPED.len() - 1);
+        let track_id = TrackId::SHIPPED[track_index];
+        let profile = self.profile();
+        let team = selected_team(profile.settings.team);
+        let selected = selected.min(Compound::DRY.len() - 1);
+        let compound = Compound::DRY[selected];
+        let items = COMPOUND_ITEMS
+            .iter()
+            .map(|(name, detail)| MenuItem::new(format!("{name:<8}  {detail}")))
+            .collect();
+        let lines = vec![
+            TextLine::new(compound_effect(compound)),
+            TextLine::new("Tyre wear builds over a stint; a pit stop fits a fresh set."),
+        ];
+        let card = SideCard::new(
+            format!("COMPOUND · {}", compound.label().to_uppercase()),
+            lines,
+        );
+        let page = SelectionPage {
+            title: "130R - Time Trial - Select starting Compound".to_string(),
+            panel_title: "STARTING COMPOUND",
+            note: None,
+            context: vec![
+                TextLine::new(format!("Circuit: {}", track_id.display_name())),
+                TextLine::new(format!("Team: {}", team.name)),
+                TextLine::new(format!("Scheme: {}", preset.name())),
+                TextLine::new(format!("Weather: {}", WeatherPreset::Dry.label())),
+            ],
+            items,
+            selected,
+            description: vec![TextLine::new(format!(
+                "Start the Time Trial on {}.",
+                compound.label()
+            ))],
+            notes: Vec::new(),
+            message: None,
+            card: Some(card),
+            hints: "Up/Down move   Enter start   Esc back".to_string(),
+            narrow_hints: None,
+        };
+        let header = self.header();
+        paddock::draw_selection(grid, cols, rows, header.as_ref(), &page);
+    }
+
+    fn draw_setup(
+        &self,
+        grid: &mut Grid,
+        cols: usize,
+        rows: usize,
+        kind: SetupKind,
+        selected: usize,
+        choices: &QuickRaceChoices,
+    ) {
+        let row_count = match kind {
+            SetupKind::QuickRace => QuickRaceChoices::ROW_COUNT,
+            SetupKind::GrandPrix => GRAND_PRIX_ROW_COUNT,
+        };
+        let selected = selected.min(row_count - 1);
+        let items = QUICK_RACE_ROW_LABELS[..row_count]
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                MenuItem::new(format!("{label:<17} {}", choices.value_text(index)))
+            })
+            .collect();
+        let track_id = choices.track_id();
+        let track = self.track(track_id);
+        let card = self.setup_card(kind, selected, choices, track_id, track);
+        let (title, note, hints) = match kind {
+            SetupKind::QuickRace => (
+                "130R - Quick Race - Setup",
+                None,
+                "Up/Down move   Left/Right change   Enter start race   Esc back",
+            ),
+            SetupKind::GrandPrix => (
+                "130R - Grand Prix - Setup",
+                Some(TextLine::with_ink(
+                    "Qualifying first: one out-lap and one timed flying lap set the grid.",
+                    INK_LABEL,
+                )),
+                "Up/Down move   Left/Right change   Enter start Qualifying   Esc back",
+            ),
+        };
+        let page = SelectionPage {
+            title: title.to_string(),
+            panel_title: "OPTIONS",
+            note,
+            context: Vec::new(),
+            items,
+            selected,
+            description: vec![TextLine::new(setup_description(kind, selected))],
+            notes: Vec::new(),
+            message: None,
+            card: Some(card),
+            hints: hints.to_string(),
+            narrow_hints: None,
+        };
+        let header = self.header();
+        paddock::draw_selection(grid, cols, rows, header.as_ref(), &page);
+    }
+
+    fn setup_card<'a>(
+        &self,
+        kind: SetupKind,
+        selected: usize,
+        choices: &QuickRaceChoices,
+        track_id: TrackId,
+        track: Option<&'a TrackGeometry>,
+    ) -> SideCard<'a> {
+        let weather = choices.weather();
+        let compound = weather.starting_compound(choices.compound());
+        let team_index = choices.team_index as u8;
+        match selected {
+            0 => {
+                let mut lines = Self::circuit_stats_lines(track_id, track);
+                lines.push(TextLine::dim(""));
+                lines.push(TextLine::new(match kind {
+                    SetupKind::QuickRace => {
+                        "Grid slot sets where you line up; 1 is pole and 20 is last."
+                    }
+                    SetupKind::GrandPrix => {
+                        "Qualifying sets the grid; one out-lap and one timed flying lap."
+                    }
+                }));
+                let mut card = SideCard::new(
+                    format!("CIRCUIT · {}", track_id.display_name().to_uppercase()),
+                    lines,
+                );
+                if let Some(track) = track {
+                    card = card.with_map(track, WeatherPreset::Dry, 6);
+                }
+                card
+            }
+            1 => {
+                let preset = choices.preset();
+                let (note, keys) = scheme_keys(preset);
+                SideCard::new(
+                    format!("SCHEME · {}", preset.name().to_uppercase()),
+                    vec![TextLine::new(note), TextLine::new(keys)],
+                )
+            }
+            2 => {
+                let distance = choices.distance();
+                let laps = distance.laps(official_lap_count(track_id.label()));
+                SideCard::new(
+                    format!("RACE DISTANCE · {}", distance.label().to_uppercase()),
+                    vec![
+                        TextLine::new(format!(
+                            "{} at {}: {laps} laps.",
+                            distance.label(),
+                            track_id.display_name()
+                        )),
+                        TextLine::new(
+                            "Short is 3 laps, Standard is 5 laps, Full is the circuit's official lap count.",
+                        ),
+                    ],
+                )
+            }
+            3 => {
+                let difficulty = choices.difficulty();
+                let summary = DIFFICULTY_SUMMARIES
+                    [choices.difficulty_index.min(DIFFICULTY_SUMMARIES.len() - 1)];
+                SideCard::new(
+                    format!("AI DIFFICULTY · {}", difficulty.label().to_uppercase()),
+                    vec![
+                        TextLine::new(format!("{}: {summary}.", difficulty.label())),
+                        TextLine::new(
+                            "AI difficulty scales AI base pace and consistency across the 19 AI cars.",
+                        ),
+                    ],
+                )
+            }
+            4 => {
+                let mut card = SideCard::new(
+                    format!("WEATHER PRESET · {}", weather.label().to_uppercase()),
+                    vec![
+                        TextLine::new(weather_effect(weather)),
+                        TextLine::new("Fixed for the whole session; it does not change mid-race."),
+                    ],
+                );
+                if let Some(track) = track {
+                    card = card.with_map(track, weather, 5);
+                }
+                card
+            }
+            5 => {
+                let label = compound.label();
+                let lines = if weather == WeatherPreset::Dry {
+                    vec![
+                        TextLine::new(compound_effect(compound)),
+                        TextLine::new("Tyre wear builds over laps; a pit stop fits a fresh set."),
+                    ]
+                } else {
+                    vec![
+                        TextLine::new(format!("{} is forced by {}.", label, weather.label())),
+                        TextLine::new("Tyre wear builds over laps; a pit stop fits a fresh set."),
+                    ]
+                };
+                SideCard::new(
+                    format!("STARTING COMPOUND · {}", label.to_uppercase()),
+                    lines,
+                )
+            }
+            7 if kind == SetupKind::QuickRace => {
+                let slot = choices.grid_slot;
+                SideCard::new(
+                    format!("GRID SLOT · {slot} OF {RACE_CAR_COUNT}"),
+                    vec![
+                        TextLine::new(format!(
+                            "{} of {} ({}).",
+                            slot,
+                            RACE_CAR_COUNT,
+                            grid_slot_label(slot)
+                        )),
+                        TextLine::new(
+                            "Pole is first on the grid; last starts 20th. Left/Right moves one slot.",
+                        ),
+                    ],
+                )
+            }
+            _ => {
+                let team = selected_team(team_index);
+                SideCard::new(
+                    "TEAM",
+                    vec![
+                        TextLine::with_ink(format!("■ {}", team.name), team_ink_for(team_index))
+                            .bold(),
+                        TextLine::new(format!("Teammate: {}", team.drivers[1])),
+                        TextLine::new(
+                            "Spec car: teams differ only in name, colour and driver names.",
+                        ),
+                    ],
+                )
+            }
+        }
+    }
+
+    fn draw_career_setup(
+        &self,
+        grid: &mut Grid,
+        cols: usize,
+        rows: usize,
         selected: usize,
         choices: &CareerChoices,
         overwrite: bool,
-    ) -> Vec<String> {
-        let mut lines = vec![
-            "  130R - Career - New Career setup".to_string(),
-            format!("  Player profile: {}", self.profile().name),
-            String::new(),
-        ];
-        if overwrite {
-            lines.push(
-                "  This replaces the active Career in your Player profile after confirmation."
-                    .to_string(),
-            );
-        }
-        for (index, label) in CAREER_ROW_LABELS.iter().enumerate() {
-            let marker = if index == selected { ">" } else { " " };
-            lines.push(format!(
-                "  {marker} {label:<18} {}",
-                choices.value_text(index)
-            ));
-        }
-        lines.push(String::new());
-        lines.push(
-            "  Locked for the season: Team, Scheme, Race distance, AI difficulty and Starting Compound."
-                .to_string(),
-        );
-        let calendar = CAREER_CALENDAR
+    ) {
+        let selected = selected.min(CAREER_ROW_COUNT - 1);
+        let items = CAREER_ROW_LABELS
             .iter()
-            .map(|track| track.display_name())
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(format!("  Calendar: {calendar}."));
-        lines.push(
-            "  Each round draws its weather at round start (Dry 60%, Light rain 20%, Heavy rain 20%) and keeps it for Qualifying and the race."
-                .to_string(),
-        );
-        lines
-            .push("  Up/Down move   Left/Right change   Enter start Career   Esc back".to_string());
-        lines
+            .enumerate()
+            .map(|(index, label)| {
+                MenuItem::new(format!("{label:<17} {}", choices.value_text(index)))
+            })
+            .collect();
+        let card = self.career_card(selected, choices);
+        let note = if overwrite {
+            Some(TextLine::with_ink(
+                "This replaces the active Career in your Player profile after confirmation.",
+                INK_ACCENT,
+            ))
+        } else {
+            None
+        };
+        let notes = vec![
+            TextLine::new(
+                "Locked for the season: Team, Scheme, Race distance, AI difficulty and Starting Compound.",
+            ),
+            TextLine::new("Calendar: Monza, Suzuka, Monaco, COTA, Buddh."),
+            TextLine::new("Weather draw each round: Dry 60%, Light rain 20%, Heavy rain 20%."),
+            TextLine::new("It is drawn at round start and kept for Qualifying and the race."),
+        ];
+        let page = SelectionPage {
+            title: "130R - Career - New Career setup".to_string(),
+            panel_title: "NEW CAREER",
+            note,
+            context: Vec::new(),
+            items,
+            selected,
+            description: vec![TextLine::new(career_row_description(selected))],
+            notes,
+            message: None,
+            card: Some(card),
+            hints: "Up/Down move   Left/Right change   Enter start Career   Esc back".to_string(),
+            narrow_hints: None,
+        };
+        let header = self.header();
+        paddock::draw_selection(grid, cols, rows, header.as_ref(), &page);
     }
 
-    fn career_round_intro_lines(&self) -> Vec<String> {
-        let Some(career) = self.profile().career.as_ref() else {
-            return vec!["  There is no active Career.".to_string()];
+    fn career_card(&self, selected: usize, choices: &CareerChoices) -> SideCard<'static> {
+        match selected {
+            0 => {
+                let team_index = choices.team_index as u8;
+                let team = selected_team(team_index);
+                SideCard::new(
+                    "TEAM",
+                    vec![
+                        TextLine::with_ink(format!("■ {}", team.name), team_ink_for(team_index))
+                            .bold(),
+                        TextLine::new(format!("Teammate: {}", team.drivers[1])),
+                        TextLine::new(
+                            "Spec car: teams differ only in name, colour and driver names.",
+                        ),
+                    ],
+                )
+            }
+            1 => {
+                let (note, keys) = scheme_keys(choices.preset());
+                SideCard::new(
+                    format!("SCHEME · {}", choices.preset().name().to_uppercase()),
+                    vec![TextLine::new(note), TextLine::new(keys)],
+                )
+            }
+            2 => SideCard::new(
+                format!(
+                    "RACE DISTANCE · {}",
+                    choices.distance().label().to_uppercase()
+                ),
+                vec![
+                    TextLine::new(career_distance_line(choices.distance())),
+                    TextLine::new("Locked for all five rounds."),
+                ],
+            ),
+            3 => {
+                let summary = DIFFICULTY_SUMMARIES
+                    [choices.difficulty_index.min(DIFFICULTY_SUMMARIES.len() - 1)];
+                SideCard::new(
+                    format!(
+                        "AI DIFFICULTY · {}",
+                        choices.difficulty().label().to_uppercase()
+                    ),
+                    vec![
+                        TextLine::new(format!("{}: {summary}.", choices.difficulty().label())),
+                        TextLine::new(
+                            "AI difficulty scales AI base pace and consistency across the 19 AI cars.",
+                        ),
+                    ],
+                )
+            }
+            _ => SideCard::new(
+                format!(
+                    "STARTING COMPOUND · {}",
+                    choices.compound().label().to_uppercase()
+                ),
+                vec![
+                    TextLine::new(compound_effect(choices.compound())),
+                    TextLine::new("Used on dry rounds; wet rounds force Intermediate or Wet."),
+                ],
+            ),
+        }
+    }
+
+    fn draw_records(&self, grid: &mut Grid, cols: usize, rows: usize) {
+        let profile = self.profile();
+        let hints = "Esc or Enter back to the main menu";
+        let header = self.header();
+        let shell = paddock::begin(grid, cols, rows, header.as_ref(), hints);
+        let body = shell.body;
+        if body.is_empty() {
+            return;
+        }
+        paddock::title_row(grid, body.x, body.y, body.w, "130R - Records");
+        let top = body.y + 1;
+        if top >= body.bottom() {
+            return;
+        }
+        let table_w = if shell.wide { 74 } else { body.w };
+        let table_h = 18.min(body.bottom() - top);
+        let table_rect = paddock::Rect::new(body.x, top, table_w, table_h);
+        let inner = paddock::panel(grid, table_rect, "BEST LAPS");
+        if !inner.is_empty() {
+            let mut y = inner.y;
+            let head = format!(
+                "  {:<10} {:<14} {:>10} {:>10} {:>10} {:>10}",
+                "Circuit", "Weather preset", "Best lap", "S1", "S2", "S3"
+            );
+            paddock::put_clipped(grid, inner.x, y, inner.w, &head, INK_LABEL, true);
+            y += 1;
+            for track in TrackId::SHIPPED {
+                for weather in WeatherPreset::ALL {
+                    if y >= inner.bottom() {
+                        break;
+                    }
+                    let (lap, sectors, ink) = match profile.records.get(track, weather) {
+                        Some(record) => (
+                            format_lap_ms(record.lap_ms),
+                            record.sector_ms.map(format_sector_ms),
+                            INK_VALUE,
+                        ),
+                        None => (
+                            "-:--.---".to_string(),
+                            [
+                                "--.---".to_string(),
+                                "--.---".to_string(),
+                                "--.---".to_string(),
+                            ],
+                            INK_DIM,
+                        ),
+                    };
+                    let line = format!(
+                        "  {:<10} {:<14} {:>10} {:>10} {:>10} {:>10}",
+                        track.display_name(),
+                        weather.label(),
+                        lap,
+                        sectors[0],
+                        sectors[1],
+                        sectors[2]
+                    );
+                    paddock::put_clipped(grid, inner.x, y, inner.w, &line, ink, false);
+                    y += 1;
+                }
+            }
+        }
+        let mut set = 0usize;
+        let mut best: Option<(TrackId, WeatherPreset, u64)> = None;
+        for track in TrackId::SHIPPED {
+            for weather in WeatherPreset::ALL {
+                if let Some(record) = profile.records.get(track, weather) {
+                    set += 1;
+                    if best.is_none_or(|(_, _, ms)| record.lap_ms < ms) {
+                        best = Some((track, weather, record.lap_ms));
+                    }
+                }
+            }
+        }
+        let total = TrackId::SHIPPED.len() * WeatherPreset::ALL.len();
+        let summary = format!("{set}/{total} records set");
+        if shell.wide {
+            let mut lines = vec![TextLine::accent(summary).bold()];
+            if let Some((track, weather, ms)) = best {
+                lines.push(TextLine::new(format!(
+                    "Best lap: {} ({}, {})",
+                    format_lap_ms(ms),
+                    track.display_name(),
+                    weather.label()
+                )));
+            } else {
+                lines.push(TextLine::new("No records yet; set one in Time Trial."));
+            }
+            lines.push(TextLine::dim(""));
+            lines.push(TextLine::new(
+                "A valid Time Trial best lap also saves a Ghost for that circuit and Weather preset.",
+            ));
+            let card_x = table_rect.right() + paddock::COLUMN_GAP;
+            let card_w = body.right().saturating_sub(card_x);
+            if card_w >= 20 {
+                let card = SideCard::new("RECORDS", lines);
+                paddock::draw_side_card(
+                    grid,
+                    paddock::Rect::new(card_x, top, card_w, table_h),
+                    &card,
+                );
+            }
+        } else {
+            let mut y = table_rect.bottom();
+            if y < body.bottom() {
+                paddock::put_clipped(grid, body.x + 1, y, body.w - 1, &summary, INK_ACCENT, true);
+                y += 1;
+            }
+            if y < body.bottom() {
+                let text = match best {
+                    Some((track, weather, ms)) => format!(
+                        "Best lap: {} ({}, {})",
+                        format_lap_ms(ms),
+                        track.display_name(),
+                        weather.label()
+                    ),
+                    None => "No records yet; set one in Time Trial.".to_string(),
+                };
+                paddock::put_clipped(grid, body.x + 1, y, body.w - 1, &text, INK_VALUE, false);
+            }
+        }
+    }
+
+    fn draw_career_round_intro(&self, grid: &mut Grid, cols: usize, rows: usize) {
+        let hints = "Enter start Qualifying   Esc back to the Career calendar";
+        let header = self.header();
+        let shell = paddock::begin(grid, cols, rows, header.as_ref(), hints);
+        let body = shell.body;
+        if body.is_empty() {
+            return;
+        }
+        let profile = self.profile();
+        let Some(career) = profile.career.as_ref() else {
+            paddock::title_row(grid, body.x, body.y, body.w, "130R - Career - Round");
+            paddock::put_clipped(
+                grid,
+                body.x + 1,
+                body.y + 1,
+                body.w.saturating_sub(1),
+                "There is no active Career.",
+                INK_VALUE,
+                false,
+            );
+            return;
         };
         let round = career.current_round();
         let Some(track_id) = career.current_track() else {
-            return vec!["  The Career season is complete.".to_string()];
+            paddock::title_row(grid, body.x, body.y, body.w, "130R - Career");
+            paddock::put_clipped(
+                grid,
+                body.x + 1,
+                body.y + 1,
+                body.w.saturating_sub(1),
+                "The Career season is complete.",
+                INK_VALUE,
+                false,
+            );
+            return;
         };
-        let weather = career
+        let weather = career.current_weather().unwrap_or(WeatherPreset::Dry);
+        let weather_label = career
             .current_weather()
             .map(WeatherPreset::label)
             .unwrap_or("Upcoming");
         let team = selected_team(career.team);
         let laps = career.distance.laps(official_lap_count(track_id.label()));
-        vec![
-            format!("  130R - Career - Round {}/{}", round + 1, CAREER_ROUND_COUNT),
-            format!("  Player profile: {}", self.profile().name),
-            String::new(),
-            format!("  Circuit: {}", track_id.display_name()),
-            format!("  Weather preset: {weather} (drawn for this round)"),
-            format!("  Team: {} (teammate {})", team.name, team.drivers[1]),
-            format!("  Scheme: {}", career.preset.name()),
-            format!("  Race distance: {} ({laps} laps)", career.distance.label()),
-            format!("  AI difficulty: {}", career.difficulty.label()),
-            format!(
-                "  Starting Compound: {} (dry rounds; wet rounds force Intermediate or Wet)",
-                career.compound.label()
-            ),
-            String::new(),
-            "  Locked for the season: Team, Scheme, Race distance, AI difficulty and Starting Compound."
-                .to_string(),
-            "  This weather is kept for Qualifying and the race. Qualifying sets the grid."
-                .to_string(),
-            String::new(),
-            "  Enter start Qualifying   Esc back to the Career calendar".to_string(),
-        ]
-    }
-
-    fn career_hub_lines(&self, tab: usize) -> Vec<String> {
-        let profile = self.profile();
-        let Some(career) = profile.career.as_ref() else {
-            return vec!["  There is no active Career.".to_string()];
+        paddock::title_row(
+            grid,
+            body.x,
+            body.y,
+            body.w,
+            &format!("130R - Career - Round {}/{}", round + 1, CAREER_ROUND_COUNT),
+        );
+        let top = body.y + 1;
+        if top >= body.bottom() {
+            return;
+        }
+        let wide = shell.wide;
+        let panel_w = if wide {
+            body.w
+                .saturating_sub(paddock::COLUMN_GAP + 32)
+                .clamp(60, 84)
+        } else {
+            body.w
         };
-        match tab.min(CAREER_HUB_TABS - 1) {
-            0 => self.career_calendar_lines(career),
-            1 => self.career_driver_standings_lines(career, false),
-            _ => self.career_team_standings_lines(career, false),
+        let lines = vec![
+            TextLine::new(format!("Circuit: {}", track_id.display_name())),
+            TextLine::new(format!(
+                "Weather preset: {weather_label} (drawn for this round)"
+            )),
+            TextLine::new(format!(
+                "Team: {} (teammate {})",
+                team.name, team.drivers[1]
+            )),
+            TextLine::new(format!("Scheme: {}", career.preset.name())),
+            TextLine::new(format!(
+                "Race distance: {} ({laps} laps)",
+                career.distance.label()
+            )),
+            TextLine::new(format!("AI difficulty: {}", career.difficulty.label())),
+            TextLine::new(format!(
+                "Starting Compound: {} (dry rounds; wet rounds force Intermediate or Wet)",
+                career.compound.label()
+            )),
+            TextLine::dim(""),
+            TextLine::new(
+                "Locked for the season: Team, Scheme, Race distance, AI difficulty and Starting Compound.",
+            ),
+            TextLine::new(
+                "This weather is kept for Qualifying and the race. Qualifying sets the grid.",
+            ),
+        ];
+        let inner_w = panel_w.saturating_sub(2).max(1);
+        let line_count: usize = lines
+            .iter()
+            .map(|line| {
+                if line.text.is_empty() {
+                    1
+                } else {
+                    paddock::wrap_text(&line.text, inner_w).len()
+                }
+            })
+            .sum();
+        let panel_h = (line_count + 2).min(body.bottom() - top);
+        let panel_rect = paddock::Rect::new(body.x, top, panel_w, panel_h);
+        let inner = paddock::panel(
+            grid,
+            panel_rect,
+            &format!("ROUND {} OF {}", round + 1, CAREER_ROUND_COUNT),
+        );
+        if !inner.is_empty() {
+            paddock::draw_wrapped(grid, inner.x, inner.y, inner.w, inner.bottom(), &lines);
+        }
+        let track_geom = self.track(track_id);
+        let mut card_lines = Self::circuit_stats_lines(track_id, track_geom);
+        card_lines.push(TextLine::new(format!(
+            "Weather: {} — {}",
+            weather.label(),
+            weather_effect(weather)
+        )));
+        card_lines
+            .push(TextLine::with_ink(format!("■ {}", team.name), team_ink_for(career.team)).bold());
+        card_lines.push(TextLine::new(format!("Teammate: {}", team.drivers[1])));
+        let mut card = SideCard::new(
+            format!("CIRCUIT · {}", track_id.display_name().to_uppercase()),
+            card_lines,
+        );
+        if let Some(track) = track_geom {
+            card = card.with_map(track, weather, 6);
+        }
+        if wide {
+            if panel_w + paddock::COLUMN_GAP < body.w {
+                let rect = paddock::Rect::new(
+                    body.x + panel_w + paddock::COLUMN_GAP,
+                    top,
+                    body.w - panel_w - paddock::COLUMN_GAP,
+                    body.bottom() - top,
+                );
+                paddock::draw_side_card(grid, rect, &card);
+            }
+        } else {
+            let card_top = panel_rect.bottom() + 1;
+            let remaining = body.bottom().saturating_sub(card_top);
+            if remaining >= 4 {
+                paddock::draw_side_card(
+                    grid,
+                    paddock::Rect::new(body.x, card_top, body.w, remaining),
+                    &card,
+                );
+            }
         }
     }
 
-    fn career_calendar_lines(&self, career: &Career) -> Vec<String> {
+    fn draw_career_hub(&self, grid: &mut Grid, cols: usize, rows: usize, tab: usize) {
         let profile = self.profile();
+        if profile.career.is_none() {
+            let header = self.header();
+            let shell = paddock::begin(grid, cols, rows, header.as_ref(), "Esc back");
+            if !shell.body.is_empty() {
+                paddock::put_clipped(
+                    grid,
+                    shell.body.x + 1,
+                    shell.body.y,
+                    shell.body.w.saturating_sub(1),
+                    "There is no active Career.",
+                    INK_VALUE,
+                    false,
+                );
+            }
+            return;
+        }
+        match tab.min(CAREER_HUB_TABS - 1) {
+            0 => self.draw_career_calendar(grid, cols, rows),
+            1 => self.draw_standings(grid, cols, rows, false, false),
+            _ => self.draw_standings(grid, cols, rows, true, false),
+        }
+    }
+
+    fn draw_career_calendar(&self, grid: &mut Grid, cols: usize, rows: usize) {
+        let profile = self.profile();
+        let Some(career) = profile.career.as_ref() else {
+            return;
+        };
         let player_name = profile.name.as_str();
-        let team = selected_team(career.team);
         let next = career.current_round();
-        let mut lines = vec![
-            format!(
-                "  130R - Career - Calendar   Player: {player_name}   Round {}/{} next",
+        let hints = format!(
+            "Enter start Round {}/{}   N new Career   Esc back",
+            next + 1,
+            CAREER_ROUND_COUNT
+        );
+        let header = self.header();
+        let shell = paddock::begin(grid, cols, rows, header.as_ref(), &hints);
+        let body = shell.body;
+        if body.is_empty() {
+            return;
+        }
+        paddock::title_row(
+            grid,
+            body.x,
+            body.y,
+            body.w,
+            &format!(
+                "130R - Career - Calendar   Player: {player_name}   Round {}/{} next",
                 next + 1,
                 CAREER_ROUND_COUNT
             ),
-            format!(
-                "  Team: {} (teammate {})   Scheme: {}",
+        );
+        let top = body.y + 1;
+        if top >= body.bottom() {
+            return;
+        }
+        let rect = paddock::Rect::new(body.x, top, body.w, body.bottom() - top);
+        let inner = paddock::panel(grid, rect, "CAREER");
+        if inner.is_empty() {
+            return;
+        }
+        let mut y = inner.y;
+        let tabs = ["Calendar", "Drivers' standings", "Teams' standings"];
+        paddock::tabs_row(grid, inner.x, y, inner.w, &tabs, 0);
+        y += 1;
+        let team = selected_team(career.team);
+        let stats = vec![
+            TextLine::new(format!(
+                "Team: {} (teammate {})   Scheme: {}",
                 team.name,
                 team.drivers[1],
                 career.preset.name()
-            ),
-            format!(
-                "  Race distance: {}   AI difficulty: {}   Starting Compound: {} (dry)",
+            )),
+            TextLine::new(format!(
+                "Race distance: {}   AI difficulty: {}   Starting Compound: {} (dry)",
                 career.distance.label(),
                 career.difficulty.label(),
                 career.compound.label()
-            ),
-            "  Calendar: Monza, Suzuka, Monaco, COTA, Buddh (locked in this order)".to_string(),
+            )),
+            TextLine::new("Calendar: Monza, Suzuka, Monaco, COTA, Buddh (locked in this order)"),
         ];
+        y = paddock::draw_wrapped(grid, inner.x, y, inner.w, inner.bottom(), &stats);
+        if y < inner.bottom() {
+            y += 1;
+        }
+        let wide = shell.wide;
         for (round, track) in CAREER_CALENDAR.iter().enumerate() {
-            let row = if let Some(result) = career.round_result(round) {
+            if y >= inner.bottom() {
+                break;
+            }
+            let lines: Vec<TextLine> = if let Some(result) = career.round_result(round) {
                 let winner = result
                     .classification
                     .first()
@@ -1864,229 +2893,400 @@ impl App {
                     .find(|entry| entry.driver == career.player_driver());
                 let player_pos = player_entry.map(|entry| entry.position).unwrap_or(0);
                 let player_points = player_entry.map(|entry| entry.points).unwrap_or(0);
-                format!(
-                    "  Round {}/{}  {:<7} {:<12} Complete   Winner: {:<16} Player: P{} +{} pts",
-                    round + 1,
-                    CAREER_ROUND_COUNT,
-                    track.display_name(),
-                    result.weather.label(),
-                    winner,
-                    player_pos,
-                    player_points
-                )
+                if wide {
+                    vec![TextLine::new(format!(
+                        "Round {}/{}  {:<7} {:<12} Complete   Winner: {:<16} Player: P{} +{} pts",
+                        round + 1,
+                        CAREER_ROUND_COUNT,
+                        track.display_name(),
+                        result.weather.label(),
+                        winner,
+                        player_pos,
+                        player_points
+                    ))]
+                } else {
+                    vec![
+                        TextLine::new(format!(
+                            "Round {}/{} {} · {} · Complete",
+                            round + 1,
+                            CAREER_ROUND_COUNT,
+                            track.display_name(),
+                            result.weather.label()
+                        )),
+                        TextLine::dim(format!(
+                            "  Winner: {winner} · Player: P{player_pos} +{player_points} pts"
+                        )),
+                    ]
+                }
             } else if round == next {
                 match career.current_weather() {
-                    Some(weather) => format!(
-                        "  Round {}/{}  {:<7} {:<12} Next round (weather drawn)",
+                    Some(weather) if wide => vec![TextLine::accent(format!(
+                        "Round {}/{}  {:<7} {:<12} Next round (weather drawn)",
                         round + 1,
                         CAREER_ROUND_COUNT,
                         track.display_name(),
                         weather.label()
-                    ),
-                    None => format!(
-                        "  Round {}/{}  {:<7} {:<12} Upcoming",
+                    ))],
+                    Some(weather) => vec![TextLine::accent(format!(
+                        "Round {}/{} {} · {} · Next round (weather drawn)",
+                        round + 1,
+                        CAREER_ROUND_COUNT,
+                        track.display_name(),
+                        weather.label()
+                    ))],
+                    None if wide => vec![TextLine::new(format!(
+                        "Round {}/{}  {:<7} {:<12} Upcoming",
                         round + 1,
                         CAREER_ROUND_COUNT,
                         track.display_name(),
                         "--"
-                    ),
+                    ))],
+                    None => vec![TextLine::new(format!(
+                        "Round {}/{} {} · -- · Upcoming",
+                        round + 1,
+                        CAREER_ROUND_COUNT,
+                        track.display_name()
+                    ))],
                 }
-            } else {
-                format!(
-                    "  Round {}/{}  {:<7} {:<12} Upcoming",
+            } else if wide {
+                vec![TextLine::dim(format!(
+                    "Round {}/{}  {:<7} {:<12} Upcoming",
                     round + 1,
                     CAREER_ROUND_COUNT,
                     track.display_name(),
                     "--"
-                )
+                ))]
+            } else {
+                vec![TextLine::dim(format!(
+                    "Round {}/{} {} · -- · Upcoming",
+                    round + 1,
+                    CAREER_ROUND_COUNT,
+                    track.display_name()
+                ))]
             };
-            lines.push(row);
+            y = paddock::draw_wrapped(grid, inner.x, y, inner.w, inner.bottom(), &lines);
+        }
+        if y < inner.bottom() {
+            y += 1;
         }
         let (leader_name, leader_points) = career
             .driver_standings()
             .first()
             .map(|line| (line.driver.name(career.team, player_name), line.points))
             .unwrap_or_default();
-        lines.push(String::new());
-        lines.push(format!(
-            "  Championship leader: {leader_name} ({leader_points} pts)   Ties: countback (wins, then second places, then thirds, and so on)"
-        ));
-        lines.push(
-            "  Points 25-18-15-12-10-8-6-4-2-1 to the top 10; no fastest-lap point.".to_string(),
-        );
-        lines.push("  Left/Right: Calendar | Drivers' standings | Teams' standings".to_string());
-        lines.push(format!(
-            "  Enter start Round {}/{}   N new Career   Esc back",
-            next + 1,
-            CAREER_ROUND_COUNT
-        ));
-        lines
-    }
-
-    fn career_driver_standings_lines(&self, career: &Career, complete: bool) -> Vec<String> {
-        let profile = self.profile();
-        let player_name = profile.name.as_str();
-        let title = if complete {
-            let champion = career
-                .champion()
-                .map(|driver| driver.name(career.team, player_name))
-                .unwrap_or_default();
-            let champion_points = career
-                .driver_standings()
-                .first()
-                .map(|line| line.points)
-                .unwrap_or(0);
-            let team_champion = career
-                .team_champion()
-                .map(|team| selected_team(team).name)
-                .unwrap_or("");
-            format!(
-                "  130R - Career - Season complete   Champion: {champion} ({champion_points} pts)   Teams' champion: {team_champion}"
-            )
-        } else {
-            format!(
-                "  130R - Career - Drivers' standings   Round {}/{} next   Player: {player_name}",
-                career.current_round() + 1,
-                CAREER_ROUND_COUNT
-            )
-        };
-        let mut lines = vec![
-            title,
-            format!(
-                "  {:<4} {:<16} {:<22} {:>4} {:>4}",
-                "POS", "DRIVER", "TEAM", "PTS", "WINS"
-            ),
+        let footer_lines = vec![
+            TextLine::dim(format!(
+                "Championship leader: {leader_name} ({leader_points} pts)   Ties: countback (wins, then second places, then thirds, and so on)"
+            )),
+            TextLine::dim("Points 25-18-15-12-10-8-6-4-2-1 to the top 10; no fastest-lap point."),
         ];
-        for (rank, line) in career.driver_standings().iter().enumerate() {
-            let marker = if line.driver == career.player_driver() {
-                ">"
-            } else {
-                " "
-            };
-            lines.push(format!(
-                "{marker} {:<4} {:<16} {:<22} {:>4} {:>4}",
-                rank + 1,
-                line.driver.name(career.team, player_name),
-                line.driver.team_name(),
-                line.points,
-                line.finishes[0]
-            ));
-        }
-        lines.push(if complete {
-            "  Ties: countback   Left/Right standings   Enter back to the main menu   N new Career"
-                .to_string()
-        } else {
-            "  Ties: countback   Left/Right tab   Enter start next round   N new Career   Esc back"
-                .to_string()
-        });
-        lines
+        paddock::draw_wrapped(grid, inner.x, y, inner.w, inner.bottom(), &footer_lines);
     }
 
-    fn career_team_standings_lines(&self, career: &Career, complete: bool) -> Vec<String> {
-        let profile = self.profile();
-        let player_name = profile.name.as_str();
-        let title = if complete {
-            let champion = career
-                .champion()
-                .map(|driver| driver.name(career.team, player_name))
-                .unwrap_or_default();
-            let champion_points = career
-                .driver_standings()
-                .first()
-                .map(|line| line.points)
-                .unwrap_or(0);
-            let team_champion = career
-                .team_champion()
-                .map(|team| selected_team(team).name)
-                .unwrap_or("");
-            format!(
-                "  130R - Career - Season complete   Champion: {champion} ({champion_points} pts)   Teams' champion: {team_champion}"
-            )
-        } else {
-            format!(
-                "  130R - Career - Teams' standings   Round {}/{} next   Player: {player_name}",
-                career.current_round() + 1,
-                CAREER_ROUND_COUNT
-            )
-        };
-        let mut lines = vec![
-            title,
-            format!("  {:<4} {:<24} {:>4} {:>4}", "POS", "TEAM", "PTS", "WINS"),
-        ];
-        for (rank, line) in career.team_standings().iter().enumerate() {
-            let marker = if line.team == career.team { ">" } else { " " };
-            lines.push(format!(
-                "{marker} {:<4} {:<24} {:>4} {:>4}",
-                rank + 1,
-                selected_team(line.team).name,
-                line.points,
-                line.finishes[0]
-            ));
-        }
-        lines.push(if complete {
-            "  Ties: countback (both cars)   Left/Right standings   Enter back to the main menu   N new Career"
-                .to_string()
-        } else {
-            "  Ties: countback (both cars)   Left/Right tab   Enter start next round   N new Career   Esc back"
-                .to_string()
-        });
-        lines
-    }
-
-    fn career_season_end_lines(&self, tab: usize) -> Vec<String> {
+    fn draw_standings(
+        &self,
+        grid: &mut Grid,
+        cols: usize,
+        rows: usize,
+        teams: bool,
+        complete: bool,
+    ) {
         let profile = self.profile();
         let Some(career) = profile.career.as_ref() else {
-            return vec!["  There is no active Career.".to_string()];
+            return;
         };
-        if !career.is_complete() {
-            return self.career_hub_lines(tab.min(CAREER_SEASON_TABS - 1));
-        }
-        if tab == 0 {
-            self.career_driver_standings_lines(career, true)
+        let player_name = profile.name.as_str();
+        let wide = paddock::is_wide(cols, rows);
+        let champion = career
+            .champion()
+            .map(|driver| driver.name(career.team, player_name))
+            .unwrap_or_default();
+        let champion_points = career
+            .driver_standings()
+            .first()
+            .map(|line| line.points)
+            .unwrap_or(0);
+        let team_champion = career
+            .team_champion()
+            .map(selected_team)
+            .map(|team| team.name)
+            .unwrap_or("");
+        let mut title = if complete {
+            format!(
+                "130R - Career - Season complete   Champion: {champion} ({champion_points} pts)   Teams' champion: {team_champion}"
+            )
+        } else if teams {
+            format!(
+                "130R - Career - Teams' standings   Round {}/{} next   Player: {player_name}",
+                career.current_round() + 1,
+                CAREER_ROUND_COUNT
+            )
         } else {
-            self.career_team_standings_lines(career, true)
+            format!(
+                "130R - Career - Drivers' standings   Round {}/{} next   Player: {player_name}",
+                career.current_round() + 1,
+                CAREER_ROUND_COUNT
+            )
+        };
+        if complete && title.chars().count() + 6 > cols.saturating_sub(2) {
+            title = if teams {
+                format!("130R - Career - Season complete · Teams' champion: {team_champion}")
+            } else {
+                format!(
+                    "130R - Career - Season complete · Champion: {champion} ({champion_points} pts)"
+                )
+            };
+        }
+        let hints: String = if complete {
+            if wide {
+                if teams {
+                    "Ties: countback (both cars)   Left/Right standings   Enter back to the main menu   N new Career".to_string()
+                } else {
+                    "Ties: countback   Left/Right standings   Enter back to the main menu   N new Career".to_string()
+                }
+            } else if teams {
+                "Ties: countback (both cars)  ←→ standings  Enter menu  N new Career".to_string()
+            } else {
+                "Ties: countback  ←→ standings  Enter menu  N new Career".to_string()
+            }
+        } else if wide {
+            "Ties: countback   Left/Right tab   Enter start next round   N new Career   Esc back"
+                .to_string()
+        } else {
+            "Ties: countback  ←→ tab  Enter next round  N new Career  Esc back".to_string()
+        };
+        let header = self.header();
+        let shell = paddock::begin(grid, cols, rows, header.as_ref(), &hints);
+        let body = shell.body;
+        if body.is_empty() {
+            return;
+        }
+        let rect = paddock::Rect::new(body.x, body.y, body.w, body.h);
+        let needed = 1 + if teams {
+            career.team_standings().len()
+        } else {
+            career.driver_standings().len()
+        };
+        let inner = if rect.h >= needed + 2 {
+            paddock::panel(grid, rect, &title)
+        } else {
+            paddock::open_panel(grid, rect, &title)
+        };
+        if inner.is_empty() {
+            return;
+        }
+        let mut y = inner.y;
+        if teams {
+            let head = format!("  {:<4} {:<24} {:>4} {:>4}", "POS", "TEAM", "PTS", "WINS");
+            paddock::put_clipped(grid, inner.x, y, inner.w, &head, INK_LABEL, true);
+            y += 1;
+            for (rank, line) in career.team_standings().iter().enumerate() {
+                if y >= inner.bottom() {
+                    break;
+                }
+                let is_player = line.team == career.team;
+                let marker = if is_player { ">" } else { " " };
+                let text = format!(
+                    "{marker} {:<4} {:<24} {:>4} {:>4}",
+                    rank + 1,
+                    selected_team(line.team).name,
+                    line.points,
+                    line.finishes[0]
+                );
+                let ink = if is_player { INK_ACCENT } else { INK_VALUE };
+                paddock::put_clipped(grid, inner.x, y, inner.w, &text, ink, is_player);
+                y += 1;
+            }
+        } else {
+            let head = format!(
+                "  {:<4} {:<16} {:<22} {:>4} {:>4}",
+                "POS", "DRIVER", "TEAM", "PTS", "WINS"
+            );
+            paddock::put_clipped(grid, inner.x, y, inner.w, &head, INK_LABEL, true);
+            y += 1;
+            for (rank, line) in career.driver_standings().iter().enumerate() {
+                if y >= inner.bottom() {
+                    break;
+                }
+                let is_player = line.driver == career.player_driver();
+                let marker = if is_player { ">" } else { " " };
+                let text = format!(
+                    "{marker} {:<4} {:<16} {:<22} {:>4} {:>4}",
+                    rank + 1,
+                    line.driver.name(career.team, player_name),
+                    line.driver.team_name(),
+                    line.points,
+                    line.finishes[0]
+                );
+                let ink = if is_player { INK_ACCENT } else { INK_VALUE };
+                paddock::put_clipped(grid, inner.x, y, inner.w, &text, ink, is_player);
+                y += 1;
+            }
         }
     }
 
-    fn career_confirm_new_lines(&self) -> Vec<String> {
+    fn draw_career_season_end(&self, grid: &mut Grid, cols: usize, rows: usize, tab: usize) {
         let profile = self.profile();
+        let Some(career) = profile.career.as_ref() else {
+            return;
+        };
+        if !career.is_complete() {
+            self.draw_career_hub(grid, cols, rows, tab.min(CAREER_HUB_TABS - 1));
+            return;
+        }
+        if tab == 0 {
+            self.draw_standings(grid, cols, rows, false, true);
+        } else {
+            self.draw_standings(grid, cols, rows, true, true);
+        }
+    }
+
+    fn draw_career_confirm_new(&self, grid: &mut Grid, cols: usize, rows: usize) {
+        let hints = "Y new Career   N keep Career   Esc keep Career";
+        let header = self.header();
+        let shell = paddock::begin(grid, cols, rows, header.as_ref(), hints);
+        let body = shell.body;
+        if body.is_empty() {
+            return;
+        }
+        let profile = self.profile();
+        paddock::title_row(
+            grid,
+            body.x,
+            body.y,
+            body.w,
+            "130R - Career - Start a new Career?",
+        );
+        let mut y = body.y + 1;
         let detail = match &profile.career {
             Some(career) => format!(
-                "  Active Career: {} in Round {}/{} with {} AI difficulty, {} Race distance.",
+                "Active Career: {} in Round {}/{} with {} AI difficulty, {} Race distance.",
                 selected_team(career.team).name,
                 career.current_round() + 1,
                 CAREER_ROUND_COUNT,
                 career.difficulty.label(),
                 career.distance.label()
             ),
-            None => "  There is no active Career.".to_string(),
+            None => "There is no active Career.".to_string(),
         };
-        vec![
-            "  130R - Career - Start a new Career?".to_string(),
-            format!("  Player profile: {}", profile.name),
-            String::new(),
-            detail,
-            "  Starting a new Career overwrites the active Career in your Player profile."
-                .to_string(),
-            String::new(),
-            "  Y  Start a new Career".to_string(),
-            "  N  Keep the active Career".to_string(),
-        ]
+        let lines = vec![
+            TextLine::new(detail),
+            TextLine::new(""),
+            TextLine::new(
+                "Starting a new Career overwrites the active Career in your Player profile.",
+            ),
+        ];
+        y = paddock::draw_wrapped(
+            grid,
+            body.x + 1,
+            y,
+            body.w.saturating_sub(1),
+            body.bottom(),
+            &lines,
+        );
+        y += 1;
+        let choices_w = if shell.wide { 46 } else { body.w };
+        let panel_rect = paddock::Rect::new(
+            body.x,
+            y,
+            choices_w,
+            (4).min(body.bottom().saturating_sub(y)),
+        );
+        let inner = paddock::panel(grid, panel_rect, "CHOOSE");
+        if !inner.is_empty() {
+            paddock::put_clipped(
+                grid,
+                inner.x,
+                inner.y,
+                inner.w,
+                "Y  Start a new Career",
+                INK_ACCENT,
+                true,
+            );
+            if inner.y + 1 < inner.bottom() {
+                paddock::put_clipped(
+                    grid,
+                    inner.x,
+                    inner.y + 1,
+                    inner.w,
+                    "N  Keep the active Career",
+                    INK_VALUE,
+                    false,
+                );
+            }
+        }
+        let mut card_lines = Vec::new();
+        if let Some(career) = profile.career.as_ref() {
+            let team = selected_team(career.team);
+            card_lines.push(
+                TextLine::with_ink(format!("■ {}", team.name), team_ink_for(career.team)).bold(),
+            );
+            card_lines.push(TextLine::new(format!("Teammate: {}", team.drivers[1])));
+            card_lines.push(TextLine::new(format!(
+                "Round {}/{} · {}",
+                career.current_round() + 1,
+                CAREER_ROUND_COUNT,
+                career.difficulty.label()
+            )));
+            card_lines.push(TextLine::new(format!(
+                "{} · {} Race distance",
+                career.preset.name(),
+                career.distance.label()
+            )));
+        } else {
+            card_lines.push(TextLine::new("No active Career yet."));
+        }
+        let card = SideCard::new("ACTIVE CAREER", card_lines);
+        if shell.wide {
+            let card_x = panel_rect.right() + paddock::COLUMN_GAP;
+            let card_w = body.right().saturating_sub(card_x);
+            if card_w >= paddock::MIN_CARD_WIDTH {
+                paddock::draw_side_card(
+                    grid,
+                    paddock::Rect::new(
+                        card_x,
+                        panel_rect.y,
+                        card_w,
+                        (12).min(body.bottom() - panel_rect.y),
+                    ),
+                    &card,
+                );
+            }
+        } else {
+            let card_top = panel_rect.bottom() + 1;
+            let remaining = body.bottom().saturating_sub(card_top);
+            if remaining >= 4 {
+                paddock::draw_side_card(
+                    grid,
+                    paddock::Rect::new(body.x, card_top, body.w, remaining),
+                    &card,
+                );
+            }
+        }
     }
 
-    fn settings_lines(&self, selected: usize, message: Option<&str>) -> Vec<String> {
+    fn draw_settings(
+        &self,
+        grid: &mut Grid,
+        cols: usize,
+        rows: usize,
+        selected: usize,
+        message: Option<&str>,
+    ) {
         let profile = self.profile();
+        let selected = selected.min(SETTINGS_ITEMS - 1);
         let on_off = if profile.settings.sound_on {
             "On"
         } else {
             "Off"
         };
-        let sound = if audio_out::audio_available() {
+        let audio = audio_out::audio_available();
+        let sound = if audio {
             format!("Sound: {on_off}")
         } else {
             format!("Sound: {on_off} (audio unavailable)")
         };
-        let rows = [
+        let rows_text = [
             "Rename".to_string(),
             "Key bindings".to_string(),
             format!("Camera: {}", profile.settings.camera.label()),
@@ -2096,71 +3296,169 @@ impl App {
             format!("Volume: {}%", profile.settings.volume),
             "Back".to_string(),
         ];
-        let mut lines = vec![
-            "  130R - Settings".to_string(),
-            format!("  Player profile: {}", profile.name),
-            String::new(),
-        ];
-        for (index, row) in rows.iter().enumerate() {
-            let marker = if index == selected { ">" } else { " " };
-            lines.push(format!("  {marker} {row}"));
-        }
-        lines.push(String::new());
-        lines.push("  Up/Down move   Enter change   Esc back".to_string());
-        if let Some(message) = message {
-            lines.push(String::new());
-            lines.push(format!("  {message}"));
-        }
-        lines
+        let items = rows_text.into_iter().map(MenuItem::new).collect();
+        let card = settings_card(profile, selected, audio);
+        let page = SelectionPage {
+            title: "130R - Settings".to_string(),
+            panel_title: "SETTINGS",
+            note: None,
+            context: Vec::new(),
+            items,
+            selected,
+            description: vec![TextLine::new(settings_description(selected))],
+            notes: Vec::new(),
+            message: message.map(TextLine::good),
+            card: Some(card),
+            hints: "Up/Down move   Enter change   Left/Right adjust   Esc back".to_string(),
+            narrow_hints: None,
+        };
+        let header = self.header();
+        paddock::draw_selection(grid, cols, rows, header.as_ref(), &page);
     }
 
-    fn rename_lines(&self, input: &str, error: Option<&str>) -> Vec<String> {
-        let mut lines = vec![
-            "  130R - Settings - Rename".to_string(),
-            String::new(),
-            format!("  Current name: {}", self.profile().name),
-            String::new(),
-            "  New name (1-16 printable characters):".to_string(),
-            format!("  > {input}"),
-        ];
-        if let Some(error) = error {
-            lines.push(String::new());
-            lines.push(format!("  {error}"));
-        }
-        lines.push(String::new());
-        lines.push("  Enter saves. Esc cancels.".to_string());
-        lines
-    }
-
-    fn key_bindings_lines(
+    fn draw_rename(
         &self,
+        grid: &mut Grid,
+        cols: usize,
+        rows: usize,
+        input: &str,
+        error: Option<&str>,
+    ) {
+        let hints = "Enter save   Esc cancel";
+        let header = self.header();
+        let shell = paddock::begin(grid, cols, rows, header.as_ref(), hints);
+        let body = shell.body;
+        if body.is_empty() {
+            return;
+        }
+        let panel_w = if shell.wide {
+            62.min(
+                body.w
+                    .saturating_sub(paddock::COLUMN_GAP + paddock::MIN_CARD_WIDTH),
+            )
+        } else {
+            body.w
+        };
+        let panel_h = 12.min(body.h);
+        let top = body.y + usize::from(body.h > panel_h);
+        let rect = paddock::Rect::new(body.x, top, panel_w, panel_h);
+        let inner = paddock::panel(grid, rect, "RENAME DRIVER");
+        if !inner.is_empty() {
+            let x = inner.x;
+            let w = inner.w;
+            let mut y = inner.y;
+            paddock::put_clipped(
+                grid,
+                x,
+                y,
+                w,
+                &format!("Current name: {}", self.profile().name),
+                INK_LABEL,
+                false,
+            );
+            y += 2;
+            paddock::put_clipped(
+                grid,
+                x,
+                y,
+                w,
+                "New name (1-16 printable characters):",
+                INK_LABEL,
+                false,
+            );
+            y += 1;
+            paddock::input_field(grid, x, y, w, input);
+            y += 1;
+            if let Some(error) = error {
+                paddock::put_clipped(grid, x, y, w, error, INK_BAD, true);
+            }
+            y += 2;
+            if y < inner.bottom() {
+                paddock::put_clipped(grid, x, y, w, "Enter saves. Esc cancels.", INK_DIM, false);
+            }
+        }
+        let card = SideCard::new(
+            "RENAME",
+            vec![
+                TextLine::new("Enter saves the new name in your Player profile."),
+                TextLine::new("Esc cancels and keeps the current name."),
+                TextLine::dim(""),
+                TextLine::new("Rules: 1-16 printable characters."),
+            ],
+        );
+        if shell.wide {
+            let card_x = rect.right() + paddock::COLUMN_GAP;
+            let card_w = body.right().saturating_sub(card_x);
+            if card_w >= paddock::MIN_CARD_WIDTH {
+                paddock::draw_side_card(
+                    grid,
+                    paddock::Rect::new(card_x, rect.y, card_w, panel_h),
+                    &card,
+                );
+            }
+        } else {
+            let card_top = rect.bottom() + 1;
+            let remaining = body.bottom().saturating_sub(card_top);
+            if remaining >= 4 {
+                paddock::draw_side_card(
+                    grid,
+                    paddock::Rect::new(body.x, card_top, body.w, remaining),
+                    &card,
+                );
+            }
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the key-binding screen needs the layout, action, capture state and message"
+    )]
+    fn draw_key_bindings(
+        &self,
+        grid: &mut Grid,
+        cols: usize,
+        rows: usize,
         layout: usize,
         action: usize,
         capturing: bool,
         message: Option<&str>,
-    ) -> Vec<String> {
+    ) {
         let profile = self.profile();
-        let (_, rows) = crossterm::terminal::size().unwrap_or((120, 24));
-        let visible = (rows as usize).saturating_sub(6).max(1);
+        let hints = "Up/Down action   Left/Right column   Enter rebind   Esc back";
+        let header = self.header();
+        let shell = paddock::begin(grid, cols, rows, header.as_ref(), hints);
+        let body = shell.body;
+        if body.is_empty() {
+            return;
+        }
+        let layout = layout.min(Layout::ALL.len() - 1);
+        let action = action.min(Action::ALL.len() - 1);
+        let visible = body.h.saturating_sub(4).max(1);
         let start = action.saturating_sub(visible - 1);
         let end = (start + visible).min(Action::ALL.len());
-
-        let mut lines = vec![
-            "  130R - Settings - Key bindings".to_string(),
-            format!(
-                "  Column: {}   Actions {}-{} of {}",
-                Layout::ALL[layout].label(),
-                start + 1,
-                end,
-                Action::ALL.len()
-            ),
-            format!(
-                "  {:<22} {:<11} {:<11} {}",
-                "Action", "Beginner", "Advanced", "Arrow layout"
-            ),
-        ];
+        let column = Layout::ALL[layout].label();
+        let range = format!("Actions {}-{} of {}", start + 1, end, Action::ALL.len());
+        let title = if paddock::is_wide(cols, rows) {
+            format!("130R - Settings - Key bindings · Column: {column} · {range}")
+        } else {
+            format!("Key bindings · Column: {column} · {range}")
+        };
+        let rect = paddock::Rect::new(body.x, body.y, body.w, body.h);
+        let inner = paddock::panel(grid, rect, &title);
+        if inner.is_empty() {
+            return;
+        }
+        let mut y = inner.y;
+        let head = format!(
+            "   {:<21} {:<11} {:<11} {:<11}",
+            "Action", "Beginner", "Advanced", "Arrow layout"
+        );
+        paddock::put_clipped(grid, inner.x, y, inner.w, &head, INK_LABEL, true);
+        y += 1;
         for (index, action_value) in Action::ALL.iter().enumerate().take(end).skip(start) {
-            let marker = if index == action { ">" } else { " " };
+            if y + 1 >= inner.bottom() {
+                break;
+            }
             let mut cells = [String::new(), String::new(), String::new()];
             for (column, layout_value) in Layout::ALL.iter().enumerate() {
                 let bound = profile
@@ -2175,29 +3473,231 @@ impl App {
                     bound
                 };
             }
-            lines.push(format!(
-                " {marker} {:<21} {:<11} {:<11} {:<11}",
+            let row = format!(
+                "{:<21} {:<11} {:<11} {:<11}",
                 action_value.label(),
                 cells[0],
                 cells[1],
                 cells[2]
-            ));
+            );
+            if index == action {
+                paddock::selection_bar(grid, inner.x, y, inner.w, &row);
+            } else {
+                let text = format!("   {row}");
+                paddock::put_clipped(grid, inner.x, y, inner.w, &text, INK_VALUE, false);
+            }
+            y += 1;
         }
+        let status_y = inner.bottom().saturating_sub(1);
         if capturing {
-            lines.push(format!(
-                "  Press a new key for {} ({}). Esc cancels.",
+            let prompt = format!(
+                "Press a new key for {} ({}). Esc cancels.",
                 Action::ALL[action].label(),
                 Layout::ALL[layout].label()
-            ));
-        } else {
-            lines
-                .push("  Up/Down action   Left/Right column   Enter rebind   Esc back".to_string());
+            );
+            paddock::put_clipped(grid, inner.x, status_y, inner.w, &prompt, INK_ACCENT, true);
+        } else if let Some(message) = message {
+            paddock::put_clipped(grid, inner.x, status_y, inner.w, message, INK_GOOD, true);
         }
-        lines.push(match message {
-            Some(message) => format!("  {message}"),
-            None => String::new(),
-        });
-        lines
+    }
+}
+
+/// Which setup screen a `QuickRaceChoices` page belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupKind {
+    QuickRace,
+    GrandPrix,
+}
+
+/// Ink for a team's livery swatch.
+fn team_ink_for(team_index: u8) -> Ink {
+    textmode::team_ink(selected_team(team_index).palette)
+}
+
+/// One-line weather effect shared by pickers, cards and the round intro.
+fn weather_effect(weather: WeatherPreset) -> &'static str {
+    match weather {
+        WeatherPreset::Dry => "Full grip; pick a dry Compound for the start.",
+        WeatherPreset::LightRain => {
+            "Intermediates fitted for every car; less grip and longer braking."
+        }
+        WeatherPreset::HeavyRain => "Wets fitted for every car; least grip and longest braking.",
+    }
+}
+
+/// One-line Compound behaviour for the dry starting Compounds and wet tyres.
+fn compound_effect(compound: Compound) -> &'static str {
+    match compound {
+        Compound::Soft => "Most grip, fastest Tyre wear.",
+        Compound::Medium => "Balanced grip and Tyre wear (default).",
+        Compound::Hard => "Least dry grip, slowest Tyre wear.",
+        Compound::Intermediate => "Fitted in Light rain; more grip than wets, wears faster.",
+        Compound::Wet => "Fitted in Heavy rain; most grip in standing water, wears fastest.",
+    }
+}
+
+/// Scheme description and key summary for info cards.
+fn scheme_keys(preset: Preset) -> (&'static str, &'static str) {
+    match preset {
+        Preset::Beginner => (
+            "Aids on: assisted launch, automatic gearbox, braking and steering help, full racing line.",
+            "Keys: W throttle · S brake · A/D steer · Space Boost · Esc pause.",
+        ),
+        Preset::Advanced => (
+            "Aids off: manual 8-speed gearbox, Active Aero, Overtake Mode, Boost and pit duties.",
+            "Keys: W/S pedals · A/D steer · Q/E gears · Space Boost · X Active Aero · Z Overtake Mode.",
+        ),
+    }
+}
+
+/// One-line description under the highlighted setup row.
+fn setup_description(kind: SetupKind, selected: usize) -> &'static str {
+    match selected {
+        0 => "Pick the circuit for this session.",
+        1 => "Beginner keeps the aids on; Advanced gives the full 2026 controls.",
+        2 => "Short is 3 laps, Standard is 5 laps, Full is the official lap count.",
+        3 => "AI difficulty scales AI base pace and consistency.",
+        4 => "Dry, Light rain or Heavy rain, fixed for the session.",
+        5 => "Starting tyres; wet Weather presets force the Compound.",
+        6 => "Pick a fictional team; teams differ only in name and colour.",
+        7 if kind == SetupKind::QuickRace => "1 is pole, 20 is last on the 20-car grid.",
+        _ => "Left/Right changes the value.",
+    }
+}
+
+/// One-line description under the highlighted Career setup row.
+fn career_row_description(selected: usize) -> &'static str {
+    match selected {
+        0 => "Pick a fictional team; locked for the season.",
+        1 => "Beginner or Advanced; locked for the season.",
+        2 => "Short, Standard or Full official lap count; locked.",
+        3 => "Rookie, Pro, Expert or Legend; locked.",
+        _ => "Dry starting Compound; wet rounds force Intermediate or Wet.",
+    }
+}
+
+/// Career Race distance explanation for the info card.
+fn career_distance_line(distance: RaceDistance) -> &'static str {
+    match distance {
+        RaceDistance::Short => "Short: 3 laps at every round.",
+        RaceDistance::Standard => "Standard: 5 laps at every round.",
+        RaceDistance::Full => {
+            "Full: official laps per circuit (Monza 53, Suzuka 53, Monaco 78, COTA 56, Buddh 60)."
+        }
+    }
+}
+
+/// One-line description under the highlighted Settings row.
+fn settings_description(selected: usize) -> &'static str {
+    match selected {
+        0 => "Change your driver name.",
+        1 => "Rebind keys for every layout.",
+        2 => "Choose the 3D view camera.",
+        3 => "Pick 3D view, Textmode or Auto.",
+        4 => "Choose the 3D view image size.",
+        5 => "Turn sound on or off.",
+        6 => "Set the audio volume.",
+        _ => "Return to the Paddock main menu.",
+    }
+}
+
+/// Right-hand info card for the highlighted Settings row.
+fn settings_card(profile: &Profile, selected: usize, audio_available: bool) -> SideCard<'static> {
+    match selected {
+        0 => SideCard::new(
+            "RENAME",
+            vec![
+                TextLine::new(
+                    "Change the driver name shown on Records, timing screens and Career standings.",
+                ),
+                TextLine::new("Rules: 1-16 printable characters."),
+            ],
+        ),
+        1 => SideCard::new(
+            "KEY BINDINGS",
+            vec![
+                TextLine::new("Rebind every action for the Beginner, Advanced and Arrow layouts."),
+                TextLine::new("Enter captures a new key; Esc cancels; conflicts are refused."),
+            ],
+        ),
+        2 => SideCard::new(
+            format!(
+                "CAMERA · {}",
+                profile.settings.camera.label().to_uppercase()
+            ),
+            vec![
+                TextLine::new(camera_help(profile.settings.camera)),
+                TextLine::new("Enter or Left/Right cycles Chase camera, T-cam and Cockpit camera."),
+            ],
+        ),
+        3 => SideCard::new(
+            format!(
+                "DISPLAY · {}",
+                profile.settings.display_override.label().to_uppercase()
+            ),
+            vec![
+                TextLine::new(
+                    "Auto picks the 3D view when the terminal supports it and Textmode otherwise.",
+                ),
+                TextLine::new(
+                    "Textmode always works; 3D view falls back to Textmode when unavailable.",
+                ),
+            ],
+        ),
+        4 => SideCard::new(
+            format!("RESOLUTION · {}", profile.settings.resolution_tier.label()),
+            vec![
+                TextLine::new("Image size for 3D view frames."),
+                TextLine::new("Textmode scales to the terminal size."),
+            ],
+        ),
+        5 => {
+            let mut lines = vec![TextLine::new(if profile.settings.sound_on {
+                "Sound is On."
+            } else {
+                "Sound is Off."
+            })];
+            lines.push(TextLine::new(if audio_available {
+                "Audio output is available on this machine."
+            } else {
+                "Audio is unavailable on this machine; the game runs silently."
+            }));
+            lines.push(TextLine::new(
+                "Enter or Left/Right switches Sound on or off.",
+            ));
+            SideCard::new("SOUND", lines)
+        }
+        6 => SideCard::new(
+            format!("VOLUME · {}%", profile.settings.volume),
+            vec![
+                TextLine::new("Left/Right lowers or raises Volume in 10% steps (0-100%)."),
+                TextLine::new(
+                    "Volume applies to engine, wind, tyres and radio through the audio output.",
+                ),
+            ],
+        ),
+        _ => SideCard::new(
+            "BACK",
+            vec![
+                TextLine::new("Return to the Paddock main menu."),
+                TextLine::new("Every change is saved in your Player profile at once."),
+            ],
+        ),
+    }
+}
+
+/// Description of each 3D view camera for the Settings card.
+fn camera_help(camera: engine::profile::Camera) -> &'static str {
+    match camera {
+        engine::profile::Camera::Chase => {
+            "Chase camera: the default 3D camera, behind and above the car."
+        }
+        engine::profile::Camera::Tcam => {
+            "T-cam: the 3D camera above the airbox, the broadcast view."
+        }
+        engine::profile::Camera::Cockpit => {
+            "Cockpit camera: the 3D camera at the driver's eye position behind the halo."
+        }
     }
 }
 
@@ -2207,20 +3707,6 @@ fn format_lap_ms(ms: u64) -> String {
 
 fn format_sector_ms(ms: u64) -> String {
     format!("{}.{:03}", ms / 1_000, ms % 1_000)
-}
-
-fn logo() -> Vec<String> {
-    LOGO_LINES.iter().map(|line| (*line).to_string()).collect()
-}
-
-fn draw_lines(lines: &[String]) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    queue!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
-    for line in lines {
-        out.write_all(line.as_bytes())?;
-        out.write_all(b"\r\n")?;
-    }
-    out.flush()
 }
 
 fn run_drive(args: &[String]) -> ExitCode {

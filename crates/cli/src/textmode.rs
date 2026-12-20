@@ -244,12 +244,15 @@ struct Cell {
     ch: char,
     ink: Ink,
     bold: bool,
+    /// Optional background colour; `None` keeps the terminal default.
+    bg: Option<Ink>,
 }
 
 const BLANK: Cell = Cell {
     ch: ' ',
     ink: INK_DEFAULT,
     bold: false,
+    bg: None,
 };
 
 /// Reusable cell grid. Cleared and rewritten each frame; resized only when the
@@ -290,7 +293,25 @@ impl Grid {
 
     pub fn put(&mut self, col: usize, row: usize, ch: char, ink: Ink, bold: bool) {
         if col < self.cols && row < self.rows {
-            self.cells[row * self.cols + col] = Cell { ch, ink, bold };
+            self.cells[row * self.cols + col] = Cell {
+                ch,
+                ink,
+                bold,
+                bg: None,
+            };
+        }
+    }
+
+    /// Writes one cell with a background colour; used by the Paddock selection
+    /// bar and wordmark chip.
+    pub fn put_bg(&mut self, col: usize, row: usize, ch: char, ink: Ink, bg: Ink, bold: bool) {
+        if col < self.cols && row < self.rows {
+            self.cells[row * self.cols + col] = Cell {
+                ch,
+                ink,
+                bold,
+                bg: Some(bg),
+            };
         }
     }
 
@@ -312,7 +333,7 @@ impl Grid {
     pub fn render(&self, mode: ColourMode, out: &mut String) {
         out.clear();
         out.push_str("\x1b[H");
-        let mut current: Option<(Ink, bool)> = None;
+        let mut current: Option<(Ink, bool, Option<Ink>)> = None;
         for row in 0..self.rows {
             if row > 0 {
                 let _ = write!(out, "\x1b[{};1H", row + 1);
@@ -327,7 +348,7 @@ impl Grid {
     /// the image's cell rectangle.
     pub fn render_rows(&self, mode: ColourMode, rows: &[usize], out: &mut String) {
         out.clear();
-        let mut current: Option<(Ink, bool)> = None;
+        let mut current: Option<(Ink, bool, Option<Ink>)> = None;
         for &row in rows {
             if row >= self.rows {
                 continue;
@@ -342,12 +363,12 @@ impl Grid {
         &self,
         row: usize,
         mode: ColourMode,
-        current: &mut Option<(Ink, bool)>,
+        current: &mut Option<(Ink, bool, Option<Ink>)>,
         out: &mut String,
     ) {
         for col in 0..self.cols {
             let cell = self.cells[row * self.cols + col];
-            if *current != Some((cell.ink, cell.bold)) {
+            if *current != Some((cell.ink, cell.bold, cell.bg)) {
                 out.push_str("\x1b[0m");
                 match mode {
                     ColourMode::TrueColor => {
@@ -361,10 +382,20 @@ impl Grid {
                         let _ = write!(out, "\x1b[38;5;{}m", cell.ink.c256);
                     }
                 }
+                if let Some(bg) = cell.bg {
+                    match mode {
+                        ColourMode::TrueColor => {
+                            let _ = write!(out, "\x1b[48;2;{};{};{}m", bg.r, bg.g, bg.b);
+                        }
+                        ColourMode::Ansi256 => {
+                            let _ = write!(out, "\x1b[48;5;{}m", bg.c256);
+                        }
+                    }
+                }
                 if cell.bold {
                     out.push_str("\x1b[1m");
                 }
-                *current = Some((cell.ink, cell.bold));
+                *current = Some((cell.ink, cell.bold, cell.bg));
             }
             out.push(cell.ch);
         }
@@ -430,6 +461,23 @@ impl TrackMap {
     ) -> Self {
         let row_offset = 5usize.min(screen_rows.saturating_sub(1));
         let map_rows = screen_rows.saturating_sub(row_offset + 1).max(1);
+        Self::build(track, cols, map_rows, row_offset, racing_line, weather)
+    }
+
+    /// Builds a small standalone map for a Paddock info card, drawn directly
+    /// into a `cols` × `rows` cell region with no reserved HUD rows.
+    pub fn mini(track: &TrackGeometry, cols: usize, rows: usize, weather: WeatherPreset) -> Self {
+        Self::build(track, cols.max(1), rows.max(1), 0, false, weather)
+    }
+
+    fn build(
+        track: &TrackGeometry,
+        cols: usize,
+        map_rows: usize,
+        row_offset: usize,
+        racing_line: bool,
+        weather: WeatherPreset,
+    ) -> Self {
         let frames = track.samples().frames();
         let mut min_x = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
@@ -553,6 +601,7 @@ impl TrackMap {
                         ch: glyph,
                         ink: INK_RAIN,
                         bold: false,
+                        bg: None,
                     };
                 }
             }
@@ -586,7 +635,12 @@ impl TrackMap {
 
     fn put_base(&mut self, col: usize, row: usize, ch: char, ink: Ink, bold: bool) {
         if col < self.cols && row < self.map_rows {
-            self.base[row * self.cols + col] = Cell { ch, ink, bold };
+            self.base[row * self.cols + col] = Cell {
+                ch,
+                ink,
+                bold,
+                bg: None,
+            };
         }
     }
 
@@ -682,14 +736,26 @@ impl TrackMap {
 
     /// Copies the static map into the frame grid.
     pub fn blit(&self, grid: &mut Grid) {
+        self.blit_at(grid, 0, self.row_offset);
+    }
+
+    /// Copies the static map into the frame grid with its top-left cell at
+    /// (`left`, `top`); used by the Paddock mini map.
+    pub fn blit_at(&self, grid: &mut Grid, left: usize, top: usize) {
         for row in 0..self.map_rows {
-            let screen_row = self.row_offset + row;
+            let screen_row = top + row;
             if screen_row >= grid.rows {
                 break;
             }
-            for col in 0..self.cols.min(grid.cols) {
+            for col in 0..self.cols {
+                let screen_col = left + col;
+                if screen_col >= grid.cols {
+                    break;
+                }
                 let cell = self.base[row * self.cols + col];
-                grid.put(col, screen_row, cell.ch, cell.ink, cell.bold);
+                if cell.ch != ' ' {
+                    grid.put(screen_col, screen_row, cell.ch, cell.ink, cell.bold);
+                }
             }
         }
     }
