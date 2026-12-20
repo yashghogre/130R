@@ -1,0 +1,1125 @@
+//! Procedural Monza scenery generated from the track pack.
+//!
+//! Everything here is static geometry built once per session from the track
+//! pack data: road ribbon with elevation, edge lines, kerbs, run-off, barriers,
+//! pit lane and boxes, start gantry with five lamps, grandstands, pit building,
+//! trees, marshal posts, big screens, trackside boards and the terrain skirt.
+
+use engine::track::{BarrierKind, RunOffSurface, SceneryKind, Side, TrackGeometry, TrackPack};
+
+use super::math::{Mat4, Vec3};
+use super::mesh::{LoftRing, Mesh, SLOT_STATIC};
+
+/// Static scenery vertices use slot 0 (vertex colour).
+const S: f32 = SLOT_STATIC;
+const UP_ONLY: Vec3 = Vec3 {
+    x: 0.0,
+    y: 1.0,
+    z: 0.0,
+};
+
+fn rgb(r: f32, g: f32, b: f32) -> [f32; 3] {
+    [r, g, b]
+}
+
+/// Ground height of the track surface at station `s`, metres.
+pub fn elevation_at(track: &TrackGeometry, s_m: f64) -> f32 {
+    let anchors = &track.pack().elevation_profile.anchors;
+    if anchors.is_empty() {
+        return 0.0;
+    }
+    let length = track.length_m();
+    if length <= 0.0 {
+        return anchors[0].y_m as f32;
+    }
+    let s = s_m.rem_euclid(length);
+    let count = anchors.len();
+    let next = anchors.partition_point(|anchor| anchor.s_m <= s);
+    let (a, b, a_s, b_s) = if next == 0 {
+        (
+            &anchors[count - 1],
+            &anchors[0],
+            anchors[count - 1].s_m - length,
+            anchors[0].s_m,
+        )
+    } else if next >= count {
+        (
+            &anchors[count - 1],
+            &anchors[0],
+            anchors[count - 1].s_m,
+            anchors[0].s_m + length,
+        )
+    } else {
+        (
+            &anchors[next - 1],
+            &anchors[next],
+            anchors[next - 1].s_m,
+            anchors[next].s_m,
+        )
+    };
+    let span = b_s - a_s;
+    let t = if span > 0.0 {
+        ((s - a_s) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (a.y_m + (b.y_m - a.y_m) * t) as f32
+}
+
+/// World point at station `s`, signed lateral offset `d` (positive left) and
+/// height `lift` above the track surface.
+pub fn surface_point(track: &TrackGeometry, s_m: f64, d_m: f64, lift: f32) -> Vec3 {
+    let frame = track.frame(s_m);
+    Vec3::new(
+        (frame.x + frame.left_x * d_m) as f32,
+        elevation_at(track, s_m) + lift,
+        (frame.z + frame.left_z * d_m) as f32,
+    )
+}
+
+fn station_list(start: f64, end: f64, step: f64, length: f64) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut push_range = |from: f64, to: f64| {
+        if to <= from {
+            return;
+        }
+        let count = ((to - from) / step).ceil().max(1.0) as usize;
+        for i in 0..count {
+            out.push(from + (to - from) * i as f64 / count as f64);
+        }
+    };
+    if end >= start {
+        push_range(start, end);
+        out.push(end);
+    } else {
+        push_range(start, length);
+        push_range(0.0, end);
+        out.push(end);
+    }
+    out
+}
+
+/// Deterministic 0..1 hash for render-only placement (not simulation RNG).
+fn hash01(a: u32, b: u32) -> f32 {
+    let mut x = a.wrapping_mul(0x9e37_79b9) ^ b.wrapping_mul(0x85eb_ca6b);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x2c1b_3c6d);
+    x ^= x >> 12;
+    x = x.wrapping_mul(0x297a_2d39);
+    x ^= x >> 15;
+    (x & 0x00ff_ffff) as f32 / 16_777_215.0
+}
+
+fn side_sign(side: Side) -> f64 {
+    match side {
+        Side::Left => 1.0,
+        Side::Right => -1.0,
+    }
+}
+
+fn edge_widths(track: &TrackGeometry, s_m: f64) -> (f64, f64) {
+    track.width_at(s_m)
+}
+
+/// Builds the complete static Monza scenery mesh.
+pub fn build_monza(track: &TrackGeometry) -> Mesh {
+    let mut mesh = Mesh::new();
+    let pack = track.pack();
+    let length = track.length_m();
+    push_road(&mut mesh, track);
+    push_grid_marks(&mut mesh, track, pack);
+    push_kerbs(&mut mesh, track, pack, length);
+    push_runoff(&mut mesh, track, pack, length);
+    push_barriers(&mut mesh, track, pack, length);
+    push_pit_lane(&mut mesh, track, pack);
+    push_start_gantry(&mut mesh, track, pack);
+    push_anchors(&mut mesh, track, pack);
+    push_trees(&mut mesh, track);
+    push_boards(&mut mesh, track, pack, length);
+    push_terrain(&mut mesh, track);
+    mesh
+}
+
+fn push_road(mesh: &mut Mesh, track: &TrackGeometry) {
+    let frames = track.samples().frames();
+    let count = frames.len();
+    let road_a = rgb(0.145, 0.15, 0.16);
+    let road_b = rgb(0.165, 0.17, 0.182);
+    let line = rgb(0.90, 0.90, 0.88);
+    for i in 0..count {
+        let a = &frames[i];
+        let b = &frames[(i + 1) % count];
+        let s0 = a.s_m;
+        let s1 = if i + 1 == count {
+            b.s_m + track.length_m()
+        } else {
+            b.s_m
+        };
+        let (lw0, rw0) = track.width_at(s0);
+        let (lw1, rw1) = track.width_at(s1);
+        let point = |frame: &engine::track::Frame, s: f64, d: f64, lift: f32| -> Vec3 {
+            Vec3::new(
+                (frame.x + frame.left_x * d) as f32,
+                elevation_at(track, s) + lift,
+                (frame.z + frame.left_z * d) as f32,
+            )
+        };
+        let colour = if (i / 6) % 2 == 0 { road_a } else { road_b };
+        let lift = 0.02;
+        mesh.push_quad_facing(
+            point(a, s0, lw0, lift),
+            point(b, s1, lw1, lift),
+            point(b, s1, -rw1, lift),
+            point(a, s0, -rw0, lift),
+            UP_ONLY,
+            colour,
+            S,
+        );
+        // White edge lines just inside both tarmac edges.
+        let line_w = 0.22;
+        let lift_line = 0.034;
+        mesh.push_quad_facing(
+            point(a, s0, lw0, lift_line),
+            point(b, s1, lw1, lift_line),
+            point(b, s1, lw1 - line_w, lift_line),
+            point(a, s0, lw0 - line_w, lift_line),
+            UP_ONLY,
+            line,
+            S,
+        );
+        mesh.push_quad_facing(
+            point(a, s0, -rw0 + line_w, lift_line),
+            point(b, s1, -rw1 + line_w, lift_line),
+            point(b, s1, -rw1, lift_line),
+            point(a, s0, -rw0, lift_line),
+            UP_ONLY,
+            line,
+            S,
+        );
+    }
+
+    // Checkered start/finish band across the road at the start line.
+    let start = track.pack().start_finish.s_m;
+    let s0 = start - 1.2;
+    let s1 = start + 1.2;
+    let (lw, rw) = edge_widths(track, start);
+    let columns = 16usize;
+    for col in 0..columns {
+        let f0 = -rw + (lw + rw) * col as f64 / columns as f64;
+        let f1 = -rw + (lw + rw) * (col + 1) as f64 / columns as f64;
+        for (row, (sa, sb)) in [(s0, start), (start, s1)].into_iter().enumerate() {
+            let colour = if (col + row) % 2 == 0 {
+                rgb(0.95, 0.95, 0.93)
+            } else {
+                rgb(0.04, 0.04, 0.045)
+            };
+            mesh.push_quad_facing(
+                surface_point(track, sa, f0, 0.045),
+                surface_point(track, sb, f0, 0.045),
+                surface_point(track, sb, f1, 0.045),
+                surface_point(track, sa, f1, 0.045),
+                UP_ONLY,
+                colour,
+                S,
+            );
+        }
+    }
+
+    // Thin white sector lines.
+    for sector in &track.pack().sectors {
+        let s = sector.end_s_m;
+        if s <= 0.0 || s >= track.length_m() {
+            continue;
+        }
+        let (lw, rw) = edge_widths(track, s);
+        mesh.push_quad_facing(
+            surface_point(track, s - 0.15, lw, 0.04),
+            surface_point(track, s + 0.15, lw, 0.04),
+            surface_point(track, s + 0.15, -rw, 0.04),
+            surface_point(track, s - 0.15, -rw, 0.04),
+            UP_ONLY,
+            rgb(0.80, 0.86, 0.95),
+            S,
+        );
+    }
+}
+
+fn push_grid_marks(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
+    // White bar at the front of each grid slot.
+    for slot in &pack.grid_slots {
+        let s = slot.s_m + 2.2;
+        let d = slot.lateral_m;
+        let half = 1.25;
+        mesh.push_quad_facing(
+            surface_point(track, s - 0.14, d + half, 0.042),
+            surface_point(track, s + 0.14, d + half, 0.042),
+            surface_point(track, s + 0.14, d - half, 0.042),
+            surface_point(track, s - 0.14, d - half, 0.042),
+            UP_ONLY,
+            rgb(0.92, 0.92, 0.90),
+            S,
+        );
+    }
+}
+
+fn push_kerbs(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack, length: f64) {
+    let red = rgb(0.82, 0.09, 0.07);
+    let white = rgb(0.93, 0.93, 0.91);
+    for kerb in &pack.kerbs {
+        let sign = side_sign(kerb.side);
+        let stations = station_list(kerb.start_s_m, kerb.end_s_m, 1.6, length);
+        for (index, pair) in stations.windows(2).enumerate() {
+            let (sa, sb) = (pair[0], pair[1]);
+            if sb <= sa {
+                continue;
+            }
+            let (lwa, rwa) = edge_widths(track, sa);
+            let (lwb, rwb) = edge_widths(track, sb);
+            let inner_a = sign * if sign > 0.0 { lwa } else { rwa };
+            let inner_b = sign * if sign > 0.0 { lwb } else { rwb };
+            let outer_a = inner_a + sign * kerb.width_m;
+            let outer_b = inner_b + sign * kerb.width_m;
+            let colour = if index % 2 == 0 { red } else { white };
+            mesh.push_quad_facing(
+                surface_point(track, sa, inner_a, 0.05),
+                surface_point(track, sb, inner_b, 0.05),
+                surface_point(track, sb, outer_b, 0.07),
+                surface_point(track, sa, outer_a, 0.07),
+                UP_ONLY,
+                colour,
+                S,
+            );
+        }
+    }
+}
+
+fn push_runoff(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack, length: f64) {
+    for (run_index, run) in pack.run_off.iter().enumerate() {
+        let sign = side_sign(run.side);
+        let colour = match run.surface {
+            RunOffSurface::Asphalt => rgb(0.21, 0.215, 0.225),
+            RunOffSurface::Gravel => rgb(0.62, 0.54, 0.39),
+            RunOffSurface::Grass => rgb(0.13, 0.33, 0.10),
+        };
+        let stations = station_list(run.start_s_m, run.end_s_m, 3.0, length);
+        for (index, pair) in stations.windows(2).enumerate() {
+            let (sa, sb) = (pair[0], pair[1]);
+            if sb <= sa {
+                continue;
+            }
+            let (lwa, rwa) = edge_widths(track, sa);
+            let (lwb, rwb) = edge_widths(track, sb);
+            let edge_a = sign * if sign > 0.0 { lwa } else { rwa };
+            let edge_b = sign * if sign > 0.0 { lwb } else { rwb };
+            let outer_a = edge_a + sign * run.width_m;
+            let outer_b = edge_b + sign * run.width_m;
+            let shade = 0.94 + 0.10 * hash01(run_index as u32, index as u32);
+            let shaded = rgb(colour[0] * shade, colour[1] * shade, colour[2] * shade);
+            mesh.push_quad_facing(
+                surface_point(track, sa, edge_a, 0.012),
+                surface_point(track, sb, edge_b, 0.012),
+                surface_point(track, sb, outer_b, 0.012),
+                surface_point(track, sa, outer_a, 0.012),
+                UP_ONLY,
+                shaded,
+                S,
+            );
+        }
+    }
+}
+
+fn push_barriers(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack, length: f64) {
+    for (barrier_index, barrier) in pack.barriers.iter().enumerate() {
+        let sign = side_sign(barrier.side);
+        let (colour, height, thickness) = match barrier.kind {
+            BarrierKind::PitWall => (rgb(0.88, 0.89, 0.91), 1.1, 0.22),
+            BarrierKind::ConcreteWall => (rgb(0.70, 0.72, 0.76), 1.15, 0.30),
+            BarrierKind::Guardrail => (rgb(0.58, 0.62, 0.68), 0.85, 0.10),
+            BarrierKind::TyreBarrier => (rgb(0.72, 0.16, 0.12), 0.95, 0.75),
+        };
+        let stations = station_list(barrier.start_s_m, barrier.end_s_m, 3.0, length);
+        for (index, pair) in stations.windows(2).enumerate() {
+            let (sa, sb) = (pair[0], pair[1]);
+            if sb <= sa {
+                continue;
+            }
+            let d = sign * barrier.offset_m;
+            let base_a = surface_point(track, sa, d, 0.0);
+            let base_b = surface_point(track, sb, d, 0.0);
+            let top_a = base_a + Vec3::new(0.0, height, 0.0);
+            let top_b = base_b + Vec3::new(0.0, height, 0.0);
+            let frame = track.frame(0.5 * (sa + sb));
+            let left = Vec3::new(frame.left_x as f32, 0.0, frame.left_z as f32);
+            let toward_track = left * (-sign as f32);
+            let thickness_colour = match barrier.kind {
+                BarrierKind::TyreBarrier => {
+                    if (index + barrier_index) % 2 == 0 {
+                        colour
+                    } else {
+                        rgb(0.86, 0.85, 0.82)
+                    }
+                }
+                BarrierKind::Guardrail => {
+                    if index % 2 == 0 {
+                        colour
+                    } else {
+                        rgb(0.50, 0.54, 0.60)
+                    }
+                }
+                _ => colour,
+            };
+            // Inner face (facing the track), outer face and top cap.
+            mesh.push_quad_facing(
+                base_a,
+                base_b,
+                top_b,
+                top_a,
+                toward_track,
+                thickness_colour,
+                S,
+            );
+            mesh.push_quad_facing(base_a, base_b, top_b, top_a, toward_track * -1.0, colour, S);
+            let half = toward_track * (thickness * 0.5);
+            mesh.push_quad_facing(
+                base_a + half + Vec3::new(0.0, height, 0.0),
+                base_b + half + Vec3::new(0.0, height, 0.0),
+                base_b - half + Vec3::new(0.0, height, 0.0),
+                base_a - half + Vec3::new(0.0, height, 0.0),
+                UP_ONLY,
+                rgb(0.78, 0.80, 0.84),
+                S,
+            );
+            // A coloured sponsor band on every few pit-wall segments.
+            if barrier.kind == BarrierKind::PitWall && index % 5 == 2 {
+                let band = match (index / 5) % 4 {
+                    0 => rgb(0.85, 0.12, 0.10),
+                    1 => rgb(0.08, 0.25, 0.62),
+                    2 => rgb(0.95, 0.78, 0.10),
+                    _ => rgb(0.08, 0.55, 0.30),
+                };
+                let lift = Vec3::new(0.0, 0.20, 0.0);
+                let inset = toward_track * 0.012;
+                mesh.push_quad_facing(
+                    base_a + lift + inset,
+                    base_b + lift + inset,
+                    base_b + lift + inset + Vec3::new(0.0, 0.42, 0.0),
+                    base_a + lift + inset + Vec3::new(0.0, 0.42, 0.0),
+                    toward_track,
+                    band,
+                    S,
+                );
+            }
+        }
+    }
+}
+
+fn push_pit_lane(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
+    let path = &pack.pit_lane.path;
+    if path.len() < 2 {
+        return;
+    }
+    let half_width = 5.6f32;
+    let asphalt = rgb(0.135, 0.14, 0.152);
+    let line = rgb(0.85, 0.85, 0.83);
+    let mut centers: Vec<(Vec3, Vec3)> = Vec::with_capacity(path.len());
+    for i in 0..path.len() {
+        let prev = path[(i + path.len() - 1) % path.len()];
+        let next = path[(i + 1) % path.len()];
+        let dx = (next[0] - prev[0]) as f32;
+        let dz = (next[1] - prev[1]) as f32;
+        let len = (dx * dx + dz * dz).sqrt().max(1e-6);
+        let tangent = Vec3::new(dx / len, 0.0, dz / len);
+        let left = Vec3::new(-tangent.z, 0.0, tangent.x);
+        let point = track.project(path[i][0], path[i][1]);
+        let lift = if track.is_on_track(point.s, point.d) {
+            0.03
+        } else {
+            0.025
+        };
+        centers.push((
+            Vec3::new(
+                path[i][0] as f32,
+                elevation_at(track, point.s) + lift,
+                path[i][1] as f32,
+            ),
+            left,
+        ));
+    }
+    for i in 0..centers.len() {
+        let (a, left_a) = centers[i];
+        let (b, left_b) = centers[(i + 1) % centers.len()];
+        mesh.push_quad_facing(
+            a + left_a * half_width,
+            b + left_b * half_width,
+            b - left_b * half_width,
+            a - left_a * half_width,
+            UP_ONLY,
+            asphalt,
+            S,
+        );
+        for sign in [1.0f32, -1.0] {
+            let edge = left_a * (sign * (half_width - 0.15));
+            let edge_b = left_b * (sign * (half_width - 0.15));
+            mesh.push_quad_facing(
+                a + left_a * (sign * half_width),
+                b + left_b * (sign * half_width),
+                b + edge_b,
+                a + edge,
+                UP_ONLY,
+                line,
+                S,
+            );
+        }
+    }
+    // Painted pit boxes: pale rectangle with a bright front line.
+    for (index, box_slot) in pack.pit_lane.boxes.iter().enumerate() {
+        let frame = track.frame(box_slot.s_m);
+        let forward = Vec3::new(frame.tangent_x as f32, 0.0, frame.tangent_z as f32);
+        let left = Vec3::new(frame.left_x as f32, 0.0, frame.left_z as f32);
+        let origin = Vec3::new(
+            box_slot.x as f32,
+            elevation_at(track, box_slot.s_m) + 0.036,
+            box_slot.z as f32,
+        );
+        let right = forward * -1.0;
+        let model = Mat4::from_basis(right, Vec3::UP, left, origin);
+        let colour = if index % 2 == 0 {
+            rgb(0.82, 0.82, 0.80)
+        } else {
+            rgb(0.95, 0.78, 0.12)
+        };
+        // Box outline style rectangle (flat) plus a bright bar at the front.
+        mesh.push_box_transformed(
+            &model.mul(&Mat4::scaling(Vec3::new(3.0, 0.012, 2.4))),
+            rgb(0.24, 0.25, 0.27),
+            S,
+        );
+        mesh.push_box_transformed(
+            &model
+                .mul(&Mat4::translation(Vec3::new(0.0, 0.01, 1.0)))
+                .mul(&Mat4::scaling(Vec3::new(3.0, 0.012, 0.3))),
+            colour,
+            S,
+        );
+        mesh.push_box_transformed(
+            &model
+                .mul(&Mat4::translation(Vec3::new(-1.35, 0.01, 0.0)))
+                .mul(&Mat4::scaling(Vec3::new(0.25, 0.012, 2.4))),
+            colour,
+            S,
+        );
+        mesh.push_box_transformed(
+            &model
+                .mul(&Mat4::translation(Vec3::new(1.35, 0.01, 0.0)))
+                .mul(&Mat4::scaling(Vec3::new(0.25, 0.012, 2.4))),
+            colour,
+            S,
+        );
+    }
+}
+
+fn push_start_gantry(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
+    let s = pack.start_finish.s_m;
+    let frame = track.frame(s);
+    let (lw, rw) = edge_widths(track, s);
+    let forward = Vec3::new(frame.tangent_x as f32, 0.0, frame.tangent_z as f32);
+    let left = Vec3::new(frame.left_x as f32, 0.0, frame.left_z as f32);
+    let base_y = elevation_at(track, s);
+    let center = Vec3::new(frame.x as f32, base_y, frame.z as f32);
+    let steel = rgb(0.32, 0.35, 0.40);
+    let pillar_offset = (lw.max(rw) + 1.3) as f32;
+    for sign in [-1.0f32, 1.0] {
+        let p = center + left * (sign * pillar_offset);
+        mesh.push_beam(p, p + Vec3::new(0.0, 6.6, 0.0), 0.22, steel, S);
+        // Lattice brace.
+        mesh.push_beam(
+            p + Vec3::new(0.0, 1.2, 0.0),
+            p + forward * 1.1 + Vec3::new(0.0, 2.6, 0.0),
+            0.07,
+            steel,
+            S,
+        );
+    }
+    // Top truss and banner panel.
+    let top = center + Vec3::new(0.0, 6.5, 0.0);
+    let span = pillar_offset + 0.5;
+    let across = left * (span * 2.0);
+    mesh.push_beam(top - across * 0.5, top + across * 0.5, 0.26, steel, S);
+    mesh.push_beam(
+        top + Vec3::new(0.0, 0.75, 0.0) - across * 0.5,
+        top + Vec3::new(0.0, 0.75, 0.0) + across * 0.5,
+        0.12,
+        steel,
+        S,
+    );
+    for i in 0..8 {
+        let t = -0.5 + i as f32 / 7.0;
+        let a = top + across * t;
+        mesh.push_beam(a, a + Vec3::new(0.0, 0.75, 0.0), 0.06, steel, S);
+    }
+    let banner_center = top + Vec3::new(0.0, 0.38, 0.0);
+    mesh.push_box_transformed(
+        &Mat4::from_basis(
+            left * -(span * 2.0 - 0.4),
+            Vec3::new(0.0, 0.62, 0.0),
+            forward * 0.12,
+            banner_center,
+        ),
+        rgb(0.07, 0.11, 0.30),
+        S,
+    );
+    // Five red start lamps hanging under the truss, evenly spaced across.
+    let housing = rgb(0.16, 0.17, 0.19);
+    for i in 0..5 {
+        let t = (i as f32 - 2.0) * 0.42;
+        let lamp_center = center + left * t + Vec3::new(0.0, 5.65, 0.0) - forward * 0.12;
+        mesh.push_box(lamp_center, Vec3::new(0.24, 0.34, 0.12), housing, S);
+        // Two lens faces (toward approaching cars and behind) in bright red.
+        for dir in [-1.0f32, 1.0] {
+            let face = lamp_center + forward * (dir * 0.125);
+            let n = forward * dir;
+            let u = left * 0.16;
+            let v = Vec3::new(0.0, 0.24, 0.0);
+            let red = rgb(1.0, 0.07, 0.04);
+            mesh.push_quad_facing(
+                face - u - v,
+                face + u - v,
+                face + u + v,
+                face - u + v,
+                n,
+                red,
+                S,
+            );
+        }
+    }
+}
+
+/// Local frame for a scenery anchor: origin at the anchor, +x along the track
+/// (flipped on the right side so the frame stays right-handed), +z away from
+/// the track, +y up.
+fn anchor_frame(track: &TrackGeometry, s_m: f64, lateral_m: f64) -> Mat4 {
+    let frame = track.frame(s_m);
+    let tangent = Vec3::new(frame.tangent_x as f32, 0.0, frame.tangent_z as f32);
+    let left = Vec3::new(frame.left_x as f32, 0.0, frame.left_z as f32);
+    let sign = if lateral_m >= 0.0 { 1.0 } else { -1.0 };
+    let along = tangent * sign;
+    let away = left * sign;
+    let origin = surface_point(track, s_m, lateral_m, 0.0);
+    Mat4::from_basis(along, Vec3::UP, away, origin)
+}
+
+fn push_anchors(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
+    for (index, anchor) in pack.scenery_anchors.iter().enumerate() {
+        let frame = anchor_frame(track, anchor.s_m, anchor.lateral_m);
+        match anchor.kind {
+            SceneryKind::Grandstand => push_grandstand(mesh, &frame, index),
+            SceneryKind::PitBuilding => push_pit_building(mesh, &frame, pack.pit_lane.boxes.len()),
+            SceneryKind::StartGantry => {} // built separately across the track
+            SceneryKind::TreeCluster => push_tree_cluster(mesh, &frame, index),
+            SceneryKind::MarshalPost => push_marshal_post(mesh, &frame, index),
+            SceneryKind::BigScreen => push_big_screen(mesh, &frame),
+        }
+    }
+}
+
+fn push_grandstand(mesh: &mut Mesh, frame: &Mat4, index: usize) {
+    let width = 30.0f32;
+    let depth = 13.0f32;
+    let concrete = rgb(0.62, 0.63, 0.65);
+    let crowd: [[f32; 3]; 8] = [
+        rgb(0.86, 0.20, 0.18),
+        rgb(0.95, 0.82, 0.20),
+        rgb(0.20, 0.45, 0.82),
+        rgb(0.92, 0.92, 0.90),
+        rgb(0.15, 0.62, 0.34),
+        rgb(0.90, 0.45, 0.15),
+        rgb(0.55, 0.30, 0.72),
+        rgb(0.12, 0.55, 0.65),
+    ];
+    let roof_colours = [
+        rgb(0.88, 0.10, 0.09),
+        rgb(0.10, 0.22, 0.55),
+        rgb(0.93, 0.93, 0.92),
+        rgb(0.08, 0.42, 0.24),
+    ];
+    let tiers = 6usize;
+    // Back wall and stepped seating rows rising away from the track.
+    mesh.push_box_transformed(
+        &frame
+            .mul(&Mat4::translation(Vec3::new(0.0, 4.2, depth + 0.4)))
+            .mul(&Mat4::scaling(Vec3::new(width + 1.0, 8.4, 0.8))),
+        concrete,
+        S,
+    );
+    for tier in 0..tiers {
+        let z = 1.2 + tier as f32 * 2.0;
+        let y = 0.9 + tier as f32 * 1.08;
+        // Riser.
+        mesh.push_box_transformed(
+            &frame
+                .mul(&Mat4::translation(Vec3::new(0.0, y - 0.6, z - 0.55)))
+                .mul(&Mat4::scaling(Vec3::new(width, 1.3, 1.6))),
+            concrete,
+            S,
+        );
+        // Seat row and two bands of spectators in varied colours.
+        mesh.push_box_transformed(
+            &frame
+                .mul(&Mat4::translation(Vec3::new(0.0, y + 0.08, z)))
+                .mul(&Mat4::scaling(Vec3::new(width - 1.0, 0.14, 0.9))),
+            rgb(0.30, 0.32, 0.36),
+            S,
+        );
+        let blocks = 12usize;
+        for block in 0..blocks {
+            let x = -width * 0.46 + block as f32 * (width * 0.92 / blocks as f32) + 0.6;
+            let shade = hash01(index as u32 * 31 + tier as u32, block as u32);
+            let colour = crowd[((shade * 7.99) as usize) % crowd.len()];
+            if hash01(index as u32 + 7, tier as u32 * 17 + block as u32) > 0.22 {
+                mesh.push_box_transformed(
+                    &frame
+                        .mul(&Mat4::translation(Vec3::new(x, y + 0.28, z + 0.05)))
+                        .mul(&Mat4::scaling(Vec3::new(1.55, 0.36, 0.55))),
+                    colour,
+                    S,
+                );
+            }
+        }
+    }
+    // Front barrier wall and cantilever roof with pillars.
+    mesh.push_box_transformed(
+        &frame
+            .mul(&Mat4::translation(Vec3::new(0.0, 0.55, 0.2)))
+            .mul(&Mat4::scaling(Vec3::new(width + 0.8, 1.1, 0.35))),
+        rgb(0.80, 0.82, 0.86),
+        S,
+    );
+    let roof = roof_colours[index % roof_colours.len()];
+    mesh.push_box_transformed(
+        &frame
+            .mul(&Mat4::translation(Vec3::new(0.0, 9.2, depth * 0.5 + 0.5)))
+            .mul(&Mat4::scaling(Vec3::new(width + 2.0, 0.35, depth + 2.5))),
+        roof,
+        S,
+    );
+    mesh.push_box_transformed(
+        &frame
+            .mul(&Mat4::translation(Vec3::new(0.0, 8.85, 0.9)))
+            .mul(&Mat4::scaling(Vec3::new(width + 2.0, 0.45, 0.3))),
+        rgb(0.20, 0.22, 0.26),
+        S,
+    );
+    for x in [-width * 0.5, -width * 0.17, width * 0.17, width * 0.5] {
+        mesh.push_box_transformed(
+            &frame
+                .mul(&Mat4::translation(Vec3::new(x, 4.6, depth + 0.3)))
+                .mul(&Mat4::scaling(Vec3::new(0.35, 9.2, 0.35))),
+            rgb(0.34, 0.36, 0.40),
+            S,
+        );
+    }
+}
+
+fn push_pit_building(mesh: &mut Mesh, frame: &Mat4, boxes: usize) {
+    let length = 190.0f32;
+    let depth = 14.0f32;
+    let white = rgb(0.90, 0.91, 0.93);
+    // Main body, set back from the pit lane.
+    mesh.push_box_transformed(
+        &frame
+            .mul(&Mat4::translation(Vec3::new(0.0, 4.0, depth * 0.5 + 1.0)))
+            .mul(&Mat4::scaling(Vec3::new(length, 6.0, depth))),
+        white,
+        S,
+    );
+    // Roof slab and fascia band.
+    mesh.push_box_transformed(
+        &frame
+            .mul(&Mat4::translation(Vec3::new(0.0, 7.25, depth * 0.5 + 0.4)))
+            .mul(&Mat4::scaling(Vec3::new(length + 4.0, 0.42, depth + 2.2))),
+        rgb(0.76, 0.78, 0.82),
+        S,
+    );
+    mesh.push_box_transformed(
+        &frame
+            .mul(&Mat4::translation(Vec3::new(0.0, 6.1, 1.0)))
+            .mul(&Mat4::scaling(Vec3::new(length + 0.5, 0.85, 0.35))),
+        rgb(0.80, 0.10, 0.09),
+        S,
+    );
+    // Lower floor above the pit lane.
+    mesh.push_box_transformed(
+        &frame
+            .mul(&Mat4::translation(Vec3::new(0.0, 0.45, depth * 0.5 + 1.0)))
+            .mul(&Mat4::scaling(Vec3::new(length, 0.9, depth))),
+        rgb(0.55, 0.57, 0.61),
+        S,
+    );
+    // Garage doors, one per pit box, facing the track.
+    let bays = boxes.max(1);
+    let span = length - 10.0;
+    for bay in 0..bays {
+        let x = -span * 0.5 + span * (bay as f32 + 0.5) / bays as f32;
+        let door = if bay % 2 == 0 {
+            rgb(0.08, 0.10, 0.16)
+        } else {
+            rgb(0.12, 0.13, 0.18)
+        };
+        mesh.push_box_transformed(
+            &frame
+                .mul(&Mat4::translation(Vec3::new(x, 2.6, 0.92)))
+                .mul(&Mat4::scaling(Vec3::new(
+                    span / bays as f32 - 1.4,
+                    3.4,
+                    0.22,
+                ))),
+            door,
+            S,
+        );
+        let team_band = match bay % 5 {
+            0 => rgb(0.86, 0.10, 0.09),
+            1 => rgb(0.08, 0.28, 0.66),
+            2 => rgb(0.95, 0.72, 0.10),
+            3 => rgb(0.10, 0.55, 0.32),
+            _ => rgb(0.36, 0.20, 0.62),
+        };
+        mesh.push_box_transformed(
+            &frame
+                .mul(&Mat4::translation(Vec3::new(x, 4.75, 0.9)))
+                .mul(&Mat4::scaling(Vec3::new(
+                    span / bays as f32 - 1.6,
+                    0.55,
+                    0.28,
+                ))),
+            team_band,
+            S,
+        );
+    }
+}
+
+fn push_conifer(mesh: &mut Mesh, base: Vec3, height: f32, radius: f32, shade: f32) {
+    let trunk = rgb(0.30, 0.21, 0.13);
+    let mut trunk_mesh = Mesh::new();
+    trunk_mesh.push_box(
+        Vec3::new(0.0, height * 0.12, 0.0),
+        Vec3::new(0.22, height * 0.12, 0.22),
+        trunk,
+        S,
+    );
+    mesh.append_transformed(&trunk_mesh, &Mat4::translation(base));
+    let leaf = rgb(
+        0.07 + 0.05 * shade,
+        0.26 + 0.08 * shade,
+        0.09 + 0.03 * shade,
+    );
+    let rings = [
+        LoftRing::new(0.0, 0.0, 0.0, radius, radius).chamfer(0.95),
+        LoftRing::new(height * 0.32, 0.0, 0.0, radius * 0.85, radius * 0.85).chamfer(0.95),
+        LoftRing::new(height * 0.60, 0.0, 0.0, radius * 0.52, radius * 0.52).chamfer(0.95),
+        LoftRing::new(height * 0.92, 0.0, 0.0, 0.03, 0.03).chamfer(0.9),
+    ];
+    let mut foliage = Mesh::new();
+    foliage.push_loft(&rings, leaf, S);
+    // Loft runs along +z; rotate so the tip points up, then lift onto the trunk.
+    let model = Mat4::translation(base + Vec3::new(0.0, height * 0.22, 0.0))
+        .mul(&Mat4::rotation_x(-std::f32::consts::FRAC_PI_2));
+    mesh.append_transformed(&foliage, &model);
+}
+
+fn push_tree_cluster(mesh: &mut Mesh, frame: &Mat4, index: usize) {
+    let count = 9usize;
+    for i in 0..count {
+        let h1 = hash01(index as u32 * 13 + i as u32, 11);
+        let h2 = hash01(index as u32 * 13 + i as u32, 29);
+        let h3 = hash01(index as u32 * 13 + i as u32, 47);
+        let local = Vec3::new((h1 - 0.5) * 34.0, 0.0, 4.0 + h2 * 24.0);
+        let base = frame.transform_point(local);
+        push_conifer(mesh, base, 7.0 + h3 * 6.0, 1.9 + h1 * 0.9, h2);
+    }
+}
+
+fn push_marshal_post(mesh: &mut Mesh, frame: &Mat4, index: usize) {
+    let orange = rgb(0.96, 0.48, 0.08);
+    mesh.push_box_transformed(
+        &frame
+            .mul(&Mat4::translation(Vec3::new(0.0, 1.1, 0.0)))
+            .mul(&Mat4::scaling(Vec3::new(2.4, 2.2, 2.0))),
+        rgb(0.90, 0.90, 0.86),
+        S,
+    );
+    mesh.push_box_transformed(
+        &frame
+            .mul(&Mat4::translation(Vec3::new(0.0, 2.45, 0.0)))
+            .mul(&Mat4::scaling(Vec3::new(3.0, 0.22, 2.6))),
+        orange,
+        S,
+    );
+    mesh.push_box_transformed(
+        &frame
+            .mul(&Mat4::translation(Vec3::new(0.0, 1.6, -1.02)))
+            .mul(&Mat4::scaling(Vec3::new(0.6, 0.9, 0.12))),
+        orange,
+        S,
+    );
+    // Flag pole with a yellow flag.
+    let pole_colour = rgb(0.85, 0.86, 0.88);
+    let pole = frame.transform_point(Vec3::new(1.7, 0.0, 0.6));
+    mesh.push_beam(pole, pole + Vec3::new(0.0, 5.0, 0.0), 0.05, pole_colour, S);
+    let flag = frame.transform_point(Vec3::new(1.85, 4.3, 0.6));
+    mesh.push_box(flag, Vec3::new(0.5, 0.32, 0.03), rgb(0.98, 0.85, 0.10), S);
+    let _ = index;
+}
+
+fn push_big_screen(mesh: &mut Mesh, frame: &Mat4) {
+    let dark = rgb(0.10, 0.11, 0.13);
+    for x in [-2.6f32, 2.6] {
+        mesh.push_box_transformed(
+            &frame
+                .mul(&Mat4::translation(Vec3::new(x, 2.4, 0.0)))
+                .mul(&Mat4::scaling(Vec3::new(0.32, 4.8, 0.32))),
+            dark,
+            S,
+        );
+    }
+    mesh.push_box_transformed(
+        &frame
+            .mul(&Mat4::translation(Vec3::new(0.0, 6.0, 0.0)))
+            .mul(&Mat4::scaling(Vec3::new(8.4, 4.8, 0.45))),
+        dark,
+        S,
+    );
+    // Abstract race graphic on both faces: bright bands on a dark screen.
+    for dir in [-1.0f32, 1.0] {
+        let z = dir * 0.24;
+        let outward = frame.transform_vector(Vec3::new(0.0, 0.0, dir));
+        let panel = |x0: f32, x1: f32, y0: f32, y1: f32, colour: [f32; 3]| {
+            (
+                frame.transform_point(Vec3::new(x0, y0, z)),
+                frame.transform_point(Vec3::new(x1, y0, z)),
+                frame.transform_point(Vec3::new(x1, y1, z)),
+                frame.transform_point(Vec3::new(x0, y1, z)),
+                outward,
+                colour,
+            )
+        };
+        let bands = [
+            panel(-3.7, 3.7, 4.0, 8.0, rgb(0.06, 0.16, 0.42)),
+            panel(-3.5, 1.0, 5.6, 6.6, rgb(0.95, 0.22, 0.18)),
+            panel(-3.5, 2.2, 6.9, 7.4, rgb(0.95, 0.85, 0.25)),
+            panel(1.6, 3.5, 4.5, 5.3, rgb(0.25, 0.78, 0.92)),
+            panel(-3.5, 3.4, 4.15, 4.45, rgb(0.85, 0.87, 0.90)),
+        ];
+        for (a, b, c, d, normal, colour) in bands {
+            mesh.push_quad_facing(a, b, c, d, normal, colour, S);
+        }
+    }
+}
+
+fn push_boards(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack, length: f64) {
+    let colours = [
+        rgb(0.88, 0.12, 0.10),
+        rgb(0.95, 0.78, 0.10),
+        rgb(0.10, 0.30, 0.68),
+        rgb(0.10, 0.58, 0.32),
+        rgb(0.92, 0.92, 0.90),
+        rgb(0.90, 0.45, 0.10),
+    ];
+    for (i, barrier) in pack.barriers.iter().enumerate() {
+        let sign = side_sign(barrier.side);
+        let span = if barrier.end_s_m >= barrier.start_s_m {
+            barrier.end_s_m - barrier.start_s_m
+        } else {
+            barrier.end_s_m + length - barrier.start_s_m
+        };
+        let count = (span / 34.0).floor() as usize;
+        for k in 0..count {
+            let s = (barrier.start_s_m + 9.0 + k as f64 * 34.0).rem_euclid(length);
+            let frame = track.frame(s);
+            let d = sign * (barrier.offset_m + 0.9);
+            let forward = Vec3::new(frame.tangent_x as f32, 0.0, frame.tangent_z as f32);
+            let left = Vec3::new(frame.left_x as f32, 0.0, frame.left_z as f32);
+            let origin = surface_point(track, s, d, 1.15);
+            // Board face toward the track, long side along the track.
+            let model =
+                Mat4::from_basis(forward * 3.4, Vec3::new(0.0, 1.0, 0.0), left * 0.16, origin);
+            let colour = colours[(i * 3 + k) % colours.len()];
+            mesh.push_box_transformed(&model, colour, S);
+            // White stripe on the board, slightly toward the track.
+            let stripe_origin = origin + left * (-sign as f32 * 0.10) + Vec3::new(0.0, 0.05, 0.0);
+            let stripe = Mat4::from_basis(
+                forward * 2.2,
+                Vec3::new(0.0, 0.26, 0.0),
+                left * 0.02,
+                stripe_origin,
+            );
+            mesh.push_box_transformed(&stripe, rgb(0.96, 0.96, 0.94), S);
+            let _ = hash01(i as u32, k as u32);
+        }
+    }
+}
+
+fn terrain_height(track: &TrackGeometry, x: f64, z: f64, s: f64, d: f64) -> f32 {
+    let base = elevation_at(track, s) as f64;
+    let dist = d.abs();
+    let rolling = ((x * 0.0041).sin() * 0.6
+        + (z * 0.0037).cos() * 0.5
+        + (x * 0.011 + z * 0.007).sin() * 0.25)
+        * 3.2
+        * smoothstep(38.0, 150.0, dist);
+    let hills = smoothstep(180.0, 1300.0, dist)
+        * (14.0 + 10.0 * (x * 0.0019 + z * 0.0023).sin() + 6.0 * (x * 0.0041 - z * 0.0033).cos());
+    let offset = -0.35 - 0.25 * smoothstep(0.0, 30.0, dist);
+    (base + offset + rolling + hills) as f32
+}
+
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn push_terrain(mesh: &mut Mesh, track: &TrackGeometry) {
+    let frames = track.samples().frames();
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_z, mut max_z) = (f64::INFINITY, f64::NEG_INFINITY);
+    for frame in frames {
+        min_x = min_x.min(frame.x);
+        max_x = max_x.max(frame.x);
+        min_z = min_z.min(frame.z);
+        max_z = max_z.max(frame.z);
+    }
+    let margin = 1400.0;
+    min_x -= margin;
+    max_x += margin;
+    min_z -= margin;
+    max_z += margin;
+    let cells = 96usize;
+    let step_x = (max_x - min_x) / cells as f64;
+    let step_z = (max_z - min_z) / cells as f64;
+    let side = cells + 1;
+    let mut heights = vec![0.0f32; side * side];
+    for iz in 0..side {
+        for ix in 0..side {
+            let x = min_x + ix as f64 * step_x;
+            let z = min_z + iz as f64 * step_z;
+            let point = track.project(x, z);
+            heights[iz * side + ix] = terrain_height(track, x, z, point.s, point.d);
+        }
+    }
+    for iz in 0..cells {
+        for ix in 0..cells {
+            let x0 = (min_x + ix as f64 * step_x) as f32;
+            let x1 = (min_x + (ix + 1) as f64 * step_x) as f32;
+            let z0 = (min_z + iz as f64 * step_z) as f32;
+            let z1 = (min_z + (iz + 1) as f64 * step_z) as f32;
+            let h00 = heights[iz * side + ix];
+            let h10 = heights[iz * side + ix + 1];
+            let h11 = heights[(iz + 1) * side + ix + 1];
+            let h01 = heights[(iz + 1) * side + ix];
+            let shade = 0.86 + 0.28 * hash01(ix as u32 * 7 + 3, iz as u32 * 13 + 5);
+            let colour = rgb(0.115 * shade, 0.30 * shade, 0.085 * shade);
+            mesh.push_quad_facing(
+                Vec3::new(x0, h00, z0),
+                Vec3::new(x0, h01, z1),
+                Vec3::new(x1, h11, z1),
+                Vec3::new(x1, h10, z0),
+                UP_ONLY,
+                colour,
+                S,
+            );
+        }
+    }
+}
+
+fn push_trees(mesh: &mut Mesh, track: &TrackGeometry) {
+    let length = track.length_m() as f32;
+    // Deterministic scatter of park trees beyond the barriers, rejected when a
+    // candidate sits on or near any part of the circuit.
+    let mut planted = 0usize;
+    for i in 0..420u32 {
+        let s = hash01(i, 101) * length;
+        let side = if hash01(i, 202) > 0.5 { 1.0f32 } else { -1.0 };
+        let lateral = 26.0 + hash01(i, 303) * 62.0;
+        let frame = track.frame(s as f64);
+        let x = frame.x + frame.left_x * (side * lateral) as f64;
+        let z = frame.z + frame.left_z * (side * lateral) as f64;
+        let projected = track.project(x, z);
+        if projected.d.abs() < 24.0 {
+            continue;
+        }
+        let base = Vec3::new(x as f32, elevation_at(track, projected.s) - 0.3, z as f32);
+        let height = 6.5 + hash01(i, 404) * 6.5;
+        let radius = 1.7 + hash01(i, 505) * 1.0;
+        push_conifer(mesh, base, height, radius, hash01(i, 606));
+        planted += 1;
+    }
+    debug_assert!(planted > 150, "expected a park of trees, planted {planted}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_monza, elevation_at, hash01, station_list};
+    use engine::track::{TrackGeometry, TrackPack};
+
+    fn monza() -> TrackGeometry {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/tracks/monza.json");
+        let pack = TrackPack::load(std::path::Path::new(path)).expect("Monza pack loads");
+        TrackGeometry::new(pack)
+    }
+
+    #[test]
+    fn monza_scenery_builds_within_the_triangle_budget() {
+        let track = monza();
+        let mesh = build_monza(&track);
+        let triangles = mesh.triangle_count();
+        assert!(
+            triangles > 20_000 && triangles < 140_000,
+            "unexpected scenery triangle count {triangles}"
+        );
+        assert!(
+            mesh.vertices
+                .iter()
+                .all(|v| v.pos.iter().all(|c| c.is_finite()))
+        );
+        assert!(
+            mesh.vertices
+                .iter()
+                .all(|v| v.normal.iter().all(|c| c.is_finite()))
+        );
+    }
+
+    #[test]
+    fn elevation_follows_the_track_pack_profile_and_wraps() {
+        let track = monza();
+        let start = elevation_at(&track, 0.0);
+        let top = elevation_at(&track, 1475.0);
+        let low = elevation_at(&track, 4200.0);
+        assert!((start - 4.0).abs() < 0.05, "start elevation {start}");
+        assert!((top - 12.8).abs() < 0.1, "hilltop elevation {top}");
+        assert!((low - 0.0).abs() < 0.1, "low point elevation {low}");
+        let wrapped = elevation_at(&track, track.length_m() + 1475.0);
+        assert!((wrapped - top).abs() < 0.05);
+    }
+
+    #[test]
+    fn station_lists_cover_wrapping_intervals() {
+        let list = station_list(5700.0, 100.0, 3.0, 5796.94);
+        assert_eq!(list.first().copied(), Some(5700.0));
+        assert_eq!(list.last().copied(), Some(100.0));
+        assert!(list.contains(&0.0));
+        assert!(list.iter().all(|&s| (0.0..=5796.94).contains(&s)));
+        // Strictly increasing except for the single wrap back to 0.
+        let wraps = list.windows(2).filter(|w| w[1] < w[0]).count();
+        assert_eq!(wraps, 1);
+        let ordinary = station_list(100.0, 250.0, 3.0, 5796.94);
+        assert!(ordinary.windows(2).all(|w| w[1] > w[0]));
+        assert_eq!(ordinary.last().copied(), Some(250.0));
+    }
+
+    #[test]
+    fn deterministic_hash_stays_in_the_unit_interval() {
+        for i in 0..100u32 {
+            let h = hash01(i, i * 7 + 1);
+            assert!((0.0..=1.0).contains(&h));
+        }
+    }
+}

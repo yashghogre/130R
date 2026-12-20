@@ -199,31 +199,57 @@ impl Grid {
             if row > 0 {
                 let _ = write!(out, "\x1b[{};1H", row + 1);
             }
-            for col in 0..self.cols {
-                let cell = self.cells[row * self.cols + col];
-                if current != Some((cell.ink, cell.bold)) {
-                    out.push_str("\x1b[0m");
-                    match mode {
-                        ColourMode::TrueColor => {
-                            let _ = write!(
-                                out,
-                                "\x1b[38;2;{};{};{}m",
-                                cell.ink.r, cell.ink.g, cell.ink.b
-                            );
-                        }
-                        ColourMode::Ansi256 => {
-                            let _ = write!(out, "\x1b[38;5;{}m", cell.ink.c256);
-                        }
-                    }
-                    if cell.bold {
-                        out.push_str("\x1b[1m");
-                    }
-                    current = Some((cell.ink, cell.bold));
-                }
-                out.push(cell.ch);
-            }
+            self.render_row(row, mode, &mut current, out);
         }
         out.push_str("\x1b[0m");
+    }
+
+    /// Renders only `rows` with absolute cursor addressing. The 3D view uses
+    /// this to refresh the HUD rows above and below the image without touching
+    /// the image's cell rectangle.
+    pub fn render_rows(&self, mode: ColourMode, rows: &[usize], out: &mut String) {
+        out.clear();
+        let mut current: Option<(Ink, bool)> = None;
+        for &row in rows {
+            if row >= self.rows {
+                continue;
+            }
+            let _ = write!(out, "\x1b[{};1H", row + 1);
+            self.render_row(row, mode, &mut current, out);
+        }
+        out.push_str("\x1b[0m");
+    }
+
+    fn render_row(
+        &self,
+        row: usize,
+        mode: ColourMode,
+        current: &mut Option<(Ink, bool)>,
+        out: &mut String,
+    ) {
+        for col in 0..self.cols {
+            let cell = self.cells[row * self.cols + col];
+            if *current != Some((cell.ink, cell.bold)) {
+                out.push_str("\x1b[0m");
+                match mode {
+                    ColourMode::TrueColor => {
+                        let _ = write!(
+                            out,
+                            "\x1b[38;2;{};{};{}m",
+                            cell.ink.r, cell.ink.g, cell.ink.b
+                        );
+                    }
+                    ColourMode::Ansi256 => {
+                        let _ = write!(out, "\x1b[38;5;{}m", cell.ink.c256);
+                    }
+                }
+                if cell.bold {
+                    out.push_str("\x1b[1m");
+                }
+                *current = Some((cell.ink, cell.bold));
+            }
+            out.push(cell.ch);
+        }
     }
 }
 

@@ -1,0 +1,833 @@
+//! Seam 2 (3D view): drives the real `130r` binary inside a pseudo-terminal
+//! with a fake Kitty-capable terminal responder that answers the capability
+//! query, the first frame on each medium and the keyboard query, and records
+//! every graphics escape sequence the game sends.
+#![cfg(unix)]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use engine::profile::{DisplayOverride, Profile};
+use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
+use vt100::Parser;
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalKind {
+    /// Answers `OK` to unquiet graphics commands and to the keyboard query.
+    FakeKitty {
+        keyboard_replies: bool,
+        reject_shm: bool,
+    },
+    /// Never answers a probe (a terminal that ignores Kitty graphics).
+    Silent,
+}
+
+fn fake_kitty() -> TerminalKind {
+    TerminalKind::FakeKitty {
+        keyboard_replies: true,
+        reject_shm: false,
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let number = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path =
+            std::env::temp_dir().join(format!("cli3d-{}-{label}-{number}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn seed_profile(dir: &Path, name: &str, override_display: Option<DisplayOverride>) {
+    let mut profile = Profile::new(name).expect("valid name");
+    if let Some(display) = override_display {
+        profile.settings.display_override = display;
+    }
+    profile.save_to_dir(dir).expect("save seeded profile");
+}
+
+enum Pumped {
+    Data,
+    Timeout,
+    Closed,
+}
+
+struct PtyTerminal {
+    parser: Parser,
+    output: Receiver<Vec<u8>>,
+    raw: Vec<u8>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    kind: TerminalKind,
+    scan: Vec<u8>,
+}
+
+impl PtyTerminal {
+    fn spawn(
+        args: &[&str],
+        env: &[(&str, &str)],
+        kind: TerminalKind,
+        rows: u16,
+        cols: u16,
+    ) -> Self {
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_130r"));
+        for arg in args {
+            command.arg(arg);
+        }
+        for key in ["TMUX", "SSH_CONNECTION", "SSH_TTY", "KITTY_WINDOW_ID"] {
+            command.env_remove(key);
+        }
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open a pseudo-terminal");
+        let child = pair
+            .slave
+            .spawn_command(command)
+            .expect("spawn 130r in the pseudo-terminal");
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().expect("clone pty reader");
+        let (sender, output) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        if sender.send(buffer[..read].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let writer = pair.master.take_writer().expect("take pty writer");
+        Self {
+            parser: Parser::new(
+                NonZeroU16::new(rows).expect("non-zero rows"),
+                NonZeroU16::new(cols).expect("non-zero cols"),
+                0,
+            ),
+            output,
+            raw: Vec::new(),
+            writer,
+            child,
+            kind,
+            scan: Vec::new(),
+        }
+    }
+
+    fn pump(&mut self, wait: Duration) -> Pumped {
+        match self.output.recv_timeout(wait) {
+            Ok(chunk) => {
+                self.raw.extend_from_slice(&chunk);
+                self.parser.process(&chunk);
+                self.scan.extend_from_slice(&chunk);
+                self.respond();
+                Pumped::Data
+            }
+            Err(RecvTimeoutError::Timeout) => Pumped::Timeout,
+            Err(RecvTimeoutError::Disconnected) => Pumped::Closed,
+        }
+    }
+
+    /// Fake terminal behaviour: answer unquiet Kitty graphics commands and the
+    /// Kitty keyboard flags query. Quiet frames (`q=2`) get no reply.
+    fn respond(&mut self) {
+        let (keyboard_replies, reject_shm) = match self.kind {
+            TerminalKind::Silent => {
+                self.scan.clear();
+                return;
+            }
+            TerminalKind::FakeKitty {
+                keyboard_replies,
+                reject_shm,
+            } => (keyboard_replies, reject_shm),
+        };
+        let mut replies: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let Some(escape) = self.scan.iter().position(|&byte| byte == 0x1b) else {
+                self.scan.clear();
+                break;
+            };
+            if escape > 0 {
+                self.scan.drain(..escape);
+            }
+            if self.scan.len() < 4 {
+                break;
+            }
+            if self.scan.starts_with(b"\x1b[?u") {
+                if keyboard_replies {
+                    replies.push(b"\x1b[?31u".to_vec());
+                }
+                self.scan.drain(..4);
+                continue;
+            }
+            if self.scan.starts_with(b"\x1b_G") {
+                let Some(relative_end) = self.scan[3..].windows(2).position(|w| w == b"\x1b\\")
+                else {
+                    break; // sequence not complete yet
+                };
+                let end = 3 + relative_end;
+                let body = self.scan[3..end].to_vec();
+                self.scan.drain(..end + 2);
+                let text = String::from_utf8_lossy(&body).into_owned();
+                let (header, _payload) = text.split_once(';').unwrap_or((text.as_str(), ""));
+                if header.contains("q=2") {
+                    continue;
+                }
+                let id = header
+                    .split(',')
+                    .find_map(|pair| pair.strip_prefix("i="))
+                    .unwrap_or("1");
+                if header.contains("t=s") && reject_shm {
+                    replies.push(
+                        format!("\x1b_Gi={id};EINVAL: shared memory disabled\x1b\\").into_bytes(),
+                    );
+                } else {
+                    replies.push(format!("\x1b_Gi={id};OK\x1b\\").into_bytes());
+                }
+                continue;
+            }
+            // Some other escape sequence: skip to the next ESC byte.
+            if let Some(next) = self.scan[1..].iter().position(|&byte| byte == 0x1b) {
+                self.scan.drain(..1 + next);
+            } else {
+                self.scan.clear();
+                break;
+            }
+        }
+        for reply in replies {
+            let _ = self.writer.write_all(&reply);
+            let _ = self.writer.flush();
+        }
+    }
+
+    fn wait_until(&mut self, label: &str, predicate: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if predicate(self) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {label}; screen was:\n{}",
+                self.parser.screen().contents()
+            );
+            let wait = (deadline - Instant::now()).min(Duration::from_millis(20));
+            if let Pumped::Closed = self.pump(wait) {
+                if predicate(self) {
+                    return;
+                }
+                panic!(
+                    "130r exited before {label}; screen was:\n{}",
+                    self.parser.screen().contents()
+                );
+            }
+        }
+    }
+
+    fn wait_for_screen(&mut self, needles: &[&str]) {
+        self.wait_until(&format!("{needles:?}"), |session| {
+            let screen = session.parser.screen().contents();
+            needles.iter().all(|needle| screen.contains(needle))
+        });
+    }
+
+    fn wait_for_raw(&mut self, label: &str, predicate: impl Fn(&[u8]) -> bool) {
+        self.wait_until(label, |session| predicate(&session.raw));
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.writer.write_all(bytes).expect("write to the pty");
+        self.writer.flush().expect("flush the pty");
+    }
+
+    fn wait_for_exit(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let _ = self.pump(Duration::from_millis(20));
+            if let Some(status) = self.child.try_wait().expect("poll the child") {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for 130r to exit; screen was:\n{}",
+                self.parser.screen().contents()
+            );
+        }
+    }
+
+    fn drain_after_exit(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            if let Pumped::Closed = self.pump(remaining.min(Duration::from_millis(50))) {
+                return;
+            }
+        }
+    }
+
+    fn raw_text(&self) -> String {
+        String::from_utf8_lossy(&self.raw).into_owned()
+    }
+
+    fn screen(&self) -> String {
+        self.parser.screen().contents()
+    }
+
+    fn assert_terminal_restored(&self) {
+        let screen = self.parser.screen();
+        assert!(
+            !screen.alternate_screen(),
+            "the alternate screen was not left"
+        );
+        assert!(!screen.hide_cursor(), "the cursor is still hidden");
+    }
+}
+
+fn kitty_env(config_dir: &str) -> Vec<(&str, &str)> {
+    vec![
+        ("130R_CONFIG_DIR", config_dir),
+        ("TERM", "xterm-ghostty"),
+        ("TERM_PROGRAM", "ghostty"),
+        ("TERM_PROGRAM_VERSION", "1.4.0"),
+        ("COLORTERM", "truecolor"),
+    ]
+}
+
+/// Finds the first complete `a=T` graphics frame in `bytes` with its header text.
+fn first_frame_header(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    for (index, _) in text.match_indices("\x1b_G") {
+        let rest = &text[index + 3..];
+        let Some(end) = rest.find("\x1b\\") else {
+            continue;
+        };
+        let body = &rest[..end];
+        let Some((header, _)) = body.split_once(';') else {
+            continue;
+        };
+        if header.contains("a=T") {
+            return Some(header.to_string());
+        }
+    }
+    None
+}
+
+fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
+}
+
+fn enter_time_trial(session: &mut PtyTerminal) {
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+}
+
+#[test]
+fn fake_kitty_terminal_gets_the_3d_view_with_valid_framing_hud_cameras_and_cleanup() {
+    let dir = TempDir::new("3d-view");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+
+    enter_time_trial(&mut session);
+    session.wait_for_raw("first 3D view frame", |raw| {
+        String::from_utf8_lossy(raw).contains("\x1b_Ga=T")
+    });
+    // The frame carries the fixed image id, raw RGBA, the cell rectangle and
+    // local shared memory, and is wrapped in DEC 2026 synchronized output.
+    let header = first_frame_header(&session.raw).expect("a full frame header was sent");
+    for key in [
+        "a=T", "f=32", "s=960", "v=540", "t=s", "i=1", "C=1", "c=", "r=",
+    ] {
+        assert!(
+            header.contains(key),
+            "missing {key} in frame header {header}"
+        );
+    }
+    let raw = session.raw_text();
+    assert!(
+        raw.contains("\x1b_Ga=q,i=31,"),
+        "the active graphics probe must run first"
+    );
+    assert!(
+        raw.contains("\x1b[?2026h"),
+        "frames must be wrapped in DEC 2026 sync output"
+    );
+    assert!(
+        raw.contains("\x1b[?2026l"),
+        "synchronized output must be closed"
+    );
+
+    session.wait_for_screen(&["SPEED", "GEAR", "LAP 1", "Chase camera", "C cycles camera"]);
+    let screen = session.screen();
+    assert!(
+        screen.contains("DELTA"),
+        "HUD rows stay as terminal text: {screen}"
+    );
+    assert!(screen.contains("130R | Monza | Time Trial | Advanced"));
+    assert!(session.parser.screen().alternate_screen());
+
+    // Quiet steady-state frames keep flowing; more sync blocks arrive.
+    let sync_before = count_occurrences(&session.raw, b"\x1b[?2026h");
+    session.wait_for_raw("steady-state frames", |raw| {
+        count_occurrences(raw, b"\x1b[?2026h") >= sync_before + 4
+    });
+    let after = session.raw[session.raw.len().saturating_sub(2048)..].to_vec();
+    assert!(
+        count_occurrences(&after, b"q=2") > 0,
+        "steady-state frames must be quiet (q=2)"
+    );
+
+    // Camera cycle key: Chase -> T-cam -> Cockpit -> Chase, HUD text only.
+    session.send(b"c");
+    session.wait_for_screen(&["Camera: T-cam"]);
+    session.send(b"c");
+    session.wait_for_screen(&["Camera: Cockpit camera"]);
+    session.send(b"c");
+    session.wait_for_screen(&["Camera: Chase camera"]);
+
+    // Pause and quit session: images are deleted before the menu redraws.
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED", "session clock frozen"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?", "Y quit to main menu"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    assert!(
+        session.raw_text().contains("\x1b_Ga=d,d=A"),
+        "leaving the 3D view must delete its terminal image"
+    );
+
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn ctrl_c_during_the_3d_view_deletes_images_and_restores_the_terminal() {
+    let dir = TempDir::new("3d-ctrl-c");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+    enter_time_trial(&mut session);
+    session.wait_for_raw("first 3D view frame", |raw| {
+        String::from_utf8_lossy(raw).contains("\x1b_Ga=T")
+    });
+    session.wait_for_screen(&["Chase camera"]);
+    session.wait_for_raw("steady-state frames", |raw| {
+        count_occurrences(raw, b"\x1b[?2026h") >= 6
+    });
+
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+    let raw = session.raw_text();
+    assert!(
+        raw.contains("\x1b_Ga=d,d=A"),
+        "images must be deleted on Ctrl-C"
+    );
+}
+
+#[test]
+fn panic_inside_the_3d_view_deletes_images_and_restores_the_terminal() {
+    let dir = TempDir::new("3d-panic");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config);
+    env.push(("130R_PANIC_AFTER_FRAMES", "3"));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+    enter_time_trial(&mut session);
+
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 101, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+    let raw = session.raw_text();
+    assert!(
+        raw.contains("\x1b_Ga=T"),
+        "the 3D view rendered before panicking"
+    );
+    assert!(
+        raw.contains("\x1b_Ga=d,d=A"),
+        "the panic hook must delete the terminal image"
+    );
+}
+
+#[test]
+fn a_terminal_without_3d_view_support_automatically_uses_textmode() {
+    let dir = TempDir::new("fallback-terminal-app");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let env = [
+        ("130R_CONFIG_DIR", config),
+        ("TERM", "xterm-256color"),
+        ("TERM_PROGRAM", "Apple_Terminal"),
+        ("TERM_PROGRAM_VERSION", "470"),
+        ("COLORTERM", ""),
+    ];
+    let mut session = PtyTerminal::spawn(&[], &env, TerminalKind::Silent, 30, 120);
+    enter_time_trial(&mut session);
+    session.wait_for_screen(&["130R | Monza | Time Trial | Advanced", "SPEED", "Esc pause"]);
+    let raw = session.raw_text();
+    assert_eq!(
+        count_occurrences(raw.as_bytes(), b"\x1b_G"),
+        0,
+        "an unsupported terminal must not receive any Kitty graphics escape"
+    );
+    let screen = session.screen();
+    assert!(
+        screen.contains('█'),
+        "Textmode map should draw; screen:\n{screen}"
+    );
+
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn a_ghostty_terminal_that_ignores_the_probe_falls_back_to_textmode() {
+    let dir = TempDir::new("fallback-ghostty-silent");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), TerminalKind::Silent, 30, 120);
+    enter_time_trial(&mut session);
+    session.wait_for_screen(&["130R | Monza | Time Trial | Advanced", "SPEED", "Esc pause"]);
+    let raw = session.raw_text();
+    assert!(
+        raw.contains("\x1b_Ga=q,i=31,"),
+        "a Ghostty hint must trigger the active probe"
+    );
+    assert!(
+        !raw.contains("\x1b_Ga=T"),
+        "no 3D view frame may be sent when the probe times out"
+    );
+    assert!(session.screen().contains('█'));
+
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Press q to quit"]);
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn forced_textmode_in_settings_skips_the_3d_view_on_a_capable_terminal() {
+    let dir = TempDir::new("forced-textmode");
+    seed_profile(dir.path(), "Yash", Some(DisplayOverride::Textmode));
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+    enter_time_trial(&mut session);
+    session.wait_for_screen(&["130R | Monza | Time Trial | Advanced", "SPEED", "Esc pause"]);
+    let raw = session.raw_text();
+    assert!(
+        !raw.contains("\x1b_G"),
+        "forced Textmode must not probe or send graphics escapes"
+    );
+    assert!(session.screen().contains('█'), "Textmode map should draw");
+    session.send(&[0x03]);
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn refused_shared_memory_steps_to_temp_files_and_cleans_them_up() {
+    let dir = TempDir::new("fallback-tmpfile");
+    seed_profile(dir.path(), "Yash", None);
+    let tmp = TempDir::new("tmpfile-root");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let tmp_text = tmp.path().to_str().expect("utf-8 tmp dir");
+    let mut env = kitty_env(config);
+    env.push(("TMPDIR", tmp_text));
+    let kind = TerminalKind::FakeKitty {
+        keyboard_replies: true,
+        reject_shm: true,
+    };
+    let mut session = PtyTerminal::spawn(&[], &env, kind, 30, 120);
+    enter_time_trial(&mut session);
+    session.wait_for_raw("temp-file frame after shm refusal", |raw| {
+        let text = String::from_utf8_lossy(raw);
+        text.matches("\x1b_Ga=T").any(|_| true)
+            && text.split("\x1b_Ga=T").skip(1).any(|part| {
+                part.split("\x1b\\")
+                    .next()
+                    .is_some_and(|h| h.contains("t=t"))
+            })
+    });
+    session.wait_for_screen(&["SPEED", "Chase camera"]);
+    let raw = session.raw_text();
+    assert!(raw.contains("t=s,i=1"), "shared memory is tried first");
+    assert!(raw.contains("t=t,i=1"), "then temp files");
+
+    session.wait_for_raw("steady-state frames on temp files", |raw| {
+        count_occurrences(raw, b"\x1b[?2026h") >= 6
+    });
+    session.send(&[0x03]);
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+    let leftovers: Vec<_> = fs::read_dir(tmp.path())
+        .expect("read test tmp dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("130r-tty-graphics-protocol"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp frame directory left behind: {leftovers:?}"
+    );
+}
+
+#[test]
+fn bench_hook_writes_frame_stats_and_exits_on_its_own() {
+    let dir = TempDir::new("bench-hook");
+    let tmp = TempDir::new("bench-tmp");
+    let stats = dir.path().join("stats.txt");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let tmp_text = tmp.path().to_str().expect("utf-8 tmp dir");
+    let stats_text = stats.to_str().expect("utf-8 stats path");
+    let mut env = kitty_env(config);
+    env.extend([
+        ("130R_AUTOSTART", "1"),
+        ("130R_BENCH_FRAMES", "25"),
+        ("130R_FRAME_STATS", stats_text),
+        ("130R_TRANSPORT", "tmpfile"),
+        ("TMPDIR", tmp_text),
+    ]);
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+    let status = session.wait_for_exit();
+    assert_eq!(
+        status.exit_code(),
+        0,
+        "bench run should exit cleanly: {status:?}"
+    );
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+    let text = fs::read_to_string(&stats).expect("stats file written");
+    for key in [
+        "transport: temporary file",
+        "work_p50_ms:",
+        "work_p95_ms:",
+        "tier_start: 960x540",
+        "image_cells: 81x23",
+    ] {
+        assert!(text.contains(key), "missing {key} in stats:\n{text}");
+    }
+    let frames: u64 = text
+        .lines()
+        .find_map(|line| line.strip_prefix("frames_presented: "))
+        .and_then(|value| value.trim().parse().ok())
+        .expect("frames presented");
+    assert!(frames >= 25, "expected at least 25 frames, got {frames}");
+    let leftovers: Vec<_> = fs::read_dir(tmp.path())
+        .expect("read tmp dir")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains("130r-tty-graphics-protocol")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files left behind after bench run"
+    );
+}
+
+fn run_doctor(
+    args: &[&str],
+    env: &[(&str, &str)],
+    kind: TerminalKind,
+) -> (ExitStatus, String, String, bool, bool) {
+    let mut session = PtyTerminal::spawn(args, env, kind, 40, 120);
+    let status = session.wait_for_exit();
+    session.drain_after_exit();
+    let screen = session.screen();
+    let alternate = session.parser.screen().alternate_screen();
+    let hidden_cursor = session.parser.screen().hide_cursor();
+    (status, screen, session.raw_text(), alternate, hidden_cursor)
+}
+
+#[test]
+fn doctor_reports_terminal_name_support_chosen_path_and_guidance_without_changing_anything() {
+    let dir = TempDir::new("doctor-kitty");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let (status, screen, _raw, alternate, hidden) =
+        run_doctor(&["doctor"], &kitty_env(config), fake_kitty());
+    assert_eq!(status.exit_code(), 0, "doctor exit status: {status:?}");
+    assert!(!alternate, "doctor must not switch to the alternate screen");
+    assert!(!hidden, "doctor must not hide the cursor");
+    for needle in [
+        "Terminal: Ghostty 1.4.0",
+        "3D view support: yes",
+        "Truecolour: yes",
+        "Key-release support: Kitty keyboard protocol",
+        "Chosen display path: 3D view",
+        "nothing to install",
+        "changed nothing",
+    ] {
+        assert!(
+            screen.contains(needle),
+            "missing {needle:?} in doctor output:\n{screen}"
+        );
+    }
+    assert!(
+        fs::read_dir(dir.path())
+            .expect("read config dir")
+            .next()
+            .is_none(),
+        "doctor must not create or change any file"
+    );
+
+    // Old Ghostty: no 3D view yet and an explicit upgrade command.
+    let dir_old = TempDir::new("doctor-old");
+    let config_old = dir_old.path().to_str().expect("utf-8 config dir");
+    let old_env = [
+        ("130R_CONFIG_DIR", config_old),
+        ("TERM", "xterm-ghostty"),
+        ("TERM_PROGRAM", "ghostty"),
+        ("TERM_PROGRAM_VERSION", "1.3.1"),
+        ("COLORTERM", "truecolor"),
+    ];
+    let (status, screen, raw, _, _) = run_doctor(&["doctor"], &old_env, TerminalKind::Silent);
+    assert_eq!(status.exit_code(), 0);
+    for needle in [
+        "Terminal: Ghostty 1.3.1",
+        "3D view support: no",
+        "Ghostty 1.4.0",
+        "brew upgrade --cask ghostty",
+        "Chosen display path: Textmode (truecolour)",
+    ] {
+        assert!(
+            screen.contains(needle),
+            "missing {needle:?} in doctor output:\n{screen}"
+        );
+    }
+    assert!(
+        !raw.contains("\x1b_Ga=q"),
+        "an old Ghostty must not be probed"
+    );
+
+    // 256-colour terminal: Textmode with install guidance for both terminals.
+    let dir_plain = TempDir::new("doctor-terminal-app");
+    let config_plain = dir_plain.path().to_str().expect("utf-8 config dir");
+    let plain_env = [
+        ("130R_CONFIG_DIR", config_plain),
+        ("TERM", "xterm-256color"),
+        ("TERM_PROGRAM", "Apple_Terminal"),
+        ("TERM_PROGRAM_VERSION", "470"),
+        ("COLORTERM", ""),
+    ];
+    let (status, screen, raw, _, _) = run_doctor(&["doctor"], &plain_env, TerminalKind::Silent);
+    assert_eq!(status.exit_code(), 0);
+    for needle in [
+        "Terminal: Terminal.app",
+        "3D view support: no",
+        "Truecolour: no",
+        "Key-release support: auto-repeat fallback",
+        "Chosen display path: Textmode (256-colour)",
+        "brew install --cask ghostty",
+        "brew install --cask kitty",
+    ] {
+        assert!(
+            screen.contains(needle),
+            "missing {needle:?} in doctor output:\n{screen}"
+        );
+    }
+    assert!(
+        !raw.contains("\x1b_G"),
+        "an unsupported terminal must not be probed"
+    );
+}
+
+#[test]
+fn doctor_reflects_a_forced_textmode_setting() {
+    let dir = TempDir::new("doctor-forced");
+    seed_profile(dir.path(), "Yash", Some(DisplayOverride::Textmode));
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let (status, screen, _raw, _, _) = run_doctor(&["doctor"], &kitty_env(config), fake_kitty());
+    assert_eq!(status.exit_code(), 0);
+    assert!(
+        screen.contains("Chosen display path: Textmode (truecolour) — forced in Settings"),
+        "{screen}"
+    );
+    assert!(screen.contains("nothing to install"), "{screen}");
+    assert!(screen.contains("Settings > Display"), "{screen}");
+}
+
+#[test]
+fn doctor_in_a_pipe_is_read_only_and_reports_no_probe() {
+    let dir = TempDir::new("doctor-pipe");
+    let output = Command::new(env!("CARGO_BIN_EXE_130r"))
+        .arg("doctor")
+        .env("130R_CONFIG_DIR", dir.path())
+        .env("TERM", "xterm-ghostty")
+        .env("TERM_PROGRAM", "ghostty")
+        .env("TERM_PROGRAM_VERSION", "1.4.0")
+        .env_remove("TMUX")
+        .env_remove("SSH_CONNECTION")
+        .output()
+        .expect("run 130r doctor with piped output");
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("utf-8 doctor output");
+    assert!(stdout.contains("Terminal: Ghostty 1.4.0"), "{stdout}");
+    assert!(stdout.contains("3D view support: no — not run"), "{stdout}");
+    assert!(
+        stdout.contains("Chosen display path: Textmode (truecolour)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("changed nothing"), "{stdout}");
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}

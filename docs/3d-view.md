@@ -1,0 +1,220 @@
+# 3D view: renderer, Kitty presenter, Monza scene, cameras and doctor
+
+The 3D view streams GPU-rendered frames of Monza into Ghostty 1.4+ or kitty.
+The same code runs everywhere else in **Textmode**. Both paths drive the same
+fixed 500 Hz simulation and produce the same session input log. Decision
+record: [ADR 0001](adr/0001-kitty-graphics-3d-primary.md); transport and
+resolution evidence: [Spike 1](spikes/spike-01-frame-pipeline.md).
+
+## Display selection
+
+`src/caps.rs` reads environment hints, then asks the terminal itself before a
+session starts (inside the menu's raw-mode terminal guard):
+
+| Hint / probe | Classification | Chosen path (Display: Auto) |
+| --- | --- | --- |
+| `TERM_PROGRAM=ghostty` or `TERM=xterm-ghostty`, version missing or ≥ 1.4.0; `KITTY_WINDOW_ID`, `TERM_PROGRAM=kitty` or `TERM=xterm-kitty` | 3D-view capable when the active probe is answered `OK` | **3D view** |
+| Same hints, but the probe gets an error or no reply within 1.2 s | Not capable | Textmode (truecolour when `COLORTERM` says so) |
+| Ghostty version < 1.4.0 | Known incapable; no probe is sent | Textmode, doctor shows the upgrade command |
+| Any other terminal (`COLORTERM=truecolor`/`24bit`, WezTerm, iTerm2, VS Code, …) | Textmode truecolour | Textmode (truecolour) |
+| Anything else, including Terminal.app | Textmode 256-colour | Textmode (256-colour) |
+
+- The active probe is a Kitty `a=q,i=31,s=2,v=2,f=32,t=d` query: it is never
+  stored or displayed, and only an `OK` reply for id 31 counts.
+- Settings → Display → **Textmode** forces Textmode and skips the probe.
+- Settings → Display → **3D view** still falls back to Textmode automatically
+  when the terminal cannot show it.
+- Textmode output still gets its colour mode from `COLORTERM` as before.
+- tmux and SSH connections are best effort: inline zlib frames, tmux wrapped in
+  its DCS passthrough envelope.
+- If the terminal is smaller than 60×16 cells, or no GPU renderer can be
+  created, or no frame medium is accepted, the session falls back to Textmode
+  automatically. A freshly opened terminal window can report a zero size for a
+  few milliseconds, so the 3D view waits up to 600 ms for a usable size first
+  (this was observed with Ghostty launching `130r` directly).
+
+## Presenter, transports and framing (`src/kitty.rs`, `src/presenter.rs`)
+
+- One fixed image id (`i=1`), raw RGBA (`f=32`), no animation frames. Local
+  media in preference order: POSIX shared memory (`t=s`), temp file under
+  `$TMPDIR/130r-tty-graphics-protocol-<pid>/` (`t=t`), inline zlib level 1
+  (`t=d,o=z`, base64 chunks ≤ 4096 bytes). Remote (SSH) and tmux start at
+  inline zlib.
+- Each frame is `a=T,f=32,s=W,v=H,t=…,i=1,C=1,c=<cols>,r=<rows>`. `c`/`r`
+  scale the image into a fixed terminal cell rectangle: 5 HUD rows on top,
+  the image, then a status row and a hint row. The rectangle keeps a 16:9
+  pixel shape assuming the usual 1:2 cell aspect: 32 cell columns per 9 rows
+  (120×30 cells → 81×23 cells, 960×540 default source).
+- The first frame on each medium is sent unquiet and its reply is awaited
+  (`OK`, error or 1.2 s timeout). A refused or silent medium is replaced by
+  the next one; if none is accepted the session falls back to Textmode.
+  Steady-state frames carry `q=2` (no replies).
+- Each frame is wrapped in DEC 2026 synchronized output (`CSI ?2026h … CSI
+  ?2026l`) together with any changed HUD text rows. HUD rows are only sent
+  when their text changes, and only the HUD rows are rendered (the image's
+  cells are never overwritten).
+- Cleanup: leaving the 3D view sends `ESC_Ga=d,d=A` (delete all images); the
+  terminal guard and panic hook also send delete-images, close DEC 2026, pop
+  Kitty keyboard flags, show the cursor, leave the alternate screen, restore
+  raw mode and remove leftover shared-memory objects/temp files. Shared
+  memory names are tracked and unlinked on exit after a 40 ms grace period so
+  the terminal can consume the last frame.
+
+## Renderer (`src/render/`)
+
+- **wgpu 31 offscreen** (Metal on macOS, Vulkan elsewhere through
+  `Backends::PRIMARY`), `Rgba8UnormSrgb` colour + `Depth32Float`, 1024² shadow
+  map following the car, two staging buffers, one-frame overlap (GPU readback
+  of frame N-1 overlaps encode/handoff while frame N renders). No surface, no
+  vsync.
+- **Spec car** (`car.rs`): procedural meshes in car-local metres — floor and
+  plank; octagonal lofts for monocoque, nose cone and sidepods (dark inlets,
+  secondary top strips); engine cover with airbox and intake; halo (centre
+  pillar, hoop, marker cap); helmet and visor; front wing main plane,
+  endplates and two separate flap elements; rear wing endplates, main plane,
+  beam wing, rain light and a separate upper flap; four wheels with tyre,
+  rim and accent hub that spin and whose front pair steers; suspension arms
+  and pushrods to each hub; T-cam pod and engine-cover spine in the driver
+  marker colour. Flap angle eases between Corner Mode and Straight Mode.
+  Roughly 2.5k triangles per car. Team liveries come from 10 fictional colour
+  sets; the player's car carries a bright yellow marker.
+- **Monza scenery from the track pack** (`scenery.rs`): road ribbon with
+  elevation, white edge lines, checkered start/finish band, sector lines,
+  grid marks, red/white kerbs, run-off (asphalt, gravel, grass), pit wall,
+  concrete walls, guardrails and tyre barriers with sponsor bands, pit lane
+  ribbon with edge lines and 20 painted pit boxes, start gantry with five red
+  lamps, 8 grandstands (stepped tiers, spectator blocks, cantilever roof),
+  pit building with 20 garage bays facing the pit lane, tree clusters, park
+  trees scattered away from the circuit, marshal posts with flags, two big
+  screens, fictional trackside boards and a 96×96-cell terrain skirt with
+  rolling hills and distant ridges.
+- **Shading** (`render/mod.rs` WGSL): sky gradient with sun glow and cloud
+  bands, directional sunlight + hemispheric ambient, 3×3 PCF shadow map,
+  a specular/fresnel highlight on car paint, distance fog, and wet mode
+  (darker surfaces, denser grey fog, two layers of slanted rain streaks).
+- **Cameras** (`camera.rs`): **Chase camera** (default, yaw-smoothed, behind
+  and above), **T-cam** (above the airbox), **Cockpit camera** (driver's eye
+  just ahead of the helmet, so the halo frames the view). Camera cycle key
+  (default `C`) cycles Chase → T-cam → Cockpit → Chase; a mild speed FOV
+  effect adds up to 9°. Camera state lives only in the renderer and never
+  feeds the simulation.
+- **Adaptive resolution** (`src/tier.rs`): 640×360 → 960×540 (default) →
+  1280×720. Rolling 60-frame window; p95 > 16.7 ms steps down; p95 < 12.0 ms
+  for 180 consecutive frames steps up; 120-frame cooldown. Frame "work" is
+  measured from loop start to terminal flush, excluding the 60 Hz deadline
+  wait. Pacing uses an absolute 16.667 ms deadline with a 1.5 ms spin margin
+  after the coarse sleep.
+- **HUD**: the existing session HUD (title, speed/gear/RPM/throttle/brake/aero/
+  boost, lap/times/battery/bias, sectors/delta, flags) in rows 0–4, camera and
+  pause/quit status plus the key hint line in the bottom two rows. Pause and
+  quit confirmation text replaces the status row.
+
+## `130r doctor`
+
+Prints terminal name (with the hints it came from), 3D view support (probe
+result, old Ghostty version, or why no probe ran), truecolour, key-release
+support (Kitty keyboard flags query reply vs auto-repeat fallback), the chosen
+display path (honouring a forced Textmode in the Player profile, read-only) and
+install/upgrade guidance (`brew install --cask ghostty` / `kitty`,
+`brew upgrade --cask ghostty`, tmux passthrough note). It only reads the
+environment and the Player profile; it writes no file and does not enter the
+alternate screen.
+
+## Screenshot gallery
+
+```sh
+cargo run --release -p cli -- gallery --out docs/screenshots/3d-view
+# optional: --width 960 --height 540 (default 960×540)
+```
+
+Writes 10 scripted 960×540 PNG frames with no terminal: Monza main straight
+(Chase, T-cam, Cockpit), Variante del Rettifilo, Curva Grande in Straight Mode,
+Parabolica, car close-up in Corner and Straight Mode, a 20-car grid pack with
+the player's car marked, and a Heavy rain variant. Committed samples live in
+[`docs/screenshots/3d-view/`](screenshots/3d-view/). They are visual review
+aids, not pass/fail tests.
+
+## Frame measurements in real terminals
+
+**Measured** on 2026-12-20, release build (`cargo build --release`), the same
+Apple M5 / macOS 27.2.1 (26B131) machine as Spike 1, on battery (28%,
+discharging), 130×42-cell windows, font size 10 (kitty) / 11 (Ghostty), zero
+padding. Terminals: **kitty 0.51.1** and **Ghostty 1.4.0**, both installed
+locally. Method: the release binary was launched inside the real terminal with
+`130R_AUTOSTART=1 130R_BENCH_FRAMES=<n> 130R_FRAME_STATS=<file>` and the
+production shared-memory / temp-file / inline-zlib transports. The session
+ran the real Monza scene, player Spec car, shadows, HUD updates every frame
+and full adaptive-resolution logic. Each 960×540 run presented 200 frames
+(~3.3 s); the step-up runs presented 420 frames (~7 s). "Work" is the per-frame
+time from loop start to terminal flush, excluding the 60 Hz deadline wait; fps
+is frames presented ÷ wall seconds.
+
+| Terminal | Medium | Source tier | Runs (3) work p50 / p95 (ms) | Max p95 | Presented fps |
+| --- | --- | --- | --- | ---: | ---: |
+| kitty 0.51.1 | shared memory | 960×540 | 1.39 / 2.19 · 1.28 / 2.05 · 1.97 / 2.68 | 2.68 | 60.3 |
+| kitty 0.51.1 | shared memory | 960×540 → 1280×720 (420 frames) | 1.56 / 2.03 (whole run, stepped up once) | 2.03 | 60.1 |
+| kitty 0.51.1 | temp file | 960×540 | 1.77 / 1.98 | 1.98 | 60.3 |
+| kitty 0.51.1 | inline zlib | 960×540 | 2.76 / 2.87 | 2.87 | 60.3 |
+| Ghostty 1.4.0 | shared memory | 960×540 | 2.01 / 2.39 · 2.14 / 2.47 · 1.84 / 2.07 | 2.47 | 60.2–60.3 |
+| Ghostty 1.4.0 | shared memory | 960×540 → 1280×720 (420 frames) | 2.32 / 2.86 (whole run, stepped up once) | 2.86 | 60.1 |
+| Ghostty 1.4.0 | temp file | 960×540 | 2.57 / 3.02 | 3.02 | 60.3 |
+| Ghostty 1.4.0 | inline zlib | 960×540 | 3.44 / 3.65 | 3.65 | 60.3 |
+
+- At the default 960×540 tier, p95 work was **2.05–2.68 ms on kitty** and
+  **2.07–2.47 ms on Ghostty**, well inside the 16.7 ms budget (about 6–8×
+  headroom). Every run held ~60.2–60.3 presented frames/s on the 60 Hz
+  deadline.
+- **Adaptive step-up was observed** in both terminals: after a full 60-frame
+  window plus 180 consecutive low-p95 frames (~4 s) the tier moved from
+  960×540 to 1280×720 (`tier_changes: 1`, `tier_end: 1280x720`) and kept
+  p95 under 3 ms. The 420-frame figures mix both tiers.
+- Probe and first-frame replies were measured at 0–6 ms in both terminals
+  (`130R_DEBUG_LOG`), and no first frames were refused.
+- The 124×35 / 128×36-cell image rectangles rendered correctly in both
+  terminals (one `screencapture` still each during development; the image,
+  HUD rows above and hint rows below were visible and aligned).
+
+**Not measured / inferred:**
+
+- Display-side cadence (screen-recorder frame counting) was not repeated for
+  this ticket; presented fps is app-side. Spike 1's recorder observation
+  (54–57 displayed fps at a ~57 fps recorder ceiling, no tearing with shared
+  memory) is the related evidence.
+- Adaptive **step-down** in a real terminal was not forced; the threshold
+  behaviour is covered by headless controller tests. Real step-down would need
+  an artificially slow frame source.
+- Temp file and inline zlib were only run for ~3.3 s at 960×540; long-run
+  inline zlib cost on kitty (Spike 1 showed ~57% terminal CPU at 960×540) was
+  not re-measured here.
+- tmux passthrough, SSH links and the inline-zlib remote cap were not tested
+  end to end; only the framing has unit tests. They are best effort.
+- Linux/Vulkan and Windows were not run. Windows starts on Textmode because
+  local-media and probe code paths are Unix-gated.
+- Heavy rain, the 20-car pack in motion, and the other four circuits are
+  represented only in the gallery/offscreen renders; the live session is the
+  Monza Dry Time Trial.
+
+## Diagnostic environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `130R_AUTOSTART=1` | Skip the menu and Player profile and start the Monza Time Trial directly (used for real-terminal measurements). |
+| `130R_BENCH_FRAMES=<n>` | Leave the 3D view cleanly after presenting `n` frames. |
+| `130R_FRAME_STATS=<file>` | On exit, write adapter, transport, frame count, work p50/p95/max, start/end tier and tier changes. |
+| `130R_TRANSPORT=shm\|tmpfile\|inline` | Force one frame medium instead of the preference ladder. |
+| `130R_DEBUG_LOG=<file>` | Append display-selection and transport probe results with timings. |
+| `130R_PANIC_AFTER_FRAMES=<n>` (debug builds) | Test seam: panic after `n` presented frames to check image and terminal cleanup. |
+
+## Dependencies added to `cli`
+
+All MIT OR Apache-2.0 compatible; `Cargo.lock` is committed.
+
+- `wgpu 31` — offscreen GPU rendering; already the renderer proven in Spike 1.
+- `base64 0.22` — Kitty payload encoding.
+- `flate2 1` with `zlib-rs` — zlib for the inline fallback transport and PNG
+  gallery frames.
+- `libc 0.2` (Unix only) — POSIX shared memory, `poll` for terminal probes
+  and replies.
+
+The `engine` crate gained no dependencies and stays free of GPU, terminal and
+wall-clock code.

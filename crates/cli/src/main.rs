@@ -12,11 +12,20 @@ use engine::log::TrackId;
 use engine::profile::{Profile, default_config_dir, validate_name};
 use engine::sim::DEFAULT_SUBSTEPS;
 
+mod caps;
+mod debug_log;
+mod doctor;
 mod drive;
+mod gallery;
 mod keyboard;
+mod kitty;
+mod presenter;
+mod render;
 mod session_ui;
 mod terminal;
 mod textmode;
+mod tier;
+mod view3d;
 
 use terminal::TerminalGuard;
 
@@ -25,11 +34,17 @@ const USAGE: &str = "\
 
 Usage:
   130r                          Start the game
+  130r doctor                   Check terminal 3D view support and how to get it
   130r drive [options]          Drive the car-feel prototype on the flat test track
   130r replay <log>             Replay a recorded input log headlessly
+  130r gallery --out <dir>      Render the 3D view screenshot gallery to PNG files
   130r spike2                   Print the Spike 2 car-feel evidence tables
   130r --help                   Print this help
   130r --version                Print the version
+
+Gallery options:
+  --out <dir>                   Directory for the PNG frames (required)
+  --width <px>  --height <px>   Frame size (default 960x540)
 
 Drive options:
   --preset beginner|advanced    Control scheme (default advanced)
@@ -83,7 +98,12 @@ fn main() -> ExitCode {
             println!("130r {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some("doctor") if args.len() == 1 => {
+            println!("{}", doctor::report());
+            ExitCode::SUCCESS
+        }
         Some("drive") => run_drive(&args[1..]),
+        Some("gallery") => run_gallery(&args[1..]),
         Some("replay") => run_replay(&args[1..]),
         Some("spike2") if args.len() == 1 => {
             print!("{}", engine::eval::spike2_evidence());
@@ -103,6 +123,26 @@ fn main() -> ExitCode {
 }
 
 fn run_game() -> ExitCode {
+    // Diagnostic hook used to measure the 3D view inside a real terminal:
+    // skips the menu and the Player profile and starts the Monza Time Trial
+    // directly. Pair it with 130R_BENCH_FRAMES and 130R_FRAME_STATS.
+    if std::env::var_os("130R_AUTOSTART").is_some() {
+        let _guard = match TerminalGuard::enter() {
+            Ok(guard) => guard,
+            Err(err) => {
+                eprintln!("130r: terminal error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let settings = engine::profile::Settings::default();
+        return match session_ui::run(&settings.bindings, &settings) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("130r: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let dir = default_config_dir();
     let loaded = match Profile::load_from_dir(&dir) {
         Ok(loaded) => loaded,
@@ -230,8 +270,8 @@ impl App {
         // Time Trial is the first playable session: Monza in Textmode.
         if key.code == KeyCode::Enter && matches!(self.screen, Screen::MainMenu { selected: 0, .. })
         {
-            let bindings = self.profile().settings.bindings.clone();
-            let outcome = session_ui::run(&bindings)?;
+            let settings = self.profile().settings.clone();
+            let outcome = session_ui::run(&settings.bindings, &settings)?;
             self.screen = Screen::MainMenu {
                 selected: 0,
                 message: None,
@@ -718,6 +758,63 @@ fn run_drive(args: &[String]) -> ExitCode {
     };
     match drive::run(&options) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("130r: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_gallery(args: &[String]) -> ExitCode {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut width = gallery::DEFAULT_WIDTH;
+    let mut height = gallery::DEFAULT_HEIGHT;
+    let mut index = 0;
+    while index < args.len() {
+        let value = |index: usize| args.get(index + 1).map(String::as_str);
+        match args[index].as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            "--out" => {
+                let Some(raw) = value(index) else {
+                    return usage_error("--out needs a directory path");
+                };
+                out_dir = Some(PathBuf::from(raw));
+                index += 2;
+            }
+            "--width" | "--height" => {
+                let Some(raw) = value(index) else {
+                    return usage_error("--width and --height need a pixel size");
+                };
+                let parsed = raw.parse::<u32>();
+                let ok = matches!(parsed, Ok(v) if (160..=3840).contains(&v));
+                if !ok {
+                    return usage_error("--width and --height need a number from 160 to 3840");
+                }
+                if let Ok(v) = parsed {
+                    if args[index].as_str() == "--width" {
+                        width = v;
+                    } else {
+                        height = v;
+                    }
+                }
+                index += 2;
+            }
+            other => return usage_error(&format!("unknown option '{other}'")),
+        }
+    }
+    let Some(out_dir) = out_dir else {
+        return usage_error("gallery needs --out <dir>");
+    };
+    match gallery::render_gallery(&out_dir, width, height) {
+        Ok(files) => {
+            for file in files {
+                println!("wrote {}", file.display());
+            }
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             eprintln!("130r: {err}");
             ExitCode::FAILURE
