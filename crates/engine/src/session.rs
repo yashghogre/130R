@@ -44,6 +44,12 @@ pub struct SessionSnapshot {
     pub gear: i8,
     pub throttle: f64,
     pub brake: f64,
+    /// Automatic brake pedal applied by braking assist this tick, 0..=1.
+    pub assist_brake: f64,
+    /// Pedal-help throttle scale this tick, 0..=1 (1.0 when pedal help is off).
+    pub help_throttle: f64,
+    /// Pedal-help brake scale this tick, 0..=1 (1.0 when pedal help is off).
+    pub help_brake: f64,
     pub steer_input: f64,
     pub steer_angle: f64,
     /// Largest front-wheel angle the steering lock curve allows right now, rad.
@@ -239,20 +245,25 @@ impl Session {
         // pauses the session.
         self.handle_mfd(actions);
 
-        // Overtake Mode toggle (Advanced only; Beginner's automatic handling
-        // arrives with the Beginner scheme).
-        let advanced = self.sim.config.preset == Preset::Advanced;
-        if advanced && actions.overtake_toggle() && self.overtake_available {
+        // Overtake Mode: Beginner's energy assist switches it on whenever it is
+        // unlocked for the lap and ignores the manual toggle; Advanced toggles
+        // it by hand only while it is available.
+        let auto_overtake = self.sim.params().assists.auto_overtake_energy;
+        if auto_overtake {
+            self.overtake_active = self.overtake_available;
+        } else if actions.overtake_toggle() && self.overtake_available {
             self.overtake_active = !self.overtake_active;
         }
         if actions.reset() {
             self.overtake_active = false;
         }
-        // MFD settings survive a reset; the car state is re-synced afterwards.
+        // MFD settings survive a reset (manual or automatic off-track
+        // recovery); the car state is re-synced afterwards.
+        let prev_resets = self.sim.resets;
         let saved_mfd = self.driver_settings();
         self.sync_energy_state();
         self.sim.tick(actions);
-        if actions.reset() {
+        if self.sim.resets != prev_resets {
             self.restore_driver_settings(saved_mfd);
         }
         self.sync_energy_state();
@@ -341,10 +352,12 @@ impl Session {
         self.sector_start_ms = 0;
 
         // A new lap starts: Overtake Mode unlocked at the previous lap's
-        // detection point becomes available for this lap only.
+        // detection point becomes available for this lap only, and Beginner's
+        // energy assist switches it on for the whole lap automatically.
         self.overtake_available = self.overtake_pending;
         self.overtake_pending = false;
-        self.overtake_active = false;
+        self.overtake_active =
+            self.sim.params().assists.auto_overtake_energy && self.overtake_available;
         self.sync_energy_state();
     }
 
@@ -488,6 +501,9 @@ impl Session {
             gear: base.gear,
             throttle: base.throttle,
             brake: base.brake,
+            assist_brake: base.assist_brake,
+            help_throttle: base.help_throttle,
+            help_brake: base.help_brake,
             steer_input: base.steer_input,
             steer_angle: base.steer_angle,
             steer_lock_rad: steering_lock_angle(&self.sim.car, &self.sim.params()),

@@ -33,8 +33,15 @@ const SEED: u64 = 130;
 const RENDER_FPS: u64 = 60;
 /// Longest frame delta fed to the accumulator, ms (avoids a spiral after a stall).
 const MAX_FRAME_GAP_MS: u64 = 100;
-/// Control layout used for key lookup until the scheme pick arrives.
-const LAYOUT: Layout = Layout::Advanced;
+
+/// Key layout for a scheme: Beginner uses the WASD plus Boost layout, Advanced
+/// uses its full 2026 layout.
+pub(crate) fn layout_for(preset: Preset) -> Layout {
+    match preset {
+        Preset::Beginner => Layout::Beginner,
+        Preset::Advanced => Layout::Advanced,
+    }
+}
 
 /// How the session view exits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,16 +116,16 @@ fn circuit_title(track: &TrackGeometry) -> String {
     }
 }
 
-pub(crate) fn key_label(bindings: &Bindings, action: Action) -> String {
+pub(crate) fn key_label(bindings: &Bindings, layout: Layout, action: Action) -> String {
     bindings
-        .get(LAYOUT, action)
+        .get(layout, action)
         .map(|key| key.label())
         .unwrap_or_else(|| "-".to_string())
 }
 
-fn action_for_key(bindings: &Bindings, key: Key) -> Option<Action> {
+fn action_for_key(bindings: &Bindings, layout: Layout, key: Key) -> Option<Action> {
     bindings
-        .map(LAYOUT)
+        .map(layout)
         .iter()
         .find_map(|(action, bound)| (*bound == key).then_some(*action))
 }
@@ -161,12 +168,13 @@ fn edge_bit(action: Action) -> Option<u32> {
 /// setting.
 pub fn run(
     track_id: TrackId,
+    preset: Preset,
     bindings: &Bindings,
     settings: &Settings,
 ) -> Result<SessionOutcome, String> {
     let track = load_track(track_id)?;
     let config = SessionConfig {
-        preset: Preset::Advanced,
+        preset,
         calibration: SteeringCalibration::X,
         substeps: DEFAULT_SUBSTEPS,
         seed: SEED,
@@ -227,7 +235,8 @@ fn run_loop(
     bindings: &Bindings,
 ) -> LoopExit {
     let (cols, rows) = terminal::size().unwrap_or((120, 30));
-    let mut view = View::new(track, cols as usize, rows as usize, bindings);
+    let mut view = View::new(track, cols as usize, rows as usize, bindings, config.preset);
+    let layout = layout_for(config.preset);
     let mut state = PauseState::Running;
     let mut held = HeldKeys::new();
     let mut pending = ActionState::default();
@@ -255,6 +264,7 @@ fn run_loop(
                         &key,
                         &mut state,
                         bindings,
+                        layout,
                         &mut held,
                         &mut pending,
                         &mut || {},
@@ -326,12 +336,13 @@ pub(crate) fn handle_key(
     key: &KeyEvent,
     state: &mut PauseState,
     bindings: &Bindings,
+    layout: Layout,
     held: &mut HeldKeys,
     pending: &mut ActionState,
     camera_cycle: &mut dyn FnMut(),
 ) -> Option<SessionOutcome> {
     let core_key = crate::key_from_event(key);
-    let action = core_key.and_then(|key| action_for_key(bindings, key));
+    let action = core_key.and_then(|key| action_for_key(bindings, layout, key));
     let pressed = key.kind == KeyEventKind::Press;
     match *state {
         PauseState::ConfirmQuit => match key.code {
@@ -387,9 +398,51 @@ pub(crate) struct View {
     pub(crate) output: String,
     scratch: String,
     pub(crate) hints: String,
+    pub(crate) layout: Layout,
+    preset: Preset,
     title: String,
     pause_lines: [String; 4],
     confirm_lines: [String; 4],
+}
+
+/// Key hint row for the scheme: Beginner lists only its WASD plus Boost keys,
+/// Advanced lists every 2026 control.
+fn hints_for(bindings: &Bindings, layout: Layout, preset: Preset) -> String {
+    let mut hints = String::new();
+    match preset {
+        Preset::Beginner => {
+            let _ = write!(
+                hints,
+                " {} throttle  {} brake  {}/{} steer  {} Boost  {} pause  {} camera",
+                key_label(bindings, layout, Action::Throttle),
+                key_label(bindings, layout, Action::Brake),
+                key_label(bindings, layout, Action::SteerLeft),
+                key_label(bindings, layout, Action::SteerRight),
+                key_label(bindings, layout, Action::Boost),
+                key_label(bindings, layout, Action::Pause),
+                key_label(bindings, layout, Action::CameraCycle),
+            );
+        }
+        Preset::Advanced => {
+            let _ = write!(
+                hints,
+                " {} pause  {} reset to track  {}/{} half pedals  {}/{} shift  {} aero  {} overtake  {} Boost  {}/{} brake bias  {} MFD",
+                key_label(bindings, layout, Action::Pause),
+                key_label(bindings, layout, Action::ResetToTrack),
+                key_label(bindings, layout, Action::HalfThrottle),
+                key_label(bindings, layout, Action::HalfBrake),
+                key_label(bindings, layout, Action::GearDown),
+                key_label(bindings, layout, Action::GearUp),
+                key_label(bindings, layout, Action::ActiveAero),
+                key_label(bindings, layout, Action::OvertakeMode),
+                key_label(bindings, layout, Action::Boost),
+                key_label(bindings, layout, Action::BrakeBiasRearward),
+                key_label(bindings, layout, Action::BrakeBiasForward),
+                key_label(bindings, layout, Action::MfdOpen),
+            );
+        }
+    }
+    hints
 }
 
 impl View {
@@ -398,33 +451,30 @@ impl View {
         cols: usize,
         rows: usize,
         bindings: &Bindings,
+        preset: Preset,
     ) -> Self {
-        let mut hints = String::new();
-        let _ = write!(
-            hints,
-            " {} pause  {} reset to track  {}/{} half pedals  {}/{} shift  {} aero  {} overtake  {} Boost  {}/{} brake bias  {} MFD",
-            key_label(bindings, Action::Pause),
-            key_label(bindings, Action::ResetToTrack),
-            key_label(bindings, Action::HalfThrottle),
-            key_label(bindings, Action::HalfBrake),
-            key_label(bindings, Action::GearDown),
-            key_label(bindings, Action::GearUp),
-            key_label(bindings, Action::ActiveAero),
-            key_label(bindings, Action::OvertakeMode),
-            key_label(bindings, Action::Boost),
-            key_label(bindings, Action::BrakeBiasRearward),
-            key_label(bindings, Action::BrakeBiasForward),
-            key_label(bindings, Action::MfdOpen),
-        );
-        let pause_key = key_label(bindings, Action::Pause);
+        let layout = layout_for(preset);
+        let hints = hints_for(bindings, layout, preset);
+        let pause_key = key_label(bindings, layout, Action::Pause);
         Self {
             grid: Grid::new(cols.max(1), rows.max(1)),
-            map: TrackMap::new(track, cols.max(1), rows.max(1)),
+            map: TrackMap::new(
+                track,
+                cols.max(1),
+                rows.max(1),
+                preset.assists().racing_line,
+            ),
             colour: ColourMode::detect(),
             output: String::with_capacity(cols.max(1) * rows.max(1) * 8),
             scratch: String::with_capacity(128),
             hints,
-            title: format!("130R | {} | Time Trial | Advanced", circuit_title(track)),
+            layout,
+            preset,
+            title: format!(
+                "130R | {} | Time Trial | {}",
+                circuit_title(track),
+                preset.name()
+            ),
             pause_lines: [
                 "Session clock frozen.".to_string(),
                 String::new(),
@@ -442,7 +492,12 @@ impl View {
 
     pub(crate) fn resize(&mut self, track: &TrackGeometry, cols: usize, rows: usize) {
         self.grid.resize(cols.max(1), rows.max(1));
-        self.map = TrackMap::new(track, cols.max(1), rows.max(1));
+        self.map = TrackMap::new(
+            track,
+            cols.max(1),
+            rows.max(1),
+            self.preset.assists().racing_line,
+        );
     }
 
     fn render(
@@ -542,7 +597,14 @@ impl View {
             false,
             format_args!("THR"),
         );
-        col = draw_bar(grid, col + 1, 1, s.throttle, 8, INK_GOOD);
+        // Pedal bars show what the car receives: braking assist adds brake and
+        // cuts throttle, so the bars move even when no brake key is held.
+        let shown_throttle = if s.assist_brake > 0.0 {
+            0.0
+        } else {
+            s.throttle
+        };
+        col = draw_bar(grid, col + 1, 1, shown_throttle, 8, INK_GOOD);
         col = put_fmt(
             grid,
             scratch,
@@ -552,7 +614,7 @@ impl View {
             false,
             format_args!("BRK"),
         );
-        col = draw_bar(grid, col + 1, 1, s.brake, 6, INK_BAD);
+        col = draw_bar(grid, col + 1, 1, s.brake.max(s.assist_brake), 6, INK_BAD);
         col = put_fmt(
             grid,
             scratch,
@@ -795,7 +857,10 @@ impl View {
             any = true;
         }
         if !any {
-            let _ = grid.put_str(col + 1, 4, " OK", INK_GOOD, true);
+            col = grid.put_str(col + 1, 4, " OK", INK_GOOD, true);
+        }
+        if s.preset.assists().racing_line {
+            let _ = grid.put_str(col + 1, 4, " RACING LINE ON", INK_GOOD, true);
         }
     }
 
@@ -1276,16 +1341,21 @@ fn draw_bar(grid: &mut Grid, col: usize, row: usize, value: f64, width: usize, i
 }
 
 /// One-line pause/quit status text for the 3D view's bottom status row.
-pub(crate) fn status_line(state: PauseState, camera: Camera, bindings: &Bindings) -> String {
+pub(crate) fn status_line(
+    state: PauseState,
+    camera: Camera,
+    bindings: &Bindings,
+    layout: Layout,
+) -> String {
     match state {
         PauseState::Running => format!(
             " Camera: {}   {} cycles camera   resolution steps automatically",
             camera.label(),
-            key_label(bindings, Action::CameraCycle)
+            key_label(bindings, layout, Action::CameraCycle)
         ),
         PauseState::Paused => format!(
             " PAUSED - session clock frozen.   {} resume   Q quit session",
-            key_label(bindings, Action::Pause)
+            key_label(bindings, layout, Action::Pause)
         ),
         PauseState::ConfirmQuit => {
             " Quit session? Your lap times will be lost.   Y quit to main menu   N keep driving"

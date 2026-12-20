@@ -503,6 +503,12 @@ pub trait TrackModel {
     fn is_on_track(&self, s_m: f64, d_m: f64) -> bool;
     /// True when `s` is inside a Straight Mode zone.
     fn in_straight_zone(&self, s_m: f64) -> bool;
+    /// Racing-line target speed at `s_m`, km/h, or `None` for a track without
+    /// a racing-line speed profile (such as the flat test track).
+    fn racing_line_speed_kmh(&self, s_m: f64) -> Option<f64> {
+        let _ = s_m;
+        None
+    }
 }
 
 /// A validated track pack with precomputed centreline frames and the queries
@@ -534,6 +540,38 @@ impl TrackGeometry {
 
     pub fn frame(&self, s_m: f64) -> Frame {
         self.samples.at_s(s_m)
+    }
+
+    /// Target speed of the track pack's racing-line speed profile at `s_m`,
+    /// km/h, interpolated linearly between centreline points. `None` when the
+    /// pack has no usable profile (one value per centreline point is required).
+    pub fn racing_line_speed_kmh(&self, s_m: f64) -> Option<f64> {
+        let speeds = &self.pack.racing_line.speed_kmh;
+        let frames = self.samples.frames();
+        let length = self.samples.length_m();
+        if speeds.len() != frames.len() || frames.is_empty() || length <= 0.0 {
+            return None;
+        }
+        let s = s_m.rem_euclid(length);
+        let next_index = frames.partition_point(|frame| frame.s_m <= s);
+        if next_index == 0 {
+            return Some(speeds[0]);
+        }
+        let index = next_index - 1;
+        let next = (index + 1) % frames.len();
+        let start_s = frames[index].s_m;
+        let end_s = if next == 0 {
+            frames[next].s_m + length
+        } else {
+            frames[next].s_m
+        };
+        let span = end_s - start_s;
+        let t = if span > 0.0 {
+            ((s - start_s) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Some(speeds[index] + (speeds[next] - speeds[index]) * t)
     }
 
     /// Left and right half-widths at `s_m`, metres.
@@ -750,6 +788,10 @@ impl TrackModel for TrackGeometry {
 
     fn in_straight_zone(&self, s_m: f64) -> bool {
         TrackGeometry::in_straight_zone(self, s_m)
+    }
+
+    fn racing_line_speed_kmh(&self, s_m: f64) -> Option<f64> {
+        TrackGeometry::racing_line_speed_kmh(self, s_m)
     }
 }
 

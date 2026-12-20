@@ -503,6 +503,15 @@ impl Preset {
             _ => None,
         }
     }
+
+    /// The internal assist flags for this preset: Beginner turns every aid on,
+    /// Advanced leaves every aid off.
+    pub fn assists(self) -> Assists {
+        match self {
+            Preset::Beginner => Assists::beginner(),
+            Preset::Advanced => Assists::default(),
+        }
+    }
 }
 
 /// Blind A/B steering calibrations. The player sees only "X" or "Y"; the
@@ -688,6 +697,7 @@ impl InputParams {
     /// Builds the input-layer parameters for a preset and steering calibration.
     pub fn for_preset(preset: Preset, calibration: SteeringCalibration) -> Self {
         let steering = steering_cal(calibration);
+        let assists = preset.assists();
         match preset {
             Preset::Advanced => Self {
                 lock_grip_multiple: steering.advanced_lock_multiple,
@@ -698,15 +708,11 @@ impl InputParams {
                 brake_rise: ADVANCED_BRAKE_RISE_S,
                 brake_fall: ADVANCED_BRAKE_FALL_S,
                 half_pedal_level: HALF_PEDAL_LEVEL,
-                auto_gearbox: false,
+                auto_gearbox: assists.auto_gearbox,
                 auto_up_rpm: AUTO_UPSHIFT_RPM,
                 auto_down_rpm: AUTO_DOWNSHIFT_RPM,
                 auto_down_max_rpm: AUTO_DOWNSHIFT_MAX_RPM,
-                assists: Assists {
-                    traction_control: false,
-                    abs: false,
-                    pedal_help: false,
-                },
+                assists,
             },
             Preset::Beginner => Self {
                 lock_grip_multiple: steering.beginner_lock_fraction,
@@ -717,22 +723,18 @@ impl InputParams {
                 brake_rise: BEGINNER_BRAKE_RISE_S,
                 brake_fall: BEGINNER_BRAKE_FALL_S,
                 half_pedal_level: HALF_PEDAL_LEVEL,
-                auto_gearbox: true,
+                auto_gearbox: assists.auto_gearbox,
                 auto_up_rpm: AUTO_UPSHIFT_RPM,
                 auto_down_rpm: AUTO_DOWNSHIFT_RPM,
                 auto_down_max_rpm: AUTO_DOWNSHIFT_MAX_RPM,
-                assists: Assists {
-                    traction_control: true,
-                    abs: true,
-                    pedal_help: true,
-                },
+                assists,
             },
         }
     }
 
     /// Steer-in time for this preset, s.
     pub fn steer_rise_time(&self) -> f64 {
-        if self.auto_gearbox {
+        if self.assists.steering_assist {
             self.steering.beginner_rise_time
         } else {
             self.steering.rise_time
@@ -871,12 +873,16 @@ impl DriverInput {
             self.brake = (self.brake - brake_rate * dt).max(brake_target);
         }
 
-        // Gearbox: automatic in Beginner, paddle edges in Advanced.
+        // Gearbox: automatic in Beginner, paddle edges in Advanced. The
+        // automatic box ignores manual shift actions, and throttle while in
+        // reverse or neutral walks back up to first gear so the reduced
+        // Beginner key set cannot get stuck in reverse.
         let (shift_up, shift_down) = if params.auto_gearbox {
             let gear = car.state.gear;
             let rpm = car.current_rpm();
             let idle = car.state.shift_timer <= 0.0;
-            let up = idle && (1..8).contains(&gear) && rpm > params.auto_up_rpm;
+            let leave_low = idle && gear <= 0 && actions.throttle();
+            let up = leave_low || (idle && (1..8).contains(&gear) && rpm > params.auto_up_rpm);
             let down = idle
                 && (2..=8).contains(&gear)
                 && rpm < params.auto_down_rpm

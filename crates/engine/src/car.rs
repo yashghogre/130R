@@ -616,12 +616,59 @@ pub struct CarControls {
     pub shift_down: bool,
 }
 
-/// Driver aids that act on the car itself (steering assist lives in the input layer).
+/// Independent flags for every driver aid. `Default` turns every aid off (the
+/// Advanced preset) and [`Assists::beginner`] turns every v1 aid on (the
+/// Beginner preset). The flags stay independent even though v1 exposes only
+/// the two fixed presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Assists {
+    /// Grip-limited steering assist: 0.30 s ramp and a lock below the grip limit.
+    pub steering_assist: bool,
+    /// Full traction control: cuts rear drive torque when the rears spin.
     pub traction_control: bool,
+    /// Anti-lock brakes: releases brake torque when a wheel would lock.
     pub abs: bool,
+    /// Automatic braking for corners from the track's racing-line speed profile.
+    pub braking_assist: bool,
+    /// Slip-limited pedal help on throttle and brake.
     pub pedal_help: bool,
+    /// Full racing line drawn in the 3D view and Textmode.
+    pub racing_line: bool,
+    /// Automatic gearbox; manual shift actions are ignored.
+    pub auto_gearbox: bool,
+    /// Automatic Active Aero: Straight Mode on full throttle inside a zone.
+    pub auto_active_aero: bool,
+    /// Automatic Overtake Mode and energy management on unlocked laps; Boost
+    /// still deploys only while its hold key is pressed.
+    pub auto_overtake_energy: bool,
+    /// Automatic return to the track after leaving it.
+    pub off_track_recovery: bool,
+    /// Reserved hook for the assisted race start (launch assist arrives with
+    /// the race start sequence); no behaviour yet.
+    pub launch_assist: bool,
+    /// Reserved hook for Pit Assist (pit entry, limiter and release arrive
+    /// with pit stops); no behaviour yet.
+    pub pit_assist: bool,
+}
+
+impl Assists {
+    /// The Beginner preset: every aid on, including the launch and pit hooks.
+    pub fn beginner() -> Self {
+        Self {
+            steering_assist: true,
+            traction_control: true,
+            abs: true,
+            braking_assist: true,
+            pedal_help: true,
+            racing_line: true,
+            auto_gearbox: true,
+            auto_active_aero: true,
+            auto_overtake_energy: true,
+            off_track_recovery: true,
+            launch_assist: true,
+            pit_assist: true,
+        }
+    }
 }
 
 /// Complete car state, including the telemetry the HUD and assists read.
