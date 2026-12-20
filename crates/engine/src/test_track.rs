@@ -7,6 +7,9 @@
 
 use std::f64::consts::PI;
 
+use crate::track::TrackModel;
+pub use crate::track::TrackPoint;
+
 /// Radius of the two semicircular corners, m (prototype geometry).
 pub const TEST_TRACK_RADIUS_M: f64 = 120.0;
 /// Length of each straight, m (prototype geometry).
@@ -15,14 +18,6 @@ pub const TEST_TRACK_STRAIGHT_M: f64 = 500.0;
 pub const TEST_TRACK_HALF_WIDTH_M: f64 = 6.0;
 /// Trim at each end of the straights where Straight Mode zones start and end, m (prototype).
 pub const STRAIGHT_ZONE_MARGIN_M: f64 = 15.0;
-
-/// A point in track coordinates: arc length `s` and signed lateral offset `d`
-/// (positive to the left of the direction of travel).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TrackPoint {
-    pub s: f64,
-    pub d: f64,
-}
 
 /// Stadium-shaped flat test track.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -146,5 +141,27 @@ impl TestTrack {
         let s = self.wrap_s(s);
         (s >= self.straight && s < self.s_corner1_end)
             || (s >= self.s_straight2_end && s < self.length)
+    }
+}
+
+impl TrackModel for TestTrack {
+    fn length_m(&self) -> f64 {
+        self.length
+    }
+
+    fn centerline(&self, s_m: f64) -> (f64, f64, f64) {
+        TestTrack::centerline(self, s_m)
+    }
+
+    fn project(&self, x: f64, y: f64) -> TrackPoint {
+        TestTrack::project(self, x, y)
+    }
+
+    fn is_on_track(&self, _s_m: f64, d_m: f64) -> bool {
+        TestTrack::is_on_track(self, d_m)
+    }
+
+    fn in_straight_zone(&self, s_m: f64) -> bool {
+        TestTrack::in_straight_zone(self, s_m)
     }
 }

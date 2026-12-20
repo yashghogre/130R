@@ -78,6 +78,7 @@ enum Pumped {
 struct TerminalSession {
     parser: Parser,
     output: Receiver<Vec<u8>>,
+    raw: Vec<u8>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
 }
@@ -150,6 +151,7 @@ impl TerminalSession {
                 0,
             ),
             output,
+            raw: Vec::new(),
             writer,
             child,
         }
@@ -158,6 +160,7 @@ impl TerminalSession {
     fn pump(&mut self, wait: Duration) -> Pumped {
         match self.output.recv_timeout(wait) {
             Ok(chunk) => {
+                self.raw.extend_from_slice(&chunk);
                 self.parser.process(&chunk);
                 Pumped::Data
             }
@@ -168,22 +171,48 @@ impl TerminalSession {
 
     /// Feeds output into the screen model until every needle is visible.
     fn wait_for_screen(&mut self, needles: &[&str]) {
+        let label = format!("{needles:?}");
+        self.wait_until(&label, |screen| {
+            needles.iter().all(|needle| screen.contains(needle))
+        });
+    }
+
+    /// Feeds output into the screen model until `predicate` holds.
+    fn wait_until(&mut self, label: &str, predicate: impl Fn(&str) -> bool) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let screen = self.parser.screen().contents();
-            if needles.iter().all(|needle| screen.contains(needle)) {
+            if predicate(&screen) {
                 return;
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for {needles:?}; screen was:\n{screen}"
+                "timed out waiting for {label}; screen was:\n{screen}"
             );
-            let wait = (deadline - Instant::now()).min(Duration::from_millis(50));
+            let wait = (deadline - Instant::now()).min(Duration::from_millis(20));
             if let Pumped::Closed = self.pump(wait) {
                 let screen = self.parser.screen().contents();
-                panic!("130r exited before showing {needles:?}; screen was:\n{screen}");
+                panic!("130r exited before {label}; screen was:\n{screen}");
             }
         }
+    }
+
+    /// Pumps output for `duration` without needing any screen change.
+    fn pump_for(&mut self, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            if let Pumped::Closed = self.pump(remaining.min(Duration::from_millis(20))) {
+                return;
+            }
+        }
+    }
+
+    fn raw_text(&self) -> String {
+        String::from_utf8_lossy(&self.raw).into_owned()
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -710,5 +739,275 @@ fn drive_records_a_log_that_replays_headlessly() {
         .and_then(|value| value.parse().ok())
         .expect("replay prints a tick count");
     assert!(ticks > 0, "recorded log should contain ticks");
+    assert!(stdout.contains("history_hash: 0x"), "stdout: {stdout}");
+}
+
+fn hud_token(screen: &str, label: &str) -> Option<String> {
+    screen
+        .lines()
+        .find(|line| line.contains(label))
+        .and_then(|line| {
+            let start = line.find(label)? + label.len();
+            line[start..].split_whitespace().next().map(str::to_string)
+        })
+}
+
+fn hud_speed_kmh(screen: &str) -> Option<f64> {
+    hud_token(screen, "SPEED").and_then(|value| value.parse().ok())
+}
+
+fn hud_gear(screen: &str) -> Option<String> {
+    hud_token(screen, "GEAR")
+}
+
+fn hud_current_lap(screen: &str) -> Option<String> {
+    hud_token(screen, "CURRENT")
+}
+
+fn contains_heading_arrow(screen: &str) -> bool {
+    screen.chars().any(|ch| "→↗↑↖←↙↓↘".contains(ch))
+}
+
+fn enter_monza_session(session: &mut TerminalSession) {
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Advanced",
+        "SPEED",
+        "GEAR",
+        "LAP 1",
+        "CURRENT 0:00.000",
+        "LAST -:--.---",
+        "BEST -:--.---",
+        "S1 --.---",
+        "S2 --.---",
+        "S3 --.---",
+        "DELTA --.---",
+        "Esc pause",
+        "R reset to track",
+    ]);
+}
+
+#[test]
+fn menu_time_trial_drives_monza_in_textmode_with_pause_and_quit_confirmation() {
+    let dir = TempDir::new("monza-drive");
+    seed_profile(dir.path(), "Yash");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    enter_monza_session(&mut session);
+
+    let screen = session.parser.screen().contents();
+    assert!(
+        session.parser.screen().alternate_screen(),
+        "the session should use the alternate screen"
+    );
+    assert!(
+        session.parser.screen().hide_cursor(),
+        "the session should hide the cursor"
+    );
+    assert!(
+        screen.contains('█') && screen.contains('▓'),
+        "the Textmode map should draw the track and gate lines; screen:\n{screen}"
+    );
+    assert!(
+        contains_heading_arrow(&screen),
+        "the Textmode map should show the car heading arrow; screen:\n{screen}"
+    );
+    assert_eq!(hud_speed_kmh(&screen), Some(0.0));
+    assert_eq!(hud_gear(&screen).as_deref(), Some("1"));
+
+    // Hold throttle via repeated presses (the PTY has no key-release events).
+    session.send(&[b'w'; 12]);
+    session.wait_until("speed above zero", |screen| {
+        hud_speed_kmh(screen).is_some_and(|speed| speed > 0.0)
+    });
+
+    // Upshift to second gear with the Advanced gear-up key.
+    session.send(b"e");
+    session.wait_until("gear 2", |screen| hud_gear(screen).as_deref() == Some("2"));
+
+    // Reset to track: the HUD counts the reset and shows the hint.
+    session.send(b"r");
+    session.wait_for_screen(&["RESETS 1"]);
+
+    // Esc pauses and freezes the session clock.
+    session.send(b"\x1b");
+    session.wait_for_screen(&[
+        "PAUSED",
+        "Session clock frozen.",
+        "Esc  Resume",
+        "Q    Quit session",
+    ]);
+    let frozen = hud_current_lap(&session.parser.screen().contents()).expect("current lap on HUD");
+    session.pump_for(Duration::from_millis(350));
+    let still = hud_current_lap(&session.parser.screen().contents()).expect("current lap on HUD");
+    assert_eq!(
+        still, frozen,
+        "the session clock must not advance while paused"
+    );
+    assert!(session.parser.screen().contents().contains("PAUSED"));
+
+    // Q asks for confirmation; N cancels back to the pause overlay.
+    session.send(b"q");
+    session.wait_for_screen(&[
+        "Quit session?",
+        "Your lap times will be lost.",
+        "Y    Quit to main menu",
+        "N    Keep driving",
+    ]);
+    session.send(b"n");
+    session.wait_until("back to paused", |screen| {
+        screen.contains("PAUSED") && !screen.contains("Quit session?")
+    });
+
+    // Q then Y quits the session back to the main menu.
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    assert!(
+        session.parser.screen().alternate_screen(),
+        "the main menu stays in the alternate screen"
+    );
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn ctrl_c_during_a_monza_session_restores_the_terminal() {
+    let dir = TempDir::new("monza-ctrl-c");
+    seed_profile(dir.path(), "Yash");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    enter_monza_session(&mut session);
+
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn textmode_uses_24_bit_colour_and_a_256_colour_fallback() {
+    let dir = TempDir::new("monza-colour");
+    seed_profile(dir.path(), "Yash");
+    let config_dir = dir.path().to_str().expect("utf-8 temp config dir");
+
+    // 24-bit colour when COLORTERM says truecolor.
+    let mut truecolor =
+        TerminalSession::spawn(&[("130R_CONFIG_DIR", config_dir), ("COLORTERM", "truecolor")]);
+    enter_monza_session(&mut truecolor);
+    let raw = truecolor.raw_text();
+    assert!(
+        raw.contains("\x1b[38;2;"),
+        "24-bit colour escapes missing from Textmode output"
+    );
+    let screen = truecolor.parser.screen().contents();
+    assert!(screen.contains('█') && contains_heading_arrow(&screen));
+    truecolor.send(&[0x03]);
+    assert_eq!(truecolor.wait_for_exit().exit_code(), 0);
+    truecolor.drain_output();
+    truecolor.assert_terminal_restored();
+
+    // 256-colour fallback when COLORTERM is not truecolor.
+    let mut fallback =
+        TerminalSession::spawn(&[("130R_CONFIG_DIR", config_dir), ("COLORTERM", "")]);
+    enter_monza_session(&mut fallback);
+    let raw = fallback.raw_text();
+    assert!(
+        raw.contains("\x1b[38;5;"),
+        "256-colour escapes missing from fallback Textmode output"
+    );
+    assert!(
+        !raw.contains("\x1b[38;2;"),
+        "256-colour fallback must not emit 24-bit escapes"
+    );
+    let screen = fallback.parser.screen().contents();
+    assert!(
+        screen.contains("SPEED")
+            && screen.contains("S1")
+            && screen.contains("DELTA")
+            && screen.contains('█')
+            && contains_heading_arrow(&screen),
+        "256-colour Textmode should stay readable; screen:\n{screen}"
+    );
+    fallback.send(&[0x03]);
+    assert_eq!(fallback.wait_for_exit().exit_code(), 0);
+    fallback.drain_output();
+    fallback.assert_terminal_restored();
+}
+
+#[test]
+fn a_menu_session_records_a_log_that_replays_headlessly_on_monza() {
+    let dir = TempDir::new("monza-log");
+    seed_profile(dir.path(), "Yash");
+    let path = std::env::temp_dir().join(format!("130r-monza-pty-{}.bin", std::process::id()));
+    let _ = fs::remove_file(&path);
+    let path_text = path.to_str().expect("temp path is UTF-8").to_string();
+    let config_dir = dir.path().to_str().expect("utf-8 temp config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config_dir),
+        ("130R_SESSION_LOG", &path_text),
+    ]);
+    enter_monza_session(&mut session);
+
+    session.send(&[b'w'; 12]);
+    session.wait_until("speed above zero", |screen| {
+        hud_speed_kmh(screen).is_some_and(|speed| speed > 0.0)
+    });
+    session.send(b"e");
+    session.wait_until("gear 2", |screen| hud_gear(screen).as_deref() == Some("2"));
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    assert!(path.exists(), "the session should save its input log");
+    let saved = engine::InputLog::load(&path).expect("load the session log");
+    assert_eq!(saved.track, engine::TrackId::Monza);
+    assert_eq!(saved.preset, engine::Preset::Advanced);
+    assert_eq!(saved.substeps, engine::DEFAULT_SUBSTEPS);
+    assert!(saved.tick_count() > 0);
+    assert!(
+        saved.actions.iter().any(|action| action.throttle()),
+        "the throttle key should be logged as a canonical action"
+    );
+    assert!(
+        saved.actions.iter().any(|action| action.shift_up()),
+        "the gear-up key should be logged as a canonical action"
+    );
+
+    let first = Command::new(env!("CARGO_BIN_EXE_130r"))
+        .args(["replay", &path_text])
+        .output()
+        .expect("run 130r replay on the Monza log");
+    let second = Command::new(env!("CARGO_BIN_EXE_130r"))
+        .args(["replay", &path_text])
+        .output()
+        .expect("run 130r replay again");
+    let _ = fs::remove_file(&path);
+    assert!(
+        first.status.success(),
+        "replay failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        first.stdout, second.stdout,
+        "Monza replay must be deterministic"
+    );
+    let stdout = String::from_utf8(first.stdout).expect("utf-8 replay output");
+    assert!(stdout.contains("track: monza"), "stdout: {stdout}");
+    assert!(
+        stdout.contains(&format!("ticks: {}", saved.tick_count())),
+        "stdout: {stdout}"
+    );
     assert!(stdout.contains("history_hash: 0x"), "stdout: {stdout}");
 }

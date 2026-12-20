@@ -1,0 +1,432 @@
+//! Textmode cell-grid presenter: a reused cell grid, a palette that renders in
+//! 24-bit colour or 256-colour fallback, and the static Monza map layer.
+
+use std::env;
+use std::f64::consts::PI;
+use std::fmt::Write as _;
+
+use engine::session::Pose;
+use engine::track::TrackGeometry;
+
+/// Whether the terminal gets 24-bit colour or the 256-colour fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColourMode {
+    TrueColor,
+    Ansi256,
+}
+
+impl ColourMode {
+    /// Reads the terminal environment: `COLORTERM` naming truecolor or 24bit
+    /// selects 24-bit colour; anything else uses the 256-colour fallback.
+    pub fn detect() -> Self {
+        match env::var("COLORTERM") {
+            Ok(value) => {
+                let lower = value.to_ascii_lowercase();
+                if lower.contains("truecolor") || lower.contains("24bit") {
+                    ColourMode::TrueColor
+                } else {
+                    ColourMode::Ansi256
+                }
+            }
+            Err(_) => ColourMode::Ansi256,
+        }
+    }
+}
+
+/// One palette entry with its 24-bit RGB value and nearest xterm-256 index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ink {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub c256: u8,
+}
+
+pub const INK_DEFAULT: Ink = Ink {
+    r: 220,
+    g: 225,
+    b: 230,
+    c256: 252,
+};
+pub const INK_LABEL: Ink = Ink {
+    r: 120,
+    g: 170,
+    b: 210,
+    c256: 110,
+};
+pub const INK_VALUE: Ink = Ink {
+    r: 240,
+    g: 244,
+    b: 248,
+    c256: 255,
+};
+pub const INK_ACCENT: Ink = Ink {
+    r: 255,
+    g: 215,
+    b: 80,
+    c256: 226,
+};
+pub const INK_GOOD: Ink = Ink {
+    r: 90,
+    g: 220,
+    b: 120,
+    c256: 82,
+};
+pub const INK_BAD: Ink = Ink {
+    r: 255,
+    g: 100,
+    b: 100,
+    c256: 196,
+};
+pub const INK_WARN: Ink = Ink {
+    r: 255,
+    g: 170,
+    b: 70,
+    c256: 208,
+};
+pub const INK_SECTOR: Ink = Ink {
+    r: 90,
+    g: 220,
+    b: 255,
+    c256: 51,
+};
+pub const INK_PURPLE: Ink = Ink {
+    r: 205,
+    g: 140,
+    b: 255,
+    c256: 141,
+};
+pub const INK_ROAD: Ink = Ink {
+    r: 110,
+    g: 120,
+    b: 135,
+    c256: 244,
+};
+pub const INK_START: Ink = Ink {
+    r: 255,
+    g: 255,
+    b: 255,
+    c256: 231,
+};
+pub const INK_CAR: Ink = Ink {
+    r: 255,
+    g: 230,
+    b: 60,
+    c256: 226,
+};
+pub const INK_DIM: Ink = Ink {
+    r: 120,
+    g: 125,
+    b: 135,
+    c256: 242,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cell {
+    ch: char,
+    ink: Ink,
+    bold: bool,
+}
+
+const BLANK: Cell = Cell {
+    ch: ' ',
+    ink: INK_DEFAULT,
+    bold: false,
+};
+
+/// Reusable cell grid. Cleared and rewritten each frame; resized only when the
+/// terminal size changes.
+pub struct Grid {
+    cols: usize,
+    rows: usize,
+    cells: Vec<Cell>,
+}
+
+impl Grid {
+    pub fn new(cols: usize, rows: usize) -> Self {
+        Self {
+            cols,
+            rows,
+            cells: vec![BLANK; cols * rows],
+        }
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.cols = cols;
+        self.rows = rows;
+        self.cells.clear();
+        self.cells.resize(cols * rows, BLANK);
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn clear(&mut self) {
+        self.cells.fill(BLANK);
+    }
+
+    pub fn put(&mut self, col: usize, row: usize, ch: char, ink: Ink, bold: bool) {
+        if col < self.cols && row < self.rows {
+            self.cells[row * self.cols + col] = Cell { ch, ink, bold };
+        }
+    }
+
+    /// Writes text left to right from `col`; returns the column after the text.
+    pub fn put_str(&mut self, col: usize, row: usize, text: &str, ink: Ink, bold: bool) -> usize {
+        let mut at = col;
+        for ch in text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            self.put(at, row, ch, ink, bold);
+            at += 1;
+        }
+        at
+    }
+
+    /// Renders the grid as ANSI cursor-addressed rows, switching colour only
+    /// when the ink changes to keep each frame small.
+    pub fn render(&self, mode: ColourMode, out: &mut String) {
+        out.clear();
+        out.push_str("\x1b[H");
+        let mut current: Option<(Ink, bool)> = None;
+        for row in 0..self.rows {
+            if row > 0 {
+                let _ = write!(out, "\x1b[{};1H", row + 1);
+            }
+            for col in 0..self.cols {
+                let cell = self.cells[row * self.cols + col];
+                if current != Some((cell.ink, cell.bold)) {
+                    out.push_str("\x1b[0m");
+                    match mode {
+                        ColourMode::TrueColor => {
+                            let _ = write!(
+                                out,
+                                "\x1b[38;2;{};{};{}m",
+                                cell.ink.r, cell.ink.g, cell.ink.b
+                            );
+                        }
+                        ColourMode::Ansi256 => {
+                            let _ = write!(out, "\x1b[38;5;{}m", cell.ink.c256);
+                        }
+                    }
+                    if cell.bold {
+                        out.push_str("\x1b[1m");
+                    }
+                    current = Some((cell.ink, cell.bold));
+                }
+                out.push(cell.ch);
+            }
+        }
+        out.push_str("\x1b[0m");
+    }
+}
+
+/// Heading arrows in 45 degree steps starting at `+x` (east, screen right).
+const ARROWS: [char; 8] = ['→', '↗', '↑', '↖', '←', '↙', '↓', '↘'];
+
+/// Arrow character for a heading in radians, counter-clockwise from `+x`.
+pub fn heading_arrow(yaw: f64) -> char {
+    let octant = (yaw / (PI / 4.0)).round() as i32;
+    ARROWS[octant.rem_euclid(8) as usize]
+}
+
+/// How world axes map onto the terminal grid. North-up uses east to the right
+/// and north up; Rotated turns the map a quarter turn so a long north-south
+/// circuit (such as Monza) uses the width of the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapOrientation {
+    NorthUp,
+    Rotated,
+}
+
+/// Static Monza map rasterised once per terminal size, plus the transform from
+/// world metres to cells for drawing the car.
+pub struct TrackMap {
+    cols: usize,
+    map_rows: usize,
+    row_offset: usize,
+    orientation: MapOrientation,
+    center_u: f64,
+    center_v: f64,
+    cell_w: f64,
+    base: Vec<Cell>,
+}
+
+impl TrackMap {
+    /// Builds the map layer for terminal rows `row_offset..screen_rows - 1`
+    /// (the last row is reserved for the hint line).
+    pub fn new(track: &TrackGeometry, cols: usize, screen_rows: usize) -> Self {
+        let row_offset = 5usize.min(screen_rows.saturating_sub(1));
+        let map_rows = screen_rows.saturating_sub(row_offset + 1).max(1);
+        let frames = track.samples().frames();
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_z = f64::INFINITY;
+        let mut max_z = f64::NEG_INFINITY;
+        for frame in frames {
+            min_x = min_x.min(frame.x);
+            max_x = max_x.max(frame.x);
+            min_z = min_z.min(frame.z);
+            max_z = max_z.max(frame.z);
+        }
+        if !min_x.is_finite() || !min_z.is_finite() {
+            min_x = -1.0;
+            max_x = 1.0;
+            min_z = -1.0;
+            max_z = 1.0;
+        }
+        let center_x = 0.5 * (min_x + max_x);
+        let center_z = 0.5 * (min_z + max_z);
+        let x_range = (max_x - min_x).max(1.0);
+        let z_range = (max_z - min_z).max(1.0);
+        let avail_cols = cols.saturating_sub(2).max(1) as f64;
+        let avail_rows = map_rows.saturating_sub(1).max(1) as f64;
+        // Character cells are about twice as tall as wide.
+        let cell_w_north = (x_range / avail_cols).max(z_range / (2.0 * avail_rows));
+        let cell_w_rotated = (z_range / avail_cols).max(x_range / (2.0 * avail_rows));
+        let (orientation, center_u, center_v, cell_w) = if cell_w_rotated < cell_w_north {
+            (MapOrientation::Rotated, center_z, center_x, cell_w_rotated)
+        } else {
+            (MapOrientation::NorthUp, center_x, center_z, cell_w_north)
+        };
+        let mut map = Self {
+            cols,
+            map_rows,
+            row_offset,
+            orientation,
+            center_u,
+            center_v,
+            cell_w: cell_w.max(1e-6),
+            base: vec![BLANK; cols * map_rows],
+        };
+
+        // Road ribbon: centreline polyline, closing the loop.
+        for index in 0..frames.len() {
+            let a = frames[index];
+            let b = frames[(index + 1) % frames.len()];
+            map.line(a.x, a.z, b.x, b.z, INK_ROAD);
+        }
+
+        // Start/finish line and the two sector lines across the track width.
+        map.cross_line(track, 0.0, INK_START, 'S');
+        let pack = track.pack();
+        for (index, sector) in pack.sectors.iter().enumerate().take(2) {
+            let marker = char::from_digit(index as u32 + 1, 10).unwrap_or('|');
+            map.cross_line(track, sector.end_s_m, INK_SECTOR, marker);
+        }
+        map
+    }
+
+    fn uv(&self, x: f64, z: f64) -> (f64, f64) {
+        match self.orientation {
+            MapOrientation::NorthUp => (x, z),
+            MapOrientation::Rotated => (z, x),
+        }
+    }
+
+    fn cell_of(&self, x: f64, z: f64) -> (usize, usize) {
+        let (u, v) = self.uv(x, z);
+        let cell_h = 2.0 * self.cell_w;
+        let col_f = ((u - self.center_u) / self.cell_w + (self.cols as f64 - 1.0) / 2.0).round();
+        let row_f = ((self.center_v - v) / cell_h + (self.map_rows as f64 - 1.0) / 2.0).round();
+        let col = (col_f as isize).clamp(0, self.cols.saturating_sub(1) as isize) as usize;
+        let row = (row_f as isize).clamp(0, self.map_rows.saturating_sub(1) as isize) as usize;
+        (col, row)
+    }
+
+    fn screen_yaw(&self, yaw: f64) -> f64 {
+        match self.orientation {
+            MapOrientation::NorthUp => yaw,
+            // u = z (right) and v = x (up): screen angle is pi/2 - yaw.
+            MapOrientation::Rotated => std::f64::consts::FRAC_PI_2 - yaw,
+        }
+    }
+
+    fn put_base(&mut self, col: usize, row: usize, ch: char, ink: Ink, bold: bool) {
+        if col < self.cols && row < self.map_rows {
+            self.base[row * self.cols + col] = Cell { ch, ink, bold };
+        }
+    }
+
+    fn line(&mut self, x0: f64, z0: f64, x1: f64, z1: f64, ink: Ink) {
+        let (c0, r0) = self.cell_of(x0, z0);
+        let (c1, r1) = self.cell_of(x1, z1);
+        let (c0, r0, c1, r1) = (c0 as isize, r0 as isize, c1 as isize, r1 as isize);
+        let steps = (c1 - c0).abs().max((r1 - r0).abs()).max(1);
+        for step in 0..=steps {
+            let t = step as f64 / steps as f64;
+            let col = c0 + ((c1 - c0) as f64 * t).round() as isize;
+            let row = r0 + ((r1 - r0) as f64 * t).round() as isize;
+            if col >= 0 && row >= 0 {
+                self.put_base(col as usize, row as usize, '█', ink, false);
+            }
+        }
+    }
+
+    /// Draws a short gate perpendicular to the track at `s_m`: a line of cells
+    /// with a marker character at the centre. At this map scale the track is
+    /// one cell wide, so a fixed-size gate keeps the line readable.
+    fn cross_line(&mut self, track: &TrackGeometry, s_m: f64, ink: Ink, marker: char) {
+        let frame = track.frame(s_m);
+        let (col, row) = self.cell_of(frame.x, frame.z);
+        let (du, dv) = match self.orientation {
+            MapOrientation::NorthUp => (frame.tangent_x, frame.tangent_z),
+            MapOrientation::Rotated => (frame.tangent_z, frame.tangent_x),
+        };
+        // Direction of travel in cell coordinates (columns, rows), including
+        // the 2:1 cell aspect; its perpendicular gives the gate direction.
+        let tangent_c = du;
+        let tangent_r = -0.5 * dv;
+        let length = tangent_c.hypot(tangent_r).max(1e-9);
+        let perp_c = tangent_r / length;
+        let perp_r = -tangent_c / length;
+        for offset in [-1.0_f64, 0.0, 1.0] {
+            let c = col as isize + (perp_c * offset).round() as isize;
+            let r = row as isize + (perp_r * offset).round() as isize;
+            if c < 0 || r < 0 {
+                continue;
+            }
+            let (c, r) = (c as usize, r as usize);
+            if offset == 0.0 {
+                self.put_base(c, r, marker, ink, true);
+            } else {
+                self.put_base(c, r, '▓', ink, false);
+            }
+        }
+    }
+
+    /// Copies the static map into the frame grid.
+    pub fn blit(&self, grid: &mut Grid) {
+        for row in 0..self.map_rows {
+            let screen_row = self.row_offset + row;
+            if screen_row >= grid.rows {
+                break;
+            }
+            for col in 0..self.cols.min(grid.cols) {
+                let cell = self.base[row * self.cols + col];
+                grid.put(col, screen_row, cell.ch, cell.ink, cell.bold);
+            }
+        }
+    }
+
+    /// Draws the car at an interpolated pose with its heading arrow.
+    pub fn draw_car(&self, grid: &mut Grid, pose: &Pose) {
+        let (col, row) = self.cell_of(pose.x, pose.z);
+        let screen_row = self.row_offset + row;
+        if screen_row < grid.rows {
+            grid.put(
+                col,
+                screen_row,
+                heading_arrow(self.screen_yaw(pose.yaw)),
+                INK_CAR,
+                true,
+            );
+        }
+    }
+}

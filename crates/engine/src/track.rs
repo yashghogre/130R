@@ -454,6 +454,196 @@ pub struct FeatureSpan {
     pub clearance_m: f64,
 }
 
+/// A point in track coordinates: arc length `s` and signed lateral offset `d`
+/// (positive to the left of the direction of travel).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackPoint {
+    pub s: f64,
+    pub d: f64,
+}
+
+/// Geometry queries the simulation needs from any track (a production track
+/// pack or the flat Spike 2 test track).
+pub trait TrackModel {
+    /// Lap length in metres.
+    fn length_m(&self) -> f64;
+    /// World position `(x, z)` and heading in radians at arc length `s`.
+    fn centerline(&self, s_m: f64) -> (f64, f64, f64);
+    /// Closest point on the centreline to world `(x, z)`.
+    fn project(&self, x: f64, z: f64) -> TrackPoint;
+    /// True when lateral offset `d` is on the tarmac at `s`.
+    fn is_on_track(&self, s_m: f64, d_m: f64) -> bool;
+    /// True when `s` is inside a Straight Mode zone.
+    fn in_straight_zone(&self, s_m: f64) -> bool;
+}
+
+/// A validated track pack with precomputed centreline frames and the queries
+/// the simulation needs: projection, on-track test, Straight Mode zones and
+/// sector lookup.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackGeometry {
+    pack: TrackPack,
+    samples: CenterlineSamples,
+}
+
+impl TrackGeometry {
+    pub fn new(pack: TrackPack) -> Self {
+        let samples = CenterlineSamples::new(&pack.centerline);
+        Self { pack, samples }
+    }
+
+    pub fn pack(&self) -> &TrackPack {
+        &self.pack
+    }
+
+    pub fn samples(&self) -> &CenterlineSamples {
+        &self.samples
+    }
+
+    pub fn length_m(&self) -> f64 {
+        self.samples.length_m()
+    }
+
+    pub fn frame(&self, s_m: f64) -> Frame {
+        self.samples.at_s(s_m)
+    }
+
+    /// Left and right half-widths at `s_m`, metres.
+    pub fn width_at(&self, s_m: f64) -> (f64, f64) {
+        self.pack.width_profile.sample(s_m, self.samples.length_m())
+    }
+
+    /// Projects world `(x, z)` onto the centreline: nearest vertex finds the
+    /// candidate segments, then an exact segment projection gives `s` and `d`.
+    pub fn project(&self, x: f64, z: f64) -> TrackPoint {
+        let frames = self.samples.frames();
+        let count = frames.len();
+        if count == 0 {
+            return TrackPoint { s: 0.0, d: 0.0 };
+        }
+        if count == 1 {
+            let f = frames[0];
+            return TrackPoint {
+                s: f.s_m,
+                d: (x - f.x) * f.left_x + (z - f.z) * f.left_z,
+            };
+        }
+        let mut best_index = 0usize;
+        let mut best_dist = f64::INFINITY;
+        for (index, f) in frames.iter().enumerate() {
+            let dx = x - f.x;
+            let dz = z - f.z;
+            let dist = dx * dx + dz * dz;
+            if dist < best_dist {
+                best_dist = dist;
+                best_index = index;
+            }
+        }
+        let length = self.samples.length_m();
+        let mut best_seg_dist = f64::INFINITY;
+        let mut result = TrackPoint {
+            s: frames[best_index].s_m,
+            d: 0.0,
+        };
+        for offset in [count - 1, 0] {
+            let i = (best_index + offset) % count;
+            let j = (i + 1) % count;
+            let a = frames[i];
+            let b = frames[j];
+            let seg_x = b.x - a.x;
+            let seg_z = b.z - a.z;
+            let len2 = seg_x * seg_x + seg_z * seg_z;
+            if len2 <= 0.0 {
+                continue;
+            }
+            let len = len2.sqrt();
+            let t = (((x - a.x) * seg_x + (z - a.z) * seg_z) / len2).clamp(0.0, 1.0);
+            let px = a.x + seg_x * t;
+            let pz = a.z + seg_z * t;
+            let dx = x - px;
+            let dz = z - pz;
+            let dist2 = dx * dx + dz * dz;
+            if dist2 < best_seg_dist {
+                best_seg_dist = dist2;
+                let left_x = -seg_z / len;
+                let left_z = seg_x / len;
+                let mut s = a.s_m + len * t;
+                if length > 0.0 {
+                    s = s.rem_euclid(length);
+                    // Micro-drift at rest around the closing segment must land
+                    // on s = 0, not just behind the line, or it looks like a lap.
+                    if s > length - 1e-3 {
+                        s = 0.0;
+                    }
+                }
+                result = TrackPoint {
+                    s,
+                    d: dx * left_x + dz * left_z,
+                };
+            }
+        }
+        result
+    }
+
+    pub fn is_on_track(&self, s_m: f64, d_m: f64) -> bool {
+        let (left, right) = self.width_at(s_m);
+        d_m <= left && d_m >= -right
+    }
+
+    pub fn in_straight_zone(&self, s_m: f64) -> bool {
+        let length = self.samples.length_m();
+        if length <= 0.0 {
+            return false;
+        }
+        let s = s_m.rem_euclid(length);
+        self.pack.straight_mode_zones.iter().any(|zone| {
+            if zone.start_s_m <= zone.end_s_m {
+                s >= zone.start_s_m && s <= zone.end_s_m
+            } else {
+                s >= zone.start_s_m || s <= zone.end_s_m
+            }
+        })
+    }
+
+    /// Zero-based index of the timing sector containing `s_m`.
+    pub fn sector_index(&self, s_m: f64) -> usize {
+        let length = self.samples.length_m();
+        let s = if length > 0.0 {
+            s_m.rem_euclid(length)
+        } else {
+            0.0
+        };
+        self.pack
+            .sectors
+            .iter()
+            .position(|sector| s < sector.end_s_m)
+            .unwrap_or_else(|| self.pack.sectors.len().saturating_sub(1))
+    }
+}
+
+impl TrackModel for TrackGeometry {
+    fn length_m(&self) -> f64 {
+        TrackGeometry::length_m(self)
+    }
+
+    fn centerline(&self, s_m: f64) -> (f64, f64, f64) {
+        let frame = self.samples.at_s(s_m);
+        (frame.x, frame.z, frame.tangent_z.atan2(frame.tangent_x))
+    }
+
+    fn project(&self, x: f64, z: f64) -> TrackPoint {
+        TrackGeometry::project(self, x, z)
+    }
+
+    fn is_on_track(&self, s_m: f64, d_m: f64) -> bool {
+        TrackGeometry::is_on_track(self, s_m, d_m)
+    }
+
+    fn in_straight_zone(&self, s_m: f64) -> bool {
+        TrackGeometry::in_straight_zone(self, s_m)
+    }
+}
+
 /// Arc-length frame at one centreline station.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frame {

@@ -8,11 +8,15 @@ use crossterm::queue;
 use crossterm::terminal::{Clear, ClearType};
 use engine::InputLog;
 use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
+use engine::log::TrackId;
 use engine::profile::{Profile, default_config_dir, validate_name};
 use engine::sim::DEFAULT_SUBSTEPS;
 
 mod drive;
+mod keyboard;
+mod session_ui;
 mod terminal;
+mod textmode;
 
 use terminal::TerminalGuard;
 
@@ -202,7 +206,7 @@ fn plain_char(key: &KeyEvent, c: char) -> bool {
 }
 
 /// Turns a captured key press into a bindable key. Esc is handled by the caller.
-fn key_from_event(key: &KeyEvent) -> Option<Key> {
+pub(crate) fn key_from_event(key: &KeyEvent) -> Option<Key> {
     match key.code {
         KeyCode::Char(c) if plain_char(key, c) => Some(Key::from_char(c)),
         KeyCode::Esc => Some(Key::Esc),
@@ -221,6 +225,21 @@ impl App {
     fn handle_key(&mut self, key: KeyEvent) -> Result<Flow, String> {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Ok(Flow::Quit);
+        }
+
+        // Time Trial is the first playable session: Monza in Textmode.
+        if key.code == KeyCode::Enter && matches!(self.screen, Screen::MainMenu { selected: 0, .. })
+        {
+            let bindings = self.profile().settings.bindings.clone();
+            let outcome = session_ui::run(&bindings)?;
+            self.screen = Screen::MainMenu {
+                selected: 0,
+                message: None,
+            };
+            return Ok(match outcome {
+                session_ui::SessionOutcome::QuitToMenu => Flow::Continue,
+                session_ui::SessionOutcome::QuitApp => Flow::Quit,
+            });
         }
 
         match &mut self.screen {
@@ -720,7 +739,20 @@ fn run_replay(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let result = engine::sim::replay_log(&log);
+            let result = match log.track {
+                TrackId::TestTrack => engine::sim::replay_log(&log),
+                TrackId::Monza => {
+                    let track = match session_ui::load_monza() {
+                        Ok(track) => track,
+                        Err(err) => {
+                            eprintln!("130r: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    engine::session::replay_log(&track, &log)
+                }
+            };
+            println!("track: {}", log.track.label());
             println!("ticks: {}", result.ticks);
             println!("history_hash: 0x{:016x}", result.history_hash);
             println!("final_state_hash: 0x{:016x}", result.final_state_hash);

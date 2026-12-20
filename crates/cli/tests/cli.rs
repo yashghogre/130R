@@ -123,6 +123,7 @@ fn replay_of_the_same_log_is_identical_across_processes() {
         calibration: engine::SteeringCalibration::X,
         substeps: engine::DEFAULT_SUBSTEPS,
         seed: 130,
+        track: engine::TrackId::TestTrack,
         actions: vec![
             engine::ActionState::default().with(engine::ActionState::THROTTLE, true);
             400

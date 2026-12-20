@@ -9,7 +9,8 @@ use crate::TICK_MS;
 use crate::car::{AeroMode, Car, CarParams};
 use crate::input::{ActionState, DriverInput, InputParams, Preset, SteeringCalibration};
 use crate::log::InputLog;
-use crate::test_track::{TestTrack, TrackPoint};
+use crate::test_track::TestTrack;
+use crate::track::{TrackModel, TrackPoint};
 
 /// Tyre-force substeps per tick (4 x 0.5 ms = 2 kHz), chosen from the
 /// step-halving study in `docs/spikes/02-car-feel.md` (research §3.4 suggests
@@ -89,12 +90,13 @@ pub struct DriveSnapshot {
     pub calibration: SteeringCalibration,
 }
 
-/// A running drive session on the flat test track.
+/// A running drive session: the Spike 2 prototype on the flat test track, or
+/// (with `T = TrackGeometry`) the production physics step on a track pack.
 #[derive(Debug, Clone)]
-pub struct DriveSim {
+pub struct DriveSim<T: TrackModel = TestTrack> {
     pub config: SimConfig,
     pub car: Car,
-    pub track: TestTrack,
+    pub track: T,
     pub driver: DriverInput,
     pub tick: u64,
     pub track_point: TrackPoint,
@@ -113,20 +115,28 @@ pub struct DriveSim {
     history_hash: u64,
 }
 
-impl DriveSim {
+impl DriveSim<TestTrack> {
+    /// Starts a prototype drive on the flat test track.
     pub fn new(config: SimConfig) -> Self {
-        let track = TestTrack::new();
+        Self::new_on(config, TestTrack::new())
+    }
+}
+
+impl<T: TrackModel> DriveSim<T> {
+    /// Starts a drive session on any track model, car at rest on `s = 0`.
+    pub fn new_on(config: SimConfig, track: T) -> Self {
         let mut car = Car::new(CarParams::spec_2026());
         let (x, y, yaw) = track.centerline(0.0);
         car.place_at_speed(x, y, yaw, 0.0, 1);
+        let track_point = track.project(x, y);
         let mut sim = Self {
             config,
             car,
             track,
             driver: DriverInput::new(),
             tick: 0,
-            track_point: TrackPoint { s: 0.0, d: 0.0 },
-            prev_s: 0.0,
+            track_point,
+            prev_s: track_point.s,
             off_track: false,
             off_track_ticks: 0,
             laps_completed: 0,
@@ -184,7 +194,7 @@ impl DriveSim {
 
         // Surface under the car before the step decides grip for this tick.
         let before = self.track.project(self.car.state.x, self.car.state.y);
-        let before_on_track = self.track.is_on_track(before.d);
+        let before_on_track = self.track.is_on_track(before.s, before.d);
         self.car.grip_scale = if before_on_track { 1.0 } else { OFF_TRACK_GRIP };
 
         // Active Aero: open only inside a Straight Mode zone; close on braking,
@@ -242,8 +252,8 @@ impl DriveSim {
         self.tick += 1;
 
         if !reset_this_tick
-            && self.prev_s > LAP_LINE_BEHIND_FRACTION * self.track.length
-            && after.s < LAP_LINE_AHEAD_FRACTION * self.track.length
+            && self.prev_s > LAP_LINE_BEHIND_FRACTION * self.track.length_m()
+            && after.s < LAP_LINE_AHEAD_FRACTION * self.track.length_m()
         {
             let lap_ms = (self.tick - self.lap_start_tick) * TICK_MS + self.penalty_ms;
             self.laps_completed += 1;
@@ -253,7 +263,7 @@ impl DriveSim {
             self.penalty_ms = 0;
         }
 
-        self.off_track = !self.track.is_on_track(after.d);
+        self.off_track = !self.track.is_on_track(after.s, after.d);
         if self.off_track {
             self.off_track_ticks += 1;
         }
@@ -398,7 +408,7 @@ pub struct ReplayResult {
 }
 
 impl ReplayResult {
-    pub fn from_sim(sim: &DriveSim) -> Self {
+    pub fn from_sim<T: TrackModel>(sim: &DriveSim<T>) -> Self {
         Self {
             ticks: sim.tick,
             history_hash: sim.history_hash(),
