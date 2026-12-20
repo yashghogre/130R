@@ -6,12 +6,13 @@ use crossterm::cursor;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::queue;
 use crossterm::terminal::{Clear, ClearType};
-use engine::InputLog;
 use engine::car::{Compound, WeatherPreset};
 use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
 use engine::log::TrackId;
 use engine::profile::{MAX_VOLUME, Profile, VOLUME_STEP, default_config_dir, validate_name};
+use engine::race::{AiDifficulty, RaceConfig, RaceDistance, official_lap_count};
 use engine::sim::DEFAULT_SUBSTEPS;
+use engine::{InputLog, RACE_CAR_COUNT};
 
 mod audio_demo;
 mod audio_out;
@@ -23,6 +24,7 @@ mod gallery;
 mod keyboard;
 mod kitty;
 mod presenter;
+mod race_ui;
 mod render;
 mod session_ui;
 mod terminal;
@@ -104,6 +106,179 @@ const COMPOUND_ITEMS: [(&str, &str); 3] = [
 ];
 /// Index of the default dry Compound (Medium) in `COMPOUND_ITEMS`.
 const DEFAULT_COMPOUND_INDEX: usize = 1;
+/// Race distance labels and one-line summaries for the Quick Race setup.
+const DISTANCE_SUMMARIES: [&str; 3] = ["3 laps", "5 laps", "official lap count"];
+/// AI difficulty one-line summaries for the Quick Race setup.
+const DIFFICULTY_SUMMARIES: [&str; 4] = [
+    "slower, less consistent, more mistakes",
+    "balanced (default)",
+    "faster, more consistent",
+    "fastest, most consistent",
+];
+/// Grid slot labels: 1 is pole, 6 is last on the six-car Quick Race grid.
+fn grid_slot_label(slot: u8) -> &'static str {
+    match slot {
+        1 => "pole",
+        6 => "last",
+        _ => "grid",
+    }
+}
+
+/// Quick Race setup choices. Every field is a picker index except the grid
+/// slot; the defaults match the ticket: Monza, Advanced, Short, Pro, Dry,
+/// Medium and last on the grid.
+#[derive(Debug, Clone, Copy)]
+struct QuickRaceChoices {
+    track_index: usize,
+    scheme_index: usize,
+    distance_index: usize,
+    difficulty_index: usize,
+    weather_index: usize,
+    compound_index: usize,
+    grid_slot: u8,
+}
+
+impl Default for QuickRaceChoices {
+    fn default() -> Self {
+        Self {
+            track_index: 0,
+            scheme_index: 1,
+            distance_index: 0,
+            difficulty_index: 1,
+            weather_index: 0,
+            compound_index: DEFAULT_COMPOUND_INDEX,
+            grid_slot: RACE_CAR_COUNT as u8,
+        }
+    }
+}
+
+impl QuickRaceChoices {
+    const ROW_COUNT: usize = 7;
+
+    fn track_id(&self) -> TrackId {
+        TrackId::SHIPPED[self.track_index.min(TrackId::SHIPPED.len() - 1)]
+    }
+
+    fn preset(&self) -> Preset {
+        if self.scheme_index == 0 {
+            Preset::Beginner
+        } else {
+            Preset::Advanced
+        }
+    }
+
+    fn distance(&self) -> RaceDistance {
+        RaceDistance::ALL[self.distance_index.min(RaceDistance::ALL.len() - 1)]
+    }
+
+    fn difficulty(&self) -> AiDifficulty {
+        AiDifficulty::ALL[self.difficulty_index.min(AiDifficulty::ALL.len() - 1)]
+    }
+
+    fn weather(&self) -> WeatherPreset {
+        WeatherPreset::ALL[self.weather_index.min(WeatherPreset::ALL.len() - 1)]
+    }
+
+    fn compound(&self) -> Compound {
+        Compound::DRY[self.compound_index.min(Compound::DRY.len() - 1)]
+    }
+
+    /// Cycles the value of row `selected` by `delta` (+1 right, -1 left).
+    /// The starting Compound only applies in Dry; wet presets force it.
+    fn adjust(&mut self, selected: usize, delta: i8) {
+        let step = |index: usize, len: usize| -> usize {
+            ((index as i8 + delta).rem_euclid(len as i8)) as usize
+        };
+        match selected {
+            0 => self.track_index = step(self.track_index, TrackId::SHIPPED.len()),
+            1 => self.scheme_index = step(self.scheme_index, SCHEME_ITEMS.len()),
+            2 => self.distance_index = step(self.distance_index, RaceDistance::ALL.len()),
+            3 => self.difficulty_index = step(self.difficulty_index, AiDifficulty::ALL.len()),
+            4 => self.weather_index = step(self.weather_index, WeatherPreset::ALL.len()),
+            5 => {
+                if self.weather() == WeatherPreset::Dry {
+                    self.compound_index = step(self.compound_index, Compound::DRY.len());
+                }
+            }
+            6 => {
+                let max = RACE_CAR_COUNT as i16;
+                let next = (i16::from(self.grid_slot) + i16::from(delta)).clamp(1, max);
+                self.grid_slot = next as u8;
+            }
+            _ => {}
+        }
+    }
+
+    fn value_text(&self, row: usize) -> String {
+        match row {
+            0 => self.track_id().display_name().to_string(),
+            1 => format!(
+                "{:<9} {}",
+                self.preset().name(),
+                SCHEME_ITEMS[if self.scheme_index == 0 { 0 } else { 1 }].1
+            ),
+            2 => format!(
+                "{:<9} {}",
+                self.distance().label(),
+                match self.distance() {
+                    RaceDistance::Full => format!(
+                        "{} laps (official)",
+                        official_lap_count(self.track_id().label())
+                    ),
+                    other => DISTANCE_SUMMARIES[match other {
+                        RaceDistance::Short => 0,
+                        RaceDistance::Standard => 1,
+                        RaceDistance::Full => 2,
+                    }]
+                    .to_string(),
+                }
+            ),
+            3 => format!(
+                "{:<9} {}",
+                self.difficulty().label(),
+                DIFFICULTY_SUMMARIES[self.difficulty_index.min(DIFFICULTY_SUMMARIES.len() - 1)]
+            ),
+            4 => {
+                let weather = self.weather();
+                let index = WeatherPreset::ALL
+                    .iter()
+                    .position(|preset| *preset == weather)
+                    .unwrap_or(0);
+                format!("{:<9} {}", WEATHER_ITEMS[index].0, WEATHER_ITEMS[index].1)
+            }
+            5 => {
+                let weather = self.weather();
+                if weather == WeatherPreset::Dry {
+                    let index = self.compound_index.min(COMPOUND_ITEMS.len() - 1);
+                    format!("{:<9} {}", COMPOUND_ITEMS[index].0, COMPOUND_ITEMS[index].1)
+                } else {
+                    format!(
+                        "{:<9} forced by {}",
+                        weather.starting_compound(Compound::Medium).label(),
+                        weather.label()
+                    )
+                }
+            }
+            6 => format!(
+                "{} of {} ({})",
+                self.grid_slot,
+                RACE_CAR_COUNT,
+                grid_slot_label(self.grid_slot)
+            ),
+            _ => String::new(),
+        }
+    }
+}
+
+const QUICK_RACE_ROW_LABELS: [&str; QuickRaceChoices::ROW_COUNT] = [
+    "Circuit",
+    "Scheme",
+    "Race distance",
+    "AI difficulty",
+    "Weather preset",
+    "Starting Compound",
+    "Grid slot",
+];
 
 fn main() -> ExitCode {
     let default_hook = std::panic::take_hook();
@@ -236,6 +411,10 @@ enum Screen {
         preset: Preset,
         selected: usize,
     },
+    QuickRaceSetup {
+        selected: usize,
+        choices: QuickRaceChoices,
+    },
     Settings {
         selected: usize,
         message: Option<String>,
@@ -328,6 +507,7 @@ impl App {
         }
 
         let mut start_session: Option<(usize, Preset, WeatherPreset, Compound)> = None;
+        let mut start_race: Option<QuickRaceChoices> = None;
         match &mut self.screen {
             Screen::FirstRun { input, error } => match key.code {
                 KeyCode::Enter => match Profile::new(input) {
@@ -359,6 +539,12 @@ impl App {
                 KeyCode::Enter => match *selected {
                     0 => {
                         self.screen = Screen::CircuitPicker { selected: 0 };
+                    }
+                    1 => {
+                        self.screen = Screen::QuickRaceSetup {
+                            selected: 0,
+                            choices: QuickRaceChoices::default(),
+                        };
                     }
                     4 => {
                         self.screen = Screen::Settings {
@@ -465,6 +651,22 @@ impl App {
                     let compound = Compound::DRY[(*selected).min(Compound::DRY.len() - 1)];
                     start_session = Some((*track_index, *preset, WeatherPreset::Dry, compound));
                 }
+                _ => {}
+            },
+            Screen::QuickRaceSetup { selected, choices } => match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => {
+                    *selected = (*selected + 1).min(QuickRaceChoices::ROW_COUNT - 1);
+                }
+                KeyCode::Left => choices.adjust(*selected, -1),
+                KeyCode::Right => choices.adjust(*selected, 1),
+                KeyCode::Esc => {
+                    self.screen = Screen::MainMenu {
+                        selected: 1,
+                        message: None,
+                    };
+                }
+                KeyCode::Enter => start_race = Some(*choices),
                 _ => {}
             },
             Screen::Settings { selected, message } => match key.code {
@@ -672,6 +874,9 @@ impl App {
         if let Some((track_index, preset, weather, compound)) = start_session {
             return self.start_session(track_index, preset, weather, compound);
         }
+        if let Some(choices) = start_race {
+            return self.start_race(choices);
+        }
         Ok(Flow::Continue)
     }
 
@@ -705,6 +910,43 @@ impl App {
         })
     }
 
+    /// Starts the chosen Quick Race and returns to the main menu when it
+    /// ends (or quits the app on Ctrl-C).
+    fn start_race(&mut self, choices: QuickRaceChoices) -> Result<Flow, String> {
+        let seed = std::env::var("130R_RACE_SEED")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(race_ui::DEFAULT_RACE_SEED);
+        let config = RaceConfig {
+            preset: choices.preset(),
+            calibration: SteeringCalibration::X,
+            substeps: DEFAULT_SUBSTEPS,
+            seed,
+            weather: choices.weather(),
+            compound: choices.compound(),
+            distance: choices.distance(),
+            difficulty: choices.difficulty(),
+            grid_slot: choices.grid_slot,
+        };
+        let settings = self.profile().settings.clone();
+        let player_name = self.profile().name.clone();
+        let outcome = race_ui::run(
+            choices.track_id(),
+            config,
+            &settings.bindings,
+            &settings,
+            &player_name,
+        )?;
+        self.screen = Screen::MainMenu {
+            selected: 1,
+            message: None,
+        };
+        Ok(match outcome {
+            session_ui::SessionOutcome::QuitToMenu => Flow::Continue,
+            session_ui::SessionOutcome::QuitApp => Flow::Quit,
+        })
+    }
+
     fn draw(&self) -> io::Result<()> {
         let lines = match &self.screen {
             Screen::FirstRun { input, error } => self.first_run_lines(input, error.as_deref()),
@@ -726,6 +968,9 @@ impl App {
                 preset,
                 selected,
             } => self.compound_picker_lines(*track_index, *preset, *selected),
+            Screen::QuickRaceSetup { selected, choices } => {
+                self.quick_race_setup_lines(*selected, choices)
+            }
             Screen::Settings { selected, message } => {
                 self.settings_lines(*selected, message.as_deref())
             }
@@ -855,6 +1100,24 @@ impl App {
         }
         lines.push(String::new());
         lines.push("  Up/Down move   Enter start   Esc back".to_string());
+        lines
+    }
+
+    fn quick_race_setup_lines(&self, selected: usize, choices: &QuickRaceChoices) -> Vec<String> {
+        let mut lines = vec![
+            "  130R - Quick Race - Setup".to_string(),
+            format!("  Player profile: {}", self.profile().name),
+            String::new(),
+        ];
+        for (index, label) in QUICK_RACE_ROW_LABELS.iter().enumerate() {
+            let marker = if index == selected { ">" } else { " " };
+            lines.push(format!(
+                "  {marker} {label:<18} {}",
+                choices.value_text(index)
+            ));
+        }
+        lines.push(String::new());
+        lines.push("  Up/Down move   Left/Right change   Enter start race   Esc back".to_string());
         lines
     }
 

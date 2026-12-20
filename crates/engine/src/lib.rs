@@ -6,17 +6,20 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ai;
 pub mod car;
 pub mod eval;
 pub mod input;
 pub mod log;
 pub mod mfd;
 pub mod profile;
+pub mod race;
 pub mod session;
 pub mod sim;
 pub mod test_track;
 pub mod track;
 
+pub use ai::{AI_CAR_COUNT, AI_DRIVERS, AiDifficulty, RACE_CAR_COUNT, RaceRng};
 pub use car::{
     AeroDamage, AeroMode, Assists, Car, CarControls, CarParams, CarState, Compound, DiffPhase,
     EngineMap, HIGH_WEAR_THRESHOLD, ImpactSeverity, WeatherPreset, wear_grip_factor,
@@ -24,9 +27,13 @@ pub use car::{
 pub use input::{ActionState, Preset, SteeringCalibration};
 pub use log::{InputLog, TrackId};
 pub use mfd::{MfdPage, MfdState};
+pub use race::{
+    RaceCarSnapshot, RaceConfig, RaceDistance, RacePhase, RaceSession, RaceSnapshot,
+    official_lap_count,
+};
 pub use session::{
-    DEFAULT_PIT_BOX_SLOT, PIT_BOX_HALF_LENGTH_M, PIT_STOP_TIME_S, PitPhase, Pose, Session,
-    SessionConfig, SessionSnapshot, interpolate_pose, replay_log as replay_session,
+    DEFAULT_PIT_BOX_SLOT, LaunchOutcome, PIT_BOX_HALF_LENGTH_M, PIT_STOP_TIME_S, PitPhase, Pose,
+    Session, SessionConfig, SessionSnapshot, interpolate_pose, replay_log as replay_session,
 };
 pub use sim::{
     DEFAULT_SUBSTEPS, DriveSim, DriveSnapshot, ReplayResult, SimConfig, TickAccumulator, replay_log,

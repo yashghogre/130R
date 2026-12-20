@@ -11,11 +11,13 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
+use engine::RACE_CAR_COUNT;
 use engine::car::{AeroDamage, BRAKE_MIGRATION_MAX, Compound, DIFF_MAX_LEVEL, WeatherPreset};
 use engine::input::{Action, ActionState, Bindings, Key, Layout, Preset, SteeringCalibration};
 use engine::log::{InputLog, TrackId};
 use engine::mfd::MfdPage;
 use engine::profile::{Camera, Settings};
+use engine::race::{RacePhase, RaceSnapshot};
 use engine::session::{PitPhase, Session, SessionConfig, SessionSnapshot, interpolate_pose};
 use engine::sim::{DEFAULT_SUBSTEPS, TickAccumulator};
 use engine::track::{TrackGeometry, TrackPack};
@@ -24,8 +26,8 @@ use crate::audio_out::AudioSession;
 use crate::caps::{self, DisplayPath, EnvHints};
 use crate::keyboard::{HeldKeys, KeyboardEnhancement};
 use crate::textmode::{
-    ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DIM, INK_GOOD, INK_LABEL, INK_PURPLE, INK_SECTOR,
-    INK_VALUE, INK_WARN, Ink, TrackMap,
+    ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DEFAULT, INK_DIM, INK_GOOD, INK_LABEL, INK_PURPLE,
+    INK_SECTOR, INK_VALUE, INK_WARN, Ink, TrackMap,
 };
 
 /// Session seed stored in the input log; no random draw exists yet.
@@ -101,7 +103,7 @@ pub fn load_track(track_id: TrackId) -> Result<TrackGeometry, String> {
     Ok(TrackGeometry::new(pack))
 }
 
-fn circuit_title(track: &TrackGeometry) -> String {
+pub(crate) fn circuit_title(track: &TrackGeometry) -> String {
     match track.pack().circuit.as_str() {
         "monza" => "Monza".to_string(),
         "suzuka" => "Suzuka".to_string(),
@@ -197,6 +199,9 @@ pub fn run(
         DisplayPath::ThreeDView => {
             match crate::view3d::run(&track, track_id, config, bindings, &capability, settings) {
                 crate::view3d::View3dOutcome::Finished(outcome, log) => Ok((outcome, log)),
+                crate::view3d::View3dOutcome::RaceFinished(_, _) => {
+                    Err("the 3D view returned a race result for a Time Trial session".to_string())
+                }
                 crate::view3d::View3dOutcome::FallbackToTextmode => {
                     // Terminal refused every frame medium or no GPU: the same
                     // session rules run in Textmode, gameplay is identical.
@@ -443,6 +448,7 @@ pub(crate) struct View {
     preset: Preset,
     weather: WeatherPreset,
     title: String,
+    start_guidance: String,
     pause_lines: [String; 4],
     confirm_lines: [String; 4],
 }
@@ -488,6 +494,23 @@ fn hints_for(bindings: &Bindings, layout: Layout, preset: Preset) -> String {
     hints
 }
 
+/// Launch guidance shown during the pre-start window and red lights.
+fn start_guidance_for(bindings: &Bindings, layout: Layout, preset: Preset) -> String {
+    match preset {
+        Preset::Beginner => format!(
+            "Hold {} throttle - launch assist holds the car and releases it at lights out",
+            key_label(bindings, layout, Action::Throttle)
+        ),
+        Preset::Advanced => format!(
+            "Hold {} clutch + {} / {} throttle to set revs; release {} at lights out",
+            key_label(bindings, layout, Action::Brake),
+            key_label(bindings, layout, Action::Throttle),
+            key_label(bindings, layout, Action::HalfThrottle),
+            key_label(bindings, layout, Action::Brake)
+        ),
+    }
+}
+
 impl View {
     pub(crate) fn new(
         track: &TrackGeometry,
@@ -499,6 +522,7 @@ impl View {
     ) -> Self {
         let layout = layout_for(preset);
         let hints = hints_for(bindings, layout, preset);
+        let start_guidance = start_guidance_for(bindings, layout, preset);
         let pause_key = key_label(bindings, layout, Action::Pause);
         Self {
             grid: Grid::new(cols.max(1), rows.max(1)),
@@ -521,6 +545,7 @@ impl View {
                 circuit_title(track),
                 preset.name()
             ),
+            start_guidance,
             pause_lines: [
                 "Session clock frozen.".to_string(),
                 String::new(),
@@ -533,6 +558,493 @@ impl View {
                 "Y    Quit to main menu".to_string(),
                 "N    Keep driving".to_string(),
             ],
+        }
+    }
+
+    /// Replaces the HUD title row (Quick Race uses a race title).
+    pub(crate) fn set_title(&mut self, title: String) {
+        self.title = title;
+    }
+
+    /// Draws the Quick Race HUD: the shared telemetry rows with race position,
+    /// lap counter, race clock, gap and start/final-lap notices in place of the
+    /// Time Trial lap, sector and delta rows.
+    pub(crate) fn draw_race_hud(&mut self, race: &RaceSnapshot) {
+        self.draw_hud(&race.player);
+        let grid = &mut self.grid;
+        let scratch = &mut self.scratch;
+        for row in [2usize, 3, 4] {
+            for col in 0..grid.cols() {
+                grid.put(col, row, ' ', INK_DEFAULT, false);
+            }
+        }
+        let player = race.player;
+        let me = race.cars[0];
+        let lap_shown = (me.laps_completed.saturating_add(1)).clamp(1, race.total_laps.max(1));
+
+        // Row 2: position, lap counter, race clock, last/best lap, gap, tyres.
+        let mut col = put_fmt(grid, scratch, 1, 2, INK_LABEL, false, format_args!("POS"));
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            2,
+            INK_ACCENT,
+            true,
+            format_args!("{}/{}", race.player_position, RACE_CAR_COUNT),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("LAP"),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            2,
+            INK_ACCENT,
+            true,
+            format_args!("{}/{}", lap_shown, race.total_laps),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("TIME"),
+        );
+        scratch.clear();
+        write_race_clock(scratch, race.race_time_ms);
+        col = grid.put_str(col + 1, 2, scratch, INK_VALUE, true);
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("LAST"),
+        );
+        scratch.clear();
+        write_lap_ms(scratch, player.last_lap_ms);
+        col = grid.put_str(col + 1, 2, scratch, INK_VALUE, true);
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("BEST"),
+        );
+        scratch.clear();
+        write_lap_ms(scratch, player.best_lap_ms);
+        let best_ink = if player.best_lap_ms.is_some() {
+            INK_PURPLE
+        } else {
+            INK_DIM
+        };
+        col = grid.put_str(col + 1, 2, scratch, best_ink, true);
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("GAP"),
+        );
+        scratch.clear();
+        let gap_ink = if race.player_position == 1 {
+            scratch.push_str("LEADER");
+            INK_GOOD
+        } else if let Some(gap_ms) = race.player_gap_ahead_ms {
+            let _ = write!(scratch, "+{:.3}", gap_ms as f64 / 1000.0);
+            INK_VALUE
+        } else {
+            let rank = (race.player_position.saturating_sub(1)) as usize;
+            let laps_down = if rank > 0 {
+                let ahead = race.cars[race.order[rank - 1] as usize];
+                ahead
+                    .laps_completed
+                    .saturating_sub(me.laps_completed)
+                    .max(1)
+            } else {
+                1
+            };
+            let _ = write!(scratch, "+{laps_down} LAP");
+            INK_WARN
+        };
+        col = grid.put_str(col + 1, 2, scratch, gap_ink, true);
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("TYRE"),
+        );
+        let tyre_ink = if me.high_wear { INK_WARN } else { INK_VALUE };
+        let _ = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            2,
+            tyre_ink,
+            me.high_wear,
+            format_args!("{} {:.0}%", me.compound.label(), me.tyre_wear * 100.0),
+        );
+
+        // Row 3: battery, brake bias, Aero damage, weather, sectors and delta.
+        let mut col = put_fmt(
+            grid,
+            scratch,
+            1,
+            3,
+            INK_LABEL,
+            false,
+            format_args!("BATTERY"),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            3,
+            INK_VALUE,
+            false,
+            format_args!("{:>3.0}%", player.battery_pct),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            3,
+            INK_LABEL,
+            false,
+            format_args!("BIAS"),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            3,
+            INK_VALUE,
+            false,
+            format_args!(
+                "{:>2.0}/{:>2.0}",
+                player.brake_bias * 100.0,
+                (1.0 - player.brake_bias) * 100.0
+            ),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            3,
+            INK_LABEL,
+            false,
+            format_args!("AERO DMG"),
+        );
+        let damage_ink = if player.aero_damage.is_damaged() {
+            INK_BAD
+        } else {
+            INK_GOOD
+        };
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            3,
+            damage_ink,
+            player.aero_damage.is_damaged(),
+            format_args!("{}", damage_label(player.aero_damage)),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            3,
+            INK_LABEL,
+            false,
+            format_args!("WEATHER"),
+        );
+        let weather_ink = if race.weather.is_wet() {
+            INK_SECTOR
+        } else {
+            INK_VALUE
+        };
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            3,
+            weather_ink,
+            race.weather.is_wet(),
+            format_args!("{}", race.weather.label()),
+        );
+        for (k, slot) in player.sector_times.iter().enumerate() {
+            col = put_fmt(
+                grid,
+                scratch,
+                col + 3,
+                3,
+                INK_LABEL,
+                false,
+                format_args!("S{}", k + 1),
+            );
+            scratch.clear();
+            write_sector_ms(scratch, *slot);
+            col = grid.put_str(col + 1, 3, scratch, INK_VALUE, true);
+        }
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            3,
+            INK_LABEL,
+            false,
+            format_args!("DELTA"),
+        );
+        scratch.clear();
+        let delta_ink = match player.delta_ms {
+            Some(delta) => {
+                let _ = write!(scratch, "{:+.3}", delta / 1000.0);
+                if delta <= 0.0 { INK_GOOD } else { INK_BAD }
+            }
+            None => {
+                scratch.push_str("--.---");
+                INK_DIM
+            }
+        };
+        let _ = grid.put_str(col + 1, 3, scratch, delta_ink, true);
+
+        // Row 4: flags and race notices.
+        let mut col = put_fmt(grid, scratch, 1, 4, INK_LABEL, false, format_args!("FLAGS"));
+        let mut any = false;
+        if player.off_track {
+            col = grid.put_str(col + 1, 4, " OFF TRACK ", INK_BAD, true);
+            any = true;
+        }
+        if player.wheelspin {
+            col = grid.put_str(col + 1, 4, " WHEELSPIN ", INK_WARN, true);
+            any = true;
+        }
+        if player.front_lock {
+            col = grid.put_str(col + 1, 4, " FRONT LOCK ", INK_WARN, true);
+            any = true;
+        }
+        if player.rear_lock {
+            col = grid.put_str(col + 1, 4, " REAR LOCK ", INK_WARN, true);
+            any = true;
+        }
+        if player.high_wear_warning {
+            col = grid.put_str(col + 1, 4, " TYRE WEAR HIGH ", INK_BAD, true);
+            any = true;
+        }
+        if player.aero_damage.is_damaged() {
+            col = grid.put_str(col + 1, 4, " AERO DAMAGE ", INK_BAD, true);
+            any = true;
+        }
+        match player.pit_phase {
+            PitPhase::OnTrack => {}
+            PitPhase::InLane => {
+                if player.preset.assists().pit_assist {
+                    col = grid.put_str(col + 1, 4, " PIT ASSIST ", INK_ACCENT, true);
+                }
+                col = grid.put_str(col + 1, 4, " STOP IN PIT BOX ", INK_WARN, true);
+                any = true;
+            }
+            PitPhase::Stopped => {
+                scratch.clear();
+                let _ = write!(
+                    scratch,
+                    " PIT STOP {:.1}s ",
+                    player.pit_stop_remaining_ms as f64 / 1000.0
+                );
+                col = grid.put_str(col + 1, 4, scratch, INK_ACCENT, true);
+                any = true;
+            }
+            PitPhase::Released => {
+                col = grid.put_str(col + 1, 4, " PIT RELEASE ", INK_GOOD, true);
+                any = true;
+            }
+        }
+        if player.launch_bog {
+            col = grid.put_str(col + 1, 4, " BOGGED DOWN ", INK_WARN, true);
+            any = true;
+        }
+        if player.launch_wheelspin {
+            col = grid.put_str(col + 1, 4, " OVER-REV SPIN ", INK_WARN, true);
+            any = true;
+        }
+        if race.jump_start {
+            col = grid.put_str(col + 1, 4, " JUMP START ", INK_BAD, true);
+            any = true;
+        }
+        if race.phase == RacePhase::Racing && race.race_time_ms < 2_000 {
+            col = grid.put_str(col + 1, 4, " LIGHTS OUT ", INK_GOOD, true);
+            any = true;
+        }
+        if race.phase == RacePhase::Racing && race.total_laps > 0 && lap_shown == race.total_laps {
+            col = grid.put_str(col + 1, 4, " FINAL LAP ", INK_WARN, true);
+            any = true;
+        }
+        if !any {
+            col = grid.put_str(col + 1, 4, " OK", INK_GOOD, true);
+        }
+        if player.preset.assists().racing_line {
+            let _ = grid.put_str(col + 1, 4, " RACING LINE ON", INK_GOOD, true);
+        }
+    }
+
+    /// Draws the start HUD rows during the pre-start window and red lights:
+    /// the shared telemetry row plus the five light glyphs, launch guidance
+    /// and the free-revving engine speed. Used by the Textmode screen and the
+    /// 3D view's text rows.
+    pub(crate) fn draw_start_hud(&mut self, race: &RaceSnapshot) {
+        self.draw_hud(&race.player);
+        let grid = &mut self.grid;
+        let scratch = &mut self.scratch;
+        for row in [2usize, 3, 4] {
+            for col in 0..grid.cols() {
+                grid.put(col, row, ' ', INK_DEFAULT, false);
+            }
+        }
+        let (label, lit) = match race.phase {
+            RacePhase::PreStart => (
+                format!(
+                    "PRE-START {:.1}s",
+                    race.pre_start_remaining_ms as f64 / 1000.0
+                ),
+                0u8,
+            ),
+            RacePhase::Lights { lit } => (format!("RED LIGHTS {lit} OF 5"), lit),
+            RacePhase::Racing | RacePhase::Finished => return,
+        };
+        let mut col = put_fmt(grid, scratch, 1, 2, INK_LABEL, false, format_args!("START"));
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            2,
+            INK_ACCENT,
+            true,
+            format_args!("{label}"),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 2,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("LIGHTS"),
+        );
+        for i in 0..5usize {
+            let is_lit = (i as u8) < lit;
+            let glyph = if is_lit { '●' } else { '○' };
+            let ink = if is_lit { INK_BAD } else { INK_DIM };
+            grid.put(col + 1 + i * 2, 2, glyph, ink, is_lit);
+            if i < 4 {
+                grid.put(col + 2 + i * 2, 2, ' ', INK_DEFAULT, false);
+            }
+        }
+        let status = if race.launch_band {
+            " OPTIMAL"
+        } else if race.launch_rpm > engine::race::LAUNCH_OPTIMAL_HIGH_RPM {
+            " OVER-REV"
+        } else if race.launch_rpm < engine::race::LAUNCH_OPTIMAL_LOW_RPM {
+            " LOW REVS"
+        } else {
+            ""
+        };
+        let rev_ink = if race.launch_band { INK_GOOD } else { INK_WARN };
+        let revs_col = put_fmt(
+            grid,
+            scratch,
+            col + 12,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("REVS"),
+        );
+        scratch.clear();
+        let _ = write!(scratch, "{:>5.0} rpm{}", race.launch_rpm, status);
+        let _ = grid.put_str(revs_col + 1, 2, scratch, rev_ink, true);
+        let _ = put_fmt(
+            grid,
+            scratch,
+            1,
+            3,
+            INK_VALUE,
+            false,
+            format_args!("{}", self.start_guidance),
+        );
+        let _ = grid.put_str(
+            1,
+            4,
+            " Stay still after the third red light: moving before lights out is a jump start.",
+            INK_WARN,
+            false,
+        );
+        let _ = col;
+    }
+
+    /// Draws the start-lights panel over the Textmode map during the
+    /// pre-start window and the red-lights sequence.
+    pub(crate) fn draw_start_banner(&mut self, race: &RaceSnapshot) {
+        let (title, lit, rpm_hint) = match race.phase {
+            RacePhase::PreStart => (
+                format!(
+                    " PRE-START  {:.1}s ",
+                    race.pre_start_remaining_ms as f64 / 1000.0
+                ),
+                0u8,
+                rev_hint(race),
+            ),
+            RacePhase::Lights { lit } => (format!(" RED LIGHTS  {lit} OF 5 "), lit, rev_hint(race)),
+            RacePhase::Racing | RacePhase::Finished => return,
+        };
+        let lights_line = " ● ● ● ● ● ".to_string();
+        let blank = String::new();
+        let lines = vec![
+            lights_line.clone(),
+            blank,
+            self.start_guidance.clone(),
+            rpm_hint,
+        ];
+        draw_panel(&mut self.grid, &title, &lines);
+        // Recolour the five light glyphs: lit lights red and bold, others dim.
+        let text_width = lines
+            .iter()
+            .map(|line| line.chars().count())
+            .chain(std::iter::once(title.chars().count()))
+            .max()
+            .unwrap_or(0);
+        let width = text_width + 4;
+        let height = lines.len() + 2;
+        let row_offset = 5usize.min(self.grid.rows().saturating_sub(1));
+        let area_rows = self.grid.rows().saturating_sub(row_offset + 1).max(1);
+        let top = row_offset + area_rows.saturating_sub(height) / 2;
+        let left = self.grid.cols().saturating_sub(width) / 2;
+        for i in 0..5usize {
+            let character = if (i as u8) < lit { '●' } else { '○' };
+            let ink = if (i as u8) < lit { INK_BAD } else { INK_DIM };
+            self.grid.put(
+                left + 2 + 1 + i * 2,
+                top + 1,
+                character,
+                ink,
+                (i as u8) < lit,
+            );
         }
     }
 
@@ -1531,6 +2043,32 @@ fn damage_label(damage: AeroDamage) -> &'static str {
         (false, true) => "Floor",
         (true, true) => "Front+Floor",
     }
+}
+
+/// Formats a race clock in milliseconds as `m:ss.mmm`.
+fn write_race_clock(out: &mut String, ms: u64) {
+    let _ = write!(
+        out,
+        "{}:{:02}.{:03}",
+        ms / 60_000,
+        (ms / 1_000) % 60,
+        ms % 1_000
+    );
+}
+
+/// Launch-rev status text for the start banner before lights out.
+fn rev_hint(race: &RaceSnapshot) -> String {
+    use engine::race::{LAUNCH_OPTIMAL_HIGH_RPM, LAUNCH_OPTIMAL_LOW_RPM};
+    let status = if race.launch_band {
+        "OPTIMAL"
+    } else if race.launch_rpm > LAUNCH_OPTIMAL_HIGH_RPM {
+        "OVER-REV - WHEELSPIN RISK"
+    } else if race.launch_rpm < LAUNCH_OPTIMAL_LOW_RPM {
+        "LOW REVS - BOG RISK"
+    } else {
+        ""
+    };
+    format!("REVS {:>5.0} rpm  {status}", race.launch_rpm)
 }
 
 fn write_lap_ms(out: &mut String, ms: Option<u64>) {

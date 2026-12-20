@@ -144,12 +144,56 @@ pub const INK_CAR: Ink = Ink {
     b: 60,
     c256: 226,
 };
+/// AI car colours on the Textmode map, one per team palette index used by the
+/// five Quick Race AI drivers (palette indices 1, 2, 3, 5 and 6).
+pub const INK_CAR_BLUE: Ink = Ink {
+    r: 90,
+    g: 150,
+    b: 255,
+    c256: 75,
+};
+pub const INK_CAR_ORANGE: Ink = Ink {
+    r: 255,
+    g: 140,
+    b: 50,
+    c256: 208,
+};
+pub const INK_CAR_GREEN: Ink = Ink {
+    r: 90,
+    g: 220,
+    b: 120,
+    c256: 78,
+};
+pub const INK_CAR_PURPLE: Ink = Ink {
+    r: 205,
+    g: 140,
+    b: 255,
+    c256: 141,
+};
+pub const INK_CAR_TEAL: Ink = Ink {
+    r: 70,
+    g: 210,
+    b: 210,
+    c256: 80,
+};
 pub const INK_DIM: Ink = Ink {
     r: 120,
     g: 125,
     b: 135,
     c256: 242,
 };
+
+/// Colour for an AI car's team palette index (index 0 is the player's yellow).
+pub fn team_ink(team: u8) -> Ink {
+    match team {
+        1 => INK_CAR_BLUE,
+        2 => INK_CAR_ORANGE,
+        3 => INK_CAR_GREEN,
+        5 => INK_CAR_PURPLE,
+        6 => INK_CAR_TEAL,
+        _ => INK_DIM,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cell {
@@ -606,8 +650,15 @@ impl TrackMap {
         }
     }
 
-    /// Draws the car at an interpolated pose with its heading arrow.
+    /// Draws the player's car at an interpolated pose with its heading arrow
+    /// in the yellow player colour.
     pub fn draw_car(&self, grid: &mut Grid, pose: &Pose) {
+        self.draw_car_with_ink(grid, pose, INK_CAR);
+    }
+
+    /// Draws a car at an interpolated pose with its heading arrow in `ink`;
+    /// AI cars use their team colour so they stand out from the player.
+    pub fn draw_car_with_ink(&self, grid: &mut Grid, pose: &Pose, ink: Ink) {
         let (col, row) = self.cell_of(pose.x, pose.z);
         let screen_row = self.row_offset + row;
         if screen_row < grid.rows {
@@ -615,7 +666,7 @@ impl TrackMap {
                 col,
                 screen_row,
                 heading_arrow(self.screen_yaw(pose.yaw)),
-                INK_CAR,
+                ink,
                 true,
             );
         }
