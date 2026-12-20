@@ -598,9 +598,27 @@ fn off_track_recovery_returns_beginner_to_the_track_and_never_runs_in_advanced()
         "the recovered car sits on the centreline, d = {:.3} m",
         recovered.d_m
     );
+    let expected_kmh = engine::sim::OFF_TRACK_RECOVERY_SPEED_MS * 3.6;
     assert!(
-        recovered.speed_kmh < 1.0,
-        "the recovered car restarts at rest"
+        (recovered.speed_kmh - expected_kmh).abs() < 0.5,
+        "the recovered car rejoins rolling at the capped recovery speed {expected_kmh:.1} km/h, got {:.1} km/h",
+        recovered.speed_kmh
+    );
+    assert!(
+        recovered.speed_kmh > 35.0,
+        "rolling recovery must not stop dead: {:.1} km/h",
+        recovered.speed_kmh
+    );
+    // The car keeps rolling forward along the centreline on the next tick.
+    let before_s = recovered.s_m;
+    beginner.tick(ActionState::default());
+    let rolled = beginner.snapshot();
+    assert!(!rolled.off_track);
+    assert!(
+        rolled.s_m > before_s && rolled.speed_kmh > 35.0,
+        "the recovered car should roll forward: s {before_s:.1} -> {:.1} m, {:.1} km/h",
+        rolled.s_m,
+        rolled.speed_kmh
     );
     // No 5 s lap penalty: the clock is just the ticks elapsed since the start.
     assert_eq!(recovered.current_lap_ms, recovered.tick * engine::TICK_MS);

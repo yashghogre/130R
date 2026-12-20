@@ -24,7 +24,7 @@ use engine::track::{TrackGeometry, TrackPack};
 
 use crate::audio_out::AudioSession;
 use crate::caps::{self, DisplayPath, EnvHints};
-use crate::keyboard::{HeldKeys, KeyboardEnhancement};
+use crate::keyboard::{HeldKeys, HoldMode, KeyboardEnhancement};
 use crate::textmode::{
     ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DEFAULT, INK_DIM, INK_GOOD, INK_LABEL, INK_PURPLE,
     INK_SECTOR, INK_VALUE, INK_WARN, Ink, TrackMap,
@@ -36,6 +36,10 @@ const SEED: u64 = 130;
 const RENDER_FPS: u64 = 60;
 /// Longest frame delta fed to the accumulator, ms (avoids a spiral after a stall).
 const MAX_FRAME_GAP_MS: u64 = 100;
+/// Engine speed at which the HUD shows the `SHIFT UP` cue with manual gears,
+/// rpm (tuned: 1,000 rpm below the 15,000 rpm rev limit, leaving roughly a
+/// tenth of a second to shift before the limiter cuts).
+pub const SHIFT_UP_CUE_RPM: f64 = 14_000.0;
 
 /// Key layout for a scheme: Beginner uses the WASD plus Boost layout, Advanced
 /// uses its full 2026 layout.
@@ -193,6 +197,7 @@ pub fn run(
     // A forced Textmode never needs the active probe.
     let active_probe = settings.display_override != engine::profile::DisplayOverride::Textmode;
     let capability = caps::detect(&hints, active_probe);
+    let hold_mode = HoldMode::from_release_reporting(capability.reports_key_release());
     let path = caps::chosen_display(&capability, settings.display_override);
     let keyboard = KeyboardEnhancement::enable();
     let outcome = match path {
@@ -207,7 +212,9 @@ pub fn run(
                     // session rules run in Textmode, gameplay is identical.
                     let mut session = Session::new(track.clone(), config);
                     apply_test_start(&mut session);
-                    run_loop(&track, track_id, session, config, bindings, settings)
+                    run_loop(
+                        &track, track_id, session, config, bindings, settings, hold_mode,
+                    )
                 }
             }
         }
@@ -215,7 +222,9 @@ pub fn run(
             let _ = settings.camera;
             let mut session = Session::new(track.clone(), config);
             apply_test_start(&mut session);
-            run_loop(&track, track_id, session, config, bindings, settings)
+            run_loop(
+                &track, track_id, session, config, bindings, settings, hold_mode,
+            )
         }
     };
     drop(keyboard);
@@ -255,6 +264,10 @@ pub(crate) fn apply_test_start(session: &mut Session) {
     let _ = session;
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the session loop needs the track, session, config, bindings, settings and hold mode"
+)]
 fn run_loop(
     track: &TrackGeometry,
     track_id: TrackId,
@@ -262,6 +275,7 @@ fn run_loop(
     config: SessionConfig,
     bindings: &Bindings,
     settings: &Settings,
+    hold_mode: HoldMode,
 ) -> LoopExit {
     let (cols, rows) = terminal::size().unwrap_or((120, 30));
     let mut view = View::new(
@@ -274,7 +288,7 @@ fn run_loop(
     );
     let layout = layout_for(config.preset);
     let mut state = PauseState::Running;
-    let mut held = HeldKeys::new();
+    let mut held = HeldKeys::new(hold_mode);
     let mut pending = ActionState::default();
     let mut actions_log: Vec<ActionState> = Vec::with_capacity(120_000);
     let mut accumulator = TickAccumulator::new();
@@ -314,6 +328,7 @@ fn run_loop(
                 Event::Resize(new_cols, new_rows) if new_cols > 0 && new_rows > 0 => {
                     view.resize(track, new_cols as usize, new_rows as usize);
                 }
+                Event::FocusLost => held.clear(),
                 _ => {}
             }
         }
@@ -829,6 +844,7 @@ impl View {
         // Row 4: flags and race notices.
         let mut col = put_fmt(grid, scratch, 1, 4, INK_LABEL, false, format_args!("FLAGS"));
         let mut any = false;
+        col = put_drive_cues(grid, col, 4, &player, &mut any);
         if player.off_track {
             col = grid.put_str(col + 1, 4, " OFF TRACK ", INK_BAD, true);
             any = true;
@@ -1458,6 +1474,7 @@ impl View {
         // Row 4: grip, damage, pit and off-track flags.
         let mut col = put_fmt(grid, scratch, 1, 4, INK_LABEL, false, format_args!("FLAGS"));
         let mut any = false;
+        col = put_drive_cues(grid, col, 4, s, &mut any);
         if s.off_track {
             col = grid.put_str(col + 1, 4, " OFF TRACK ", INK_BAD, true);
             any = true;
@@ -2109,6 +2126,28 @@ fn put_fmt(
     grid.put_str(col, row, scratch, ink, bold)
 }
 
+/// Writes the `REVERSE` flag whenever the gear is reverse and the `SHIFT UP`
+/// cue near the rev limiter when the scheme shifts manually; shared by the Time
+/// Trial and Quick Race flags rows in Textmode and the 3D view.
+fn put_drive_cues(
+    grid: &mut Grid,
+    col: usize,
+    row: usize,
+    s: &SessionSnapshot,
+    any: &mut bool,
+) -> usize {
+    let mut col = col;
+    if s.gear == -1 {
+        col = grid.put_str(col + 1, row, " REVERSE ", INK_WARN, true);
+        *any = true;
+    }
+    if !s.preset.assists().auto_gearbox && (1..8).contains(&s.gear) && s.rpm >= SHIFT_UP_CUE_RPM {
+        col = grid.put_str(col + 1, row, " SHIFT UP ", INK_WARN, true);
+        *any = true;
+    }
+    col
+}
+
 fn draw_bar(grid: &mut Grid, col: usize, row: usize, value: f64, width: usize, ink: Ink) -> usize {
     let filled = (value.clamp(0.0, 1.0) * width as f64).round() as usize;
     for i in 0..width {
@@ -2320,5 +2359,107 @@ mod tests {
             "limiter prompt missing:\n{hud}"
         );
         assert!(!hud.contains("PIT ASSIST"));
+    }
+
+    fn strip_ansi(ansi: &str) -> String {
+        let mut plain = String::with_capacity(ansi.len());
+        let mut chars = ansi.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                for next in chars.by_ref() {
+                    if next == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                plain.push(ch);
+            }
+        }
+        plain
+    }
+
+    fn render_race_hud(race: &engine::race::RaceSnapshot) -> String {
+        let track = load_track(TrackId::Monza).expect("Monza pack loads");
+        let bindings = Bindings::default();
+        let mut view = View::new(&track, 120, 30, &bindings, race.player.preset, race.weather);
+        view.draw_race_hud(race);
+        let mut ansi = String::new();
+        view.grid.render(ColourMode::TrueColor, &mut ansi);
+        strip_ansi(&ansi)
+    }
+
+    #[test]
+    fn race_hud_shows_reverse_and_manual_gearbox_shift_up_cues() {
+        use engine::race::{RaceConfig, RaceSession};
+        let track = load_track(TrackId::Monza).expect("Monza pack loads");
+        let mut race = RaceSession::new(track, RaceConfig::default()).snapshot();
+        race.player.preset = Preset::Advanced;
+        race.player.gear = -1;
+        let hud = render_race_hud(&race);
+        assert!(
+            hud.contains("REVERSE"),
+            "Quick Race HUD reverse flag missing:\n{hud}"
+        );
+        assert!(!hud.contains("SHIFT UP"));
+
+        race.player.gear = 7;
+        race.player.rpm = super::SHIFT_UP_CUE_RPM + 250.0;
+        let hud = render_race_hud(&race);
+        assert!(
+            hud.contains("SHIFT UP"),
+            "Quick Race HUD manual upshift cue missing:\n{hud}"
+        );
+        assert!(!hud.contains("REVERSE"));
+    }
+
+    #[test]
+    fn hud_shows_reverse_and_manual_gearbox_shift_up_cues() {
+        let mut snap = base_snapshot();
+        let hud = render_hud(&snap);
+        assert!(!hud.contains("REVERSE"), "no flag in first gear:\n{hud}");
+        assert!(!hud.contains("SHIFT UP"), "no cue at low rpm:\n{hud}");
+
+        // Reverse gear always shows REVERSE, in both schemes.
+        snap.gear = -1;
+        for preset in [Preset::Beginner, Preset::Advanced] {
+            snap.preset = preset;
+            let hud = render_hud(&snap);
+            assert!(
+                hud.contains("REVERSE"),
+                "{preset:?} reverse gear flag missing:\n{hud}"
+            );
+        }
+
+        // SHIFT UP lights near the 14,000 rpm cue in manual gears only, and
+        // never in 8th gear where there is nothing left to shift up to.
+        snap.preset = Preset::Advanced;
+        snap.gear = 7;
+        snap.rpm = super::SHIFT_UP_CUE_RPM - 100.0;
+        assert!(
+            !render_hud(&snap).contains("SHIFT UP"),
+            "cue stays dark below the threshold"
+        );
+        snap.rpm = super::SHIFT_UP_CUE_RPM;
+        let hud = render_hud(&snap);
+        assert!(
+            hud.contains("SHIFT UP"),
+            "manual upshift cue missing:\n{hud}"
+        );
+        assert!(!hud.contains("REVERSE"));
+
+        snap.gear = 8;
+        snap.rpm = super::SHIFT_UP_CUE_RPM + 500.0;
+        assert!(
+            !render_hud(&snap).contains("SHIFT UP"),
+            "no upshift cue in top gear"
+        );
+
+        snap.preset = Preset::Beginner;
+        snap.gear = 7;
+        snap.rpm = super::SHIFT_UP_CUE_RPM + 500.0;
+        assert!(
+            !render_hud(&snap).contains("SHIFT UP"),
+            "automatic gears never show the manual upshift cue"
+        );
     }
 }

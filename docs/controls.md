@@ -9,8 +9,10 @@ Medium). Quick Race uses the same two schemes and asks for the circuit, scheme,
 Race distance (Short, Standard or Full), AI difficulty (Rookie, Pro, Expert,
 Legend), Weather preset, starting Compound in Dry and grid slot (default last).
 The choices fix the key layout, the assist flags, the tyres and what the 3D
-view and Textmode draw for that session. Every default key is rebindable in
-**Settings → Key bindings**; the Arrow layout keeps the same non-driving keys.
+view and Textmode draw for that session. The Time Trial scheme picker starts
+on **Beginner**; **Advanced** is one Down press away. Every default key is
+rebindable in **Settings → Key bindings**; the Arrow layout keeps the same
+non-driving keys.
 The simulation stays deterministic: all of these controls are canonical
 `ActionState` bits logged per tick (`130RLOG4`, four bytes per tick, plus the
 Weather preset and starting Compound in the header). Compounds, Tyre wear and
@@ -48,6 +50,31 @@ their definition in `crates/engine/src/car.rs`, `crates/engine/src/input.rs` or
 | `C` | Camera cycle | 3D view only: Chase camera → T-cam → Cockpit camera. |
 | `Esc` | Pause | Freezes the session clock; `Q` then `Y` confirms quitting. |
 
+## Held keys and terminal key-release support
+
+Session startup asks the terminal for its Kitty keyboard protocol flags once
+with a short 200 ms probe (`KEY_RELEASE_PROBE_TIMEOUT` in `src/caps.rs`), so a
+terminal that does not answer adds no noticeable delay.
+
+- **Release-reporting terminal** (the probe is answered, for example Ghostty
+  1.4+ or kitty): a held key stays active until the terminal reports its key
+  release. Holding `W` and then holding `A` keeps throttle active even though
+  `A` takes over the auto-repeat stream and `W` stops repeating. Any press,
+  repeat or release refreshes the key; a 60 s safety cap (`HOLD_SAFETY_CAP` in
+  `src/keyboard.rs`) clears a key whose release was lost, and pausing,
+  quitting or the window losing focus clears every held key.
+- **Legacy terminal** (no flags reply, for example Terminal.app): held keys
+  fall back to the existing 250 ms auto-repeat timeout (`HOLD_TTL`). Each new
+  press or repeat keeps the key active; once the terminal stops repeating a
+  key because another key is held, that key expires 250 ms later. To hold
+  several keys at once (for example throttle while steering), use a terminal
+  that reports key releases such as Ghostty 1.4+ or kitty; `130r doctor`
+  reports which method the terminal uses and gives the same recommendation.
+
+This applies in both Time Trial and Quick Race, in Beginner and Advanced, in
+Textmode and the 3D view. The prototype `130r drive` command uses the same
+probe and modes.
+
 ## Beginner scheme
 
 Beginner drives with `W` throttle, `S` brake, `A`/`D` steer, `Space` Boost
@@ -77,7 +104,7 @@ Aero damage and releases the car back onto the circuit.
 | Full racing line | research §7.1; track pack `racing_line` | Textmode draws a coloured `•` along the racing line over the road (red braking, amber coast/steady, green full throttle); the 3D view adds a 0.7 m ribbon along the racing line offset, 0.05 m above the road, in the same three colours; the HUD flags row shows `RACING LINE ON`. Hidden in Advanced | Textmode PTY test sees `•` only for Beginner; fake-Kitty 3D view PTY test sees `RACING LINE ON` and reduced hints only for Beginner |
 | Automatic Active Aero | spec Beginner preset | Straight Mode on full throttle inside a Straight Mode zone; closes on braking (including automatic braking), lifting or zone end | Lap spends 14,978 ticks in Straight Mode with no toggle key; Advanced stays in Corner Mode without `X` |
 | Automatic Overtake Mode and energy | spec 2026 energy rules | Overtake Mode switches on for any lap unlocked at the detection point and ignores the manual toggle; deployment and harvesting stay automatic; Boost still deploys only while its hold key is held | With a 0.9 s gap, lap 2 starts with `overtake_available` and `overtake_active` true and a 4.5 MJ capacity, no manual key; Advanced lap 2 stays inactive until `Z`. Holding `Space` with throttle adds 150 kW (750 → 900 kW) and drains about 30 kJ more in 0.2 s |
-| Off-track recovery | research §7.1 (auto-reset with time loss) | After 1.0 s continuously off the track, the car is placed on the centreline at its current station, facing forward and at rest. No lap-time penalty is added; losing speed is the time loss. Counts as a reset on the HUD | Recovery fires 998 ms after the first off-track tick, `d = 0`, speed 0, clock unchanged except elapsed ticks; Advanced stays off track with 0 resets |
+| Off-track recovery | research §7.1 (auto-reset with time loss); tuned | After 1.0 s continuously off the track, the car rejoins rolling forward along the centreline at its current station at the capped recovery speed `OFF_TRACK_RECOVERY_SPEED_MS` = 12 m/s (43.2 km/h, `sim.rs`), in first gear. No lap-time penalty is added; the time off track plus the speed still to recover (compared with staying on track) is a reduced but real time loss. Counts as a reset on the HUD | Recovery fires 998 ms after the first off-track tick, `d = 0`, speed 43.2 km/h rolling forward, clock unchanged except elapsed ticks; Advanced stays off track with 0 resets |
 | Pit Assist | research §5.3, §7.1; tuned in `session.rs` | In the pit lane, ignores player pedals/steering: follows the lane path (0.45 s lookahead, 7–24 m), engages the limiter for the whole visit, brakes to the limit and to `sqrt(2 × 9.0 × distance_to_box)`, holds the brake for the 2 s stop, fits the chosen Compound, repairs Aero damage, releases at the limit and hands back on rejoining the track | Beginner Monza stop: 2.000 s stationary, lane tarmac max 79.2 km/h against the 80 km/h limit, wear 17.31% before the stop and 0.00% at release, heavy damage repaired, chosen Hard Compound fitted; clean two-lap pit loss 24.418 s (246.560 s vs 222.142 s staying out) |
 
 **Measured clean Beginner lap (headless Monza, Dry, Soft, scripted driver
@@ -177,6 +204,14 @@ A 1.1 s gap never arms the mode; a 1.0 s gap arms it. At 320 km/h in 8th gear,
 normal deployment is 175 kW (575 kW total with the 400 kW ICE) while Overtake
 Mode deploys 350 kW (750 kW total, +175 kW). At 336 km/h Overtake still deploys
 350 kW; at 340 km/h it has begun to taper (about 270 kW).
+
+## Low-rpm torque
+
+Below 9,000 rpm the engine torque multiplier is `rpm / 9,000` clamped to a
+20% floor (`LOW_RPM_TORQUE_FLOOR` = 0.2 and `LOW_RPM_TORQUE_FULL_RPM` = 9,000
+in `crates/engine/src/car.rs`). It ramps linearly from the 20% floor at
+1,800 rpm to full torque at 9,000 rpm, modelling low-rpm clutch/boost lag off
+the line. The launch bog penalty (torque × 0.55 for 0.7 s) is separate.
 
 ## Boost and deployment taper
 
@@ -321,6 +356,11 @@ The session HUD (Textmode and the 3D view's five top text rows) shows:
   the pit lane to switch it on.
 - `PIT ASSIST`, `STOP IN PIT BOX`, `PIT STOP 1.2s` (countdown while stationary)
   and `PIT RELEASE` — pit visit prompts in the flags row.
+- `REVERSE` — amber flags-row warning whenever the gear is reverse (gear `R`).
+- `SHIFT UP` — amber flags-row cue with manual gears (Advanced) when engine
+  speed reaches `SHIFT_UP_CUE_RPM` = 14,000 rpm in gears 1–7, 1,000 rpm below
+  the 15,000 rpm rev limit. Beginner's automatic gearbox never shows it, and it
+  does not show in 8th gear (nothing left to shift up to).
 
 In **Quick Race** the same five HUD rows carry race information instead of the
 Time Trial lap, sector and delta rows:
@@ -365,14 +405,25 @@ Time Trial lap, sector and delta rows:
   `textmode_shows_pit_lane_box_stop_and_release_states_and_damage_repair`,
   `settings_rebinds_overtake_mode_and_persists_the_new_key`,
   `setup_light_and_heavy_rain_force_compounds_and_show_wet_textmode_state`,
-  `dry_setup_defaults_to_medium_and_player_can_pick_soft`) and
-  `crates/cli/tests/view3d.rs`
+  `dry_setup_defaults_to_medium_and_player_can_pick_soft`,
+  `scheme_picker_applies_beginner_with_racing_line_and_advanced_hides_it` for
+  the Beginner default, and
+  `plain_terminal_expires_a_held_key_after_the_250_ms_timeout_while_steering_repeats`
+  for the legacy fallback) and `crates/cli/tests/view3d.rs`
   (`three_d_view_hud_shows_2026_controls_and_mfd_rows`,
   `three_d_view_shows_pit_box_stop_release_hud_and_damage_repair`,
   `three_d_view_heavy_rain_selection_shows_wet_hud_and_wet_scene_stats`,
   `autostart_with_light_rain_selects_the_light_rain_scene_and_shows_wet_hud`,
   `three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results`,
-  plus the existing flap-mesh test and the unit tests in `src/view3d.rs`,
-  `src/textmode.rs` and `src/session_ui.rs`; Textmode Quick Race terminal tests
+  `release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_textmode`
+  and
+  `release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_in_3d_view`,
+  plus the existing flap-mesh test and the unit tests in `src/view3d.rs`
+  (including the steering-sign test transforming a front wheel's forward
+  vector), `src/render/car.rs`, `src/keyboard.rs` (timeout and release modes,
+  safety cap and clear), `src/session_ui.rs` (`REVERSE` and `SHIFT UP` HUD
+  cues), `src/textmode.rs`; Textmode Quick Race terminal tests
   `quick_race_setup_lists_and_changes_every_option` and
-  `quick_race_beginner_textmode_shows_lights_race_hud_and_results`).
+  `quick_race_beginner_textmode_shows_lights_race_hud_and_results`). The
+  rolling off-track recovery is covered by
+  `crates/engine/tests/beginner.rs::off_track_recovery_returns_beginner_to_the_track_and_never_runs_in_advanced`.

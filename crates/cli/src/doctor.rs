@@ -33,6 +33,7 @@ pub fn report() -> String {
     let capability = Capability {
         env: env.clone(),
         graphics_probe,
+        key_release_probe: key_release,
     };
 
     let (display_override, tier) = read_profile_choice();
@@ -157,6 +158,11 @@ fn build_report(
         None => "unknown — no terminal to query; the game would use the auto-repeat fallback".to_string(),
     };
     lines.push(format!("Key-release support: {key_text}"));
+    if key_release != Some(true) {
+        lines.push(
+            "To hold several keys at once (for example throttle while steering), use a terminal that reports key releases, such as Ghostty 1.4+ or kitty.".to_string(),
+        );
+    }
 
     // Chosen display path.
     let path_detail = match path {
@@ -273,6 +279,7 @@ mod tests {
         let cap = Capability {
             env: env.clone(),
             graphics_probe: None,
+            key_release_probe: None,
         };
         let lines = guidance(&env, &cap, DisplayOverride::Auto);
         assert!(
@@ -289,6 +296,7 @@ mod tests {
         let cap = Capability {
             env: env.clone(),
             graphics_probe: None,
+            key_release_probe: None,
         };
         let lines = guidance(&env, &cap, DisplayOverride::Auto);
         assert!(
@@ -313,6 +321,7 @@ mod tests {
         let cap = Capability {
             env: env.clone(),
             graphics_probe: Some(true),
+            key_release_probe: Some(true),
         };
         let lines = guidance(&env, &cap, DisplayOverride::Auto);
         assert!(lines[0].contains("nothing to install"));
@@ -328,6 +337,7 @@ mod tests {
         let cap = Capability {
             env,
             graphics_probe: Some(true),
+            key_release_probe: Some(true),
         };
         assert_eq!(
             chosen_display(&cap, DisplayOverride::Auto),

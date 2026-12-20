@@ -162,7 +162,11 @@ pub struct CarVisual {
     pub y: f32,
     pub z: f32,
     pub yaw: f32,
-    /// Front-wheel steering angle, radians (visual only).
+    /// Front-wheel steering angle in the car's local render frame, radians
+    /// (visual only). Positive turns the front wheels toward local +x (the
+    /// car's right); negative turns them toward the left. The simulation's
+    /// `steer_angle` is positive-left, so `view3d::visual_steer_rad` flips the
+    /// sign once at the snapshot-to-render boundary.
     pub steer_rad: f32,
     /// Wheel spin angle, radians (render-only accumulator).
     pub wheel_spin_rad: f32,
@@ -595,6 +599,42 @@ mod tests {
         assert_ne!(corner[5].model, straight[5].model, "front flaps must move");
         assert_ne!(corner[6].model, straight[6].model, "rear flap must move");
         assert_eq!(corner[0].model, straight[0].model, "body stays put");
+    }
+
+    #[test]
+    fn car_visual_positive_steer_points_front_wheels_right() {
+        use super::super::math::Mat4;
+        let mesh = CarMesh::build();
+        let neutral = car_with(0.0, 0.0);
+        let right = CarVisual {
+            steer_rad: 0.25,
+            ..neutral
+        };
+        let left = CarVisual {
+            steer_rad: -0.25,
+            ..neutral
+        };
+        let (mut right_out, mut left_out) = (Vec::new(), Vec::new());
+        push_car_instances(&mut right_out, &mesh, &right);
+        push_car_instances(&mut left_out, &mesh, &left);
+        let right_axis = right.model().transform_vector(Vec3::new(1.0, 0.0, 0.0));
+        let forward = Vec3::new(0.0, 0.0, 1.0);
+        let right_wheel = Mat4 {
+            m: right_out[1].model,
+        }
+        .transform_vector(forward);
+        let left_wheel = Mat4 {
+            m: left_out[1].model,
+        }
+        .transform_vector(forward);
+        assert!(
+            right_wheel.dot(right_axis) > 0.0,
+            "positive CarVisual::steer_rad turns the front wheels right: {right_wheel:?}"
+        );
+        assert!(
+            left_wheel.dot(right_axis) < 0.0,
+            "negative CarVisual::steer_rad turns the front wheels left: {left_wheel:?}"
+        );
     }
 
     #[test]

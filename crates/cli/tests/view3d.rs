@@ -362,6 +362,58 @@ fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
         .count()
 }
 
+/// Kitty keyboard protocol press, repeat and release sequences for a plain
+/// lowercase letter key. Crossterm parses these as Press, Repeat and Release.
+fn kitty_key(c: u8, kind: u8) -> Vec<u8> {
+    format!("\x1b[{};1:{kind}u", u32::from(c)).into_bytes()
+}
+
+fn kitty_press(c: u8) -> Vec<u8> {
+    kitty_key(c, 1)
+}
+
+fn kitty_repeat(c: u8) -> Vec<u8> {
+    kitty_key(c, 2)
+}
+
+fn kitty_release(c: u8) -> Vec<u8> {
+    kitty_key(c, 3)
+}
+
+/// True when the HUD throttle bar (between the `THR` label and `BRK` label on
+/// the speed row) has at least one filled cell.
+fn throttle_bar_filled(screen: &str) -> bool {
+    screen.lines().any(|line| {
+        let Some(rest) = line.find("THR").map(|index| &line[index..]) else {
+            return false;
+        };
+        let end = rest.find("BRK").unwrap_or(rest.len());
+        rest[..end].contains('█')
+    })
+}
+
+/// Every contiguous run of ticks where `bit` is set, as inclusive `(first, last)`
+/// tick indices into the session input log.
+fn bit_blocks(actions: &[engine::ActionState], bit: u32) -> Vec<(usize, usize)> {
+    let mut blocks = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, action) in actions.iter().enumerate() {
+        let on = action.bits() & bit != 0;
+        match (on, start) {
+            (true, None) => start = Some(index),
+            (false, Some(first)) => {
+                blocks.push((first, index - 1));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(first) = start {
+        blocks.push((first, actions.len() - 1));
+    }
+    blocks
+}
+
 fn enter_time_trial(session: &mut PtyTerminal) {
     session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
     session.send(b"\r");
@@ -382,7 +434,20 @@ fn enter_time_trial(session: &mut PtyTerminal) {
         "Advanced",
         "Enter next",
     ]);
-    // Advanced is highlighted by default.
+    // Beginner is highlighted by default; Down moves to Advanced.
+    session.wait_until("Beginner highlighted by default", |session| {
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Beginner"))
+    });
+    session.send(b"\x1b[B");
+    session.wait_until("Advanced highlighted", |session| {
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Advanced"))
+    });
     session.send(b"\r");
     session.wait_for_screen(&[
         "Select weather",
@@ -507,14 +572,22 @@ fn three_d_view_beginner_scheme_shows_racing_line_hud_and_reduced_keys() {
         "Advanced",
         "Enter next",
     ]);
-    session.wait_until("Advanced highlighted by default", |session| {
+    session.wait_until("Beginner highlighted by default", |session| {
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Beginner"))
+    });
+    // Advanced is one key away: Down highlights it, Up returns to Beginner.
+    session.send(b"\x1b[B");
+    session.wait_until("Advanced highlighted", |session| {
         session
             .screen()
             .lines()
             .any(|line| line.trim_start().starts_with("> Advanced"))
     });
     session.send(b"\x1b[A");
-    session.wait_until("Beginner highlighted", |session| {
+    session.wait_until("Beginner highlighted again", |session| {
         session
             .screen()
             .lines()
@@ -592,6 +665,8 @@ fn buddh_is_selectable_in_the_3d_view_with_its_own_scenery_and_hud_title() {
         "Advanced",
         "Enter next",
     ]);
+    session.send(b"\x1b[B");
+    session.wait_for_screen(&["> Advanced"]);
     session.send(b"\r");
     session.wait_for_screen(&[
         "Select weather",
@@ -972,6 +1047,7 @@ fn doctor_reports_terminal_name_support_chosen_path_and_guidance_without_changin
         "3D view support: no",
         "Truecolour: no",
         "Key-release support: auto-repeat fallback",
+        "use a terminal that reports key releases, such as Ghostty 1.4+ or kitty",
         "Chosen display path: Textmode (256-colour)",
         "brew install --cask ghostty",
         "brew install --cask kitty",
@@ -1041,9 +1117,8 @@ fn three_d_view_shows_pit_box_stop_release_hud_and_damage_repair() {
     session.wait_for_screen(&["Select circuit", "> Monza"]);
     session.send(b"\r");
     session.wait_for_screen(&["Select scheme", "Circuit: Monza", "Enter next"]);
-    // Up moves the default Advanced choice to Beginner, then Dry and Medium
-    // are the defaults in the next two steps.
-    session.send(b"\x1b[A");
+    // Beginner is highlighted by default, then Dry and Medium are the defaults
+    // in the next two steps.
     session.wait_for_screen(&["> Beginner"]);
     session.send(b"\r");
     session.wait_for_screen(&["Select weather", "Scheme: Beginner", "Enter next"]);
@@ -1138,9 +1213,11 @@ fn three_d_view_hud_shows_2026_controls_and_mfd_rows() {
     });
 
     // Active Aero toggles Straight Mode with X while on throttle inside the
-    // start zone, and closes again when the held throttle times out (a lift).
+    // start zone, and closes again when W is released (the terminal reports
+    // key releases, so the lift arrives as a Release event).
     session.send(b"wx");
     session.wait_for_screen(&["AERO Straight"]);
+    session.send(kitty_release(b'w').as_slice());
     session.wait_until("lifting closes Active Aero", |session| {
         session.screen().contains("AERO Corner")
     });
@@ -1187,7 +1264,9 @@ fn monaco_can_be_selected_from_the_circuit_picker_and_renders_in_the_3d_view() {
         "Advanced",
         "Enter next",
     ]);
-    // Advanced is highlighted by default.
+    // Beginner is highlighted by default; Down moves to Advanced.
+    session.send(b"\x1b[B");
+    session.wait_for_screen(&["> Advanced"]);
     session.send(b"\r");
     session.wait_for_screen(&[
         "Select weather",
@@ -1224,6 +1303,11 @@ fn monaco_can_be_selected_from_the_circuit_picker_and_renders_in_the_3d_view() {
             "missing {key} in frame header {header}"
         );
     }
+    // Wait until the steady-state loop is running so key input is read by the
+    // session loop rather than the first-frame reply handshake.
+    session.wait_for_raw("steady-state 3D frames", |raw| {
+        count_occurrences(raw, b"\x1b[?2026h") >= 6
+    });
     session.send(b"c");
     session.wait_for_screen(&["Camera: T-cam"]);
     session.send(b"c");
@@ -1252,6 +1336,8 @@ fn three_d_view_heavy_rain_selection_shows_wet_hud_and_wet_scene_stats() {
     session.wait_for_screen(&["Select circuit", "> Monza"]);
     session.send(b"\r");
     session.wait_for_screen(&["Select scheme", "Circuit: Monza", "Enter next"]);
+    session.send(b"\x1b[B");
+    session.wait_for_screen(&["> Advanced"]);
     session.send(b"\r");
     session.wait_for_screen(&[
         "Select weather",
@@ -1457,9 +1543,12 @@ fn three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results() {
         race_screen.contains("130R | Monza | Quick Race | Advanced | Pro"),
         "race title stays on the top row; screen:\n{race_screen}"
     );
-    // Release the clutch (the brake key times out) and hold throttle until
-    // the player crosses the line on the final lap: the results screen lists
-    // the classification and times.
+    // Release the clutch (S) and the half-throttle key (F) with key-release
+    // events, then hold throttle until the player crosses the line on the
+    // final lap: the results screen lists the classification and times.
+    let mut releases = kitty_release(b's');
+    releases.extend_from_slice(&kitty_release(b'f'));
+    session.send(&releases);
     session.hold_keys_until(
         b"w",
         Duration::from_secs(12),
@@ -1505,4 +1594,185 @@ fn three_d_view_quick_race_shows_grid_lights_six_cars_hud_and_results() {
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
     session.drain_after_exit();
     session.assert_terminal_restored();
+}
+
+// ---------------------------------------------------------------------------
+// Release-aware held keys (fake Kitty terminal reports key releases).
+// ---------------------------------------------------------------------------
+
+/// Presses W, waits until the HUD shows throttle, holds A with repeat events
+/// for `hold` without repeating or releasing W, checks throttle stays on,
+/// then releases W and A and checks throttle clears. Returns the number of A
+/// repeats sent.
+fn hold_w_while_a_repeats(session: &mut PtyTerminal, hold: Duration) -> u32 {
+    session.send(&kitty_press(b'w'));
+    session.wait_until("throttle bar filled after W press", |session| {
+        throttle_bar_filled(&session.screen())
+    });
+    session.send(&kitty_press(b'a'));
+    let started = Instant::now();
+    let deadline = started + hold;
+    let mut repeats = 0u32;
+    while Instant::now() < deadline {
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(25));
+        if wait.is_zero() {
+            break;
+        }
+        let _ = session.pump(wait);
+        session.send(&kitty_repeat(b'a'));
+        repeats += 1;
+    }
+    assert!(
+        repeats >= 10,
+        "expected repeated steering keys over {} ms, sent {repeats}",
+        hold.as_millis()
+    );
+    let screen = session.screen();
+    assert!(
+        throttle_bar_filled(&screen),
+        "W throttle must stay active while A repeats for {} ms with no W repeat and no W release:\n{screen}",
+        hold.as_millis()
+    );
+    session.send(&kitty_release(b'w'));
+    session.send(&kitty_release(b'a'));
+    session.wait_until("throttle bar empty after W release", |session| {
+        !throttle_bar_filled(&session.screen())
+    });
+    repeats
+}
+
+/// Asserts the session log shows one long, continuous throttle hold (well past
+/// the 250 ms fallback timeout) and one continuous steering hold.
+fn assert_throttle_held_until_release(log: &engine::InputLog) {
+    let throttle = bit_blocks(&log.actions, engine::ActionState::THROTTLE);
+    assert_eq!(
+        throttle.len(),
+        1,
+        "expected one continuous throttle hold, got {throttle:?}"
+    );
+    let (first, last) = throttle[0];
+    let held_ticks = last - first + 1;
+    assert!(
+        held_ticks >= 250,
+        "throttle stayed active for only {held_ticks} ticks (~{} ms); a held key must survive past the 250 ms fallback",
+        held_ticks as u64 * engine::TICK_MS
+    );
+    let steer = bit_blocks(&log.actions, engine::ActionState::STEER_LEFT);
+    assert_eq!(
+        steer.len(),
+        1,
+        "expected one continuous steering hold, got {steer:?}"
+    );
+    let held_steer = steer[0].1 - steer[0].0 + 1;
+    assert!(
+        held_steer >= 250,
+        "steering repeats should keep steering active, lasted {held_steer} ticks"
+    );
+}
+
+#[test]
+fn release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_textmode() {
+    let dir = TempDir::new("held-keys-textmode");
+    seed_profile(dir.path(), "Yash", Some(DisplayOverride::Textmode));
+    let log = dir.path().join("session.bin");
+    let log_text = log.to_str().expect("utf-8 log path").to_string();
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config);
+    env.push(("130R_SESSION_LOG", &log_text));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+
+    // Time Trial -> Monza -> Advanced (Down from the default Beginner).
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "> Monza"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select scheme",
+        "> Beginner",
+        "Circuit: Monza",
+        "Enter next",
+    ]);
+    session.send(b"\x1b[B");
+    session.wait_for_screen(&["> Advanced"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select weather", "Scheme: Advanced", "Enter next"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select starting Compound", "Weather: Dry", "Enter start"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Advanced",
+        "SPEED",
+        "R reset to track",
+    ]);
+    assert!(
+        session.raw_text().contains("\x1b[?u"),
+        "session startup must send the Kitty keyboard flags query"
+    );
+
+    let repeats = hold_w_while_a_repeats(&mut session, Duration::from_millis(700));
+    assert!(repeats >= 10);
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+
+    let saved = engine::InputLog::load(&log).expect("load the session log");
+    assert_eq!(saved.preset, engine::Preset::Advanced);
+    assert_throttle_held_until_release(&saved);
+}
+
+#[test]
+fn release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_in_3d_view() {
+    let dir = TempDir::new("held-keys-3d");
+    seed_profile(dir.path(), "Yash", None);
+    let log = dir.path().join("session.bin");
+    let log_text = log.to_str().expect("utf-8 log path").to_string();
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config);
+    env.push(("130R_SESSION_LOG", &log_text));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+
+    // Time Trial -> Monza -> Beginner (default) -> Dry -> Medium -> 3D view.
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "> Monza"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select scheme",
+        "> Beginner",
+        "Circuit: Monza",
+        "Enter next",
+    ]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select weather", "Scheme: Beginner", "Enter next"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select starting Compound", "Weather: Dry", "Enter start"]);
+    session.send(b"\r");
+    session.wait_for_raw("first 3D view frame", |raw| {
+        first_frame_header(raw).is_some()
+    });
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Beginner",
+        "SPEED",
+        "RACING LINE ON",
+        "Chase camera",
+    ]);
+    session.wait_for_raw("steady-state 3D frames", |raw| {
+        count_occurrences(raw, b"\x1b[?2026h") >= 6
+    });
+
+    let repeats = hold_w_while_a_repeats(&mut session, Duration::from_millis(700));
+    assert!(repeats >= 10);
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+
+    let saved = engine::InputLog::load(&log).expect("load the 3D view session log");
+    assert_eq!(saved.preset, engine::Preset::Beginner);
+    assert_throttle_held_until_release(&saved);
 }

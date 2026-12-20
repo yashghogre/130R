@@ -21,7 +21,7 @@ use engine::sim::{DriveSim, DriveSnapshot, SimConfig, TickAccumulator};
 use engine::test_track::TestTrack;
 use engine::{AeroMode, InputLog, Preset, SteeringCalibration, TICK_MS};
 
-use crate::keyboard::{HOLD_TTL, HeldKeys, KeyboardEnhancement};
+use crate::keyboard::{HOLD_TTL, HeldKeys, HoldMode, KeyboardEnhancement};
 use crate::terminal::TerminalGuard;
 
 const MAP_COLS: usize = 64;
@@ -117,6 +117,9 @@ pub fn run(options: &DriveOptions) -> io::Result<()> {
 fn drive_ui(options: &DriveOptions) -> io::Result<(InputLog, DriveSnapshot)> {
     let guard = TerminalGuard::enter()?;
     let keyboard = KeyboardEnhancement::enable();
+    let hold_mode = HoldMode::from_release_reporting(crate::caps::probe_key_release(
+        crate::caps::KEY_RELEASE_PROBE_TIMEOUT,
+    ));
 
     let initial_calibration = options.calibration;
     let config = SimConfig {
@@ -129,7 +132,7 @@ fn drive_ui(options: &DriveOptions) -> io::Result<(InputLog, DriveSnapshot)> {
     };
     let mut sim = DriveSim::new(config);
     let track = TestTrack::new();
-    let mut held = HeldKeys::new();
+    let mut held = HeldKeys::new(hold_mode);
     let mut pending_edges = ActionState::default();
     let mut actions_log: Vec<ActionState> = Vec::with_capacity(40_000);
     let mut accumulator = TickAccumulator::new();
@@ -150,6 +153,7 @@ fn drive_ui(options: &DriveOptions) -> io::Result<(InputLog, DriveSnapshot)> {
                     }
                 }
                 Event::Resize(_, _) => {}
+                Event::FocusLost => held.clear(),
                 _ => {}
             }
         }
@@ -172,7 +176,7 @@ fn drive_ui(options: &DriveOptions) -> io::Result<(InputLog, DriveSnapshot)> {
             actions_log.push(actions);
         }
 
-        view.draw(&sim.snapshot(), &track)?;
+        view.draw(&sim.snapshot(), &track, held.mode())?;
 
         let spent = frame_start.elapsed();
         if spent < frame_budget {
@@ -244,7 +248,12 @@ impl View {
         }
     }
 
-    fn draw(&mut self, snapshot: &DriveSnapshot, track: &TestTrack) -> io::Result<()> {
+    fn draw(
+        &mut self,
+        snapshot: &DriveSnapshot,
+        track: &TestTrack,
+        hold_mode: HoldMode,
+    ) -> io::Result<()> {
         use std::fmt::Write as _;
         use std::io::Write as _;
 
@@ -366,11 +375,21 @@ impl View {
                 " W throttle  S brake  A/D steer  Space boost   (gearbox, aero, energy, TC, ABS are automatic)\r\n",
             );
         }
-        let _ = write!(
-            self.buffer,
-            " [1] switch steering profile X/Y      [Esc] quit      held-key timeout {} ms (Kitty release events where supported)\r\n",
-            HOLD_TTL.as_millis()
-        );
+        self.buffer
+            .push_str(" [1] switch steering profile X/Y      [Esc] quit      ");
+        match hold_mode {
+            HoldMode::ReleaseEvents => {
+                self.buffer
+                    .push_str("held keys use release events (Kitty keyboard protocol)\r\n");
+            }
+            HoldMode::AutoRepeat => {
+                let _ = write!(
+                    self.buffer,
+                    "held-key timeout {} ms (auto-repeat)\r\n",
+                    HOLD_TTL.as_millis()
+                );
+            }
+        }
 
         let mut out = io::stdout().lock();
         queue!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;

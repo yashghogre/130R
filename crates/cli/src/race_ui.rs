@@ -23,7 +23,7 @@ use engine::track::TrackGeometry;
 
 use crate::audio_out::AudioSession;
 use crate::caps::{self, DisplayPath, EnvHints};
-use crate::keyboard::{HeldKeys, KeyboardEnhancement};
+use crate::keyboard::{HeldKeys, HoldMode, KeyboardEnhancement};
 use crate::session_ui::{
     self, PauseState, SessionOutcome, View, circuit_title, draw_panel, key_label, layout_for,
     load_track,
@@ -52,6 +52,7 @@ pub fn run(
     let hints = EnvHints::from_env();
     let active_probe = settings.display_override != engine::profile::DisplayOverride::Textmode;
     let capability = caps::detect(&hints, active_probe);
+    let hold_mode = HoldMode::from_release_reporting(capability.reports_key_release());
     let path = caps::chosen_display(&capability, settings.display_override);
     let keyboard = KeyboardEnhancement::enable();
     let layout = layout_for(config.preset);
@@ -62,15 +63,27 @@ pub fn run(
                     show_results(&snapshot, &track, layout, player_name)
                 }
                 View3dOutcome::RaceFinished(outcome, None) => Ok(outcome),
-                View3dOutcome::FallbackToTextmode => {
-                    run_textmode(&track, config, bindings, settings, layout, player_name)
-                }
+                View3dOutcome::FallbackToTextmode => run_textmode(
+                    &track,
+                    config,
+                    bindings,
+                    settings,
+                    layout,
+                    player_name,
+                    hold_mode,
+                ),
                 View3dOutcome::Finished(outcome, _) => Ok(outcome),
             }
         }
-        DisplayPath::Textmode { .. } => {
-            run_textmode(&track, config, bindings, settings, layout, player_name)
-        }
+        DisplayPath::Textmode { .. } => run_textmode(
+            &track,
+            config,
+            bindings,
+            settings,
+            layout,
+            player_name,
+            hold_mode,
+        ),
     };
     drop(keyboard);
     outcome
@@ -102,6 +115,10 @@ enum TextmodeEnd {
     Finished(Box<RaceSnapshot>),
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the Textmode race runner needs the track, race, controls, settings and hold mode"
+)]
 fn run_textmode(
     track: &TrackGeometry,
     config: RaceConfig,
@@ -109,15 +126,22 @@ fn run_textmode(
     settings: &Settings,
     layout: Layout,
     player_name: &str,
+    hold_mode: HoldMode,
 ) -> Result<SessionOutcome, String> {
     let mut race = RaceSession::new(track.clone(), config);
     apply_test_start(&mut race);
-    match run_text_loop(track, &config, bindings, settings, layout, &mut race)? {
+    match run_text_loop(
+        track, &config, bindings, settings, layout, &mut race, hold_mode,
+    )? {
         TextmodeEnd::Quit(outcome) => Ok(outcome),
         TextmodeEnd::Finished(snapshot) => show_results(&snapshot, track, layout, player_name),
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the race loop needs the track, race, controls, settings, layout and hold mode"
+)]
 fn run_text_loop(
     track: &TrackGeometry,
     config: &RaceConfig,
@@ -125,6 +149,7 @@ fn run_text_loop(
     settings: &Settings,
     layout: Layout,
     race: &mut RaceSession,
+    hold_mode: HoldMode,
 ) -> Result<TextmodeEnd, String> {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 30));
     let mut view = View::new(
@@ -137,7 +162,7 @@ fn run_text_loop(
     );
     view.set_title(race_title(track, config));
     let mut state = PauseState::Running;
-    let mut held = HeldKeys::new();
+    let mut held = HeldKeys::new(hold_mode);
     let mut pending = ActionState::default();
     let mut accumulator = TickAccumulator::new();
     let frame_budget = Duration::from_nanos(1_000_000_000 / RENDER_FPS);
@@ -176,6 +201,7 @@ fn run_text_loop(
                 Event::Resize(new_cols, new_rows) if new_cols > 0 && new_rows > 0 => {
                     view.resize(track, new_cols as usize, new_rows as usize);
                 }
+                Event::FocusLost => held.clear(),
                 _ => {}
             }
         }

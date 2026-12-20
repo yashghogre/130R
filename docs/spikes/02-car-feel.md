@@ -340,7 +340,7 @@ All are named constants with sources in `crates/engine/src/car.rs` and reproduce
 | | ICE / MGU-K power | 400 / 350 kW | Research §3.2 (2026 rules) |
 | | Boost | +150 kW | Spec (capped at +150 kW) |
 | | Torque cap | 800 N·m | Tuned for launch feel |
-| | Low-rpm torque floor / full rpm | 0.2 below 9,000 rpm | Tuned (clutch/boost lag; makes half-throttle launch traction-safe) |
+| | Low-rpm torque floor / full rpm | 0.2 floor ramping linearly to full at 9,000 rpm (floor reached at 1,800 rpm) | Tuned (clutch/boost lag; makes half-throttle launch traction-safe) |
 | | Rev limit | 15,000 rpm | Research §3.5 |
 | | Shift cut | 80 ms | Research §4.1 (60–100 ms; FIA max 200 up / 300 down) |
 | | Engine braking | 1.0 × (25 N·m + 0.03 N·m·s/rad × engine rad/s) | Tuned |
