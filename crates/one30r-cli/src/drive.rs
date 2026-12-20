@@ -19,7 +19,7 @@ use crossterm::queue;
 use crossterm::terminal::{Clear, ClearType};
 use one30r_core::input::ActionState;
 use one30r_core::sim::{DriveSim, DriveSnapshot, SimConfig, TickAccumulator};
-use one30r_core::track::TestTrack;
+use one30r_core::test_track::TestTrack;
 use one30r_core::{AeroMode, InputLog, Preset, SteeringCalibration, TICK_MS};
 
 use crate::terminal::TerminalGuard;

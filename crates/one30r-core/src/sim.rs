@@ -9,7 +9,7 @@ use crate::TICK_MS;
 use crate::car::{AeroMode, Car, CarParams};
 use crate::input::{ActionState, DriverInput, InputParams, Preset, SteeringCalibration};
 use crate::log::InputLog;
-use crate::track::{TestTrack, TrackPoint};
+use crate::test_track::{TestTrack, TrackPoint};
 
 /// Tyre-force substeps per tick (4 x 0.5 ms = 2 kHz), chosen from the
 /// step-halving study in `docs/spikes/02-car-feel.md` (research §3.4 suggests

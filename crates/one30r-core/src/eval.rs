@@ -13,7 +13,7 @@ use crate::input;
 use crate::input::{ActionState, DriverInput, InputParams, Preset, SteeringCalibration};
 use crate::log::InputLog;
 use crate::sim::{DEFAULT_SUBSTEPS, DriveSim, ReplayResult, SimConfig, TickAccumulator};
-use crate::track::TestTrack;
+use crate::test_track::TestTrack;
 
 // Scripted test driver tuning (Spike 2): a tidy, repeatable keyboard lap that
 // stays well inside the car's limit so the measurements compare the layers,

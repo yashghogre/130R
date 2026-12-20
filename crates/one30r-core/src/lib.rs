@@ -10,6 +10,7 @@ pub mod input;
 pub mod log;
 pub mod profile;
 pub mod sim;
+pub mod test_track;
 pub mod track;
 
 pub use car::{AeroMode, Assists, Car, CarControls, CarParams, CarState};
@@ -18,7 +19,7 @@ pub use log::InputLog;
 pub use sim::{
     DEFAULT_SUBSTEPS, DriveSim, DriveSnapshot, ReplayResult, SimConfig, TickAccumulator, replay_log,
 };
-pub use track::{TestTrack, TrackPoint};
+pub use test_track::{TestTrack, TrackPoint};
 
 /// Length of one fixed simulation tick in milliseconds (500 Hz).
 pub const TICK_MS: u64 = 2;
