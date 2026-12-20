@@ -1,0 +1,242 @@
+# Advanced 2026 controls and MFD
+
+This page documents the Advanced scheme's 2026 driver controls, the Multi-Function
+Display (MFD) and the HUD signals that show them. Every default key is rebindable
+in **Settings → Key bindings**; the Arrow layout keeps the same non-driving keys.
+The simulation stays deterministic: all of these controls are canonical
+`ActionState` bits logged per tick (`130RLOG3`, four bytes per tick).
+
+Sources for the rules: the 2026 regulations summary in the design research report
+(`.devlocal/research/terminal-f1-game-design.md`, §1.1, §1.2, §3.2, §5.7 and
+§7.1–§7.3). Numbers marked **tuned** are game-balance constants documented beside
+their definition in `crates/engine/src/car.rs` or `crates/engine/src/input.rs`.
+
+## Default Advanced keys
+
+| Key | Action | What it does |
+| --- | --- | --- |
+| `W` / `S` | Throttle / Brake | Ramped pedals; holding brake at rest selects reverse. |
+| `A` / `D` | Steer left / right | Ramped, speed-sensitive steering lock. |
+| `F` / `G` | Half throttle / half brake | 50% pedal modulation; full key overrides. |
+| `Q` / `E` | Gear down / up | Manual 8-speed gearbox; over-rev downshifts are rejected. |
+| `Space` | Boost (hold) | Adds up to +150 kW while held with throttle and drains the battery. |
+| `Z` | Overtake Mode | Toggles Overtake Mode on when it is unlocked for the current lap. |
+| `X` | Active Aero | Toggles Corner/Straight Mode inside a Straight Mode zone. |
+| `[` / `]` | Brake bias rearward / forward | Shifts brake bias by 1% per press (45–72% front). |
+| `O` | MFD open/close | Opens the MFD overlay without pausing the session. |
+| `Tab` | MFD next page | Cycles Brakes → Differential → Energy → Info → Brakes. |
+| `;` / `'` | MFD select up / down | Moves the selected row on the current page. |
+| `,` / `.` | MFD adjust down / up | Changes the selected value. |
+| `R` | Reset to track | Returns to the centreline and adds 5 s to the current lap. |
+| `H` | HUD detail | Canonical action (display detail toggle arrives with the HUD detail pass). |
+| `T` | Radio | Canonical action reserved for team radio messages. |
+| `\` | Pit limiter | Canonical action; manual pit lane behaviour arrives with pit stops. |
+| `N` | Neutral | Canonical action. |
+| `C` | Camera cycle | 3D view only: Chase camera → T-cam → Cockpit camera. |
+| `Esc` | Pause | Freezes the session clock; `Q` then `Y` confirms quitting. |
+
+Beginner keeps `W`, `A`, `S`, `D`, `Space`, `Esc` and `C` with automatic
+gearbox, traction control, ABS, pedal help and automatic Active Aero. Overtake
+Mode and energy management stay automatic for Beginner in the Beginner scheme pass.
+
+## Active Aero
+
+- The car is in **Corner Mode** (high downforce, high drag: CdA 0.95 m²,
+  ClA 3.7 m²) by default.
+- In Advanced, `X` opens **Straight Mode** (CdA 0.58 m², ClA 2.9 m²) only while
+  the car is inside a track Straight Mode zone **and** on full throttle.
+  Toggling outside a zone is ignored.
+- Straight Mode closes immediately on braking, on lifting off full throttle
+  (including the half-throttle key) or when the car leaves the zone. Re-opening
+  needs another `X` press inside a zone.
+- In Beginner, Active Aero opens automatically on full throttle in a zone and
+  closes on braking, lifting or zone end.
+- In the 3D view the front and rear wing flaps are separate mesh parts; their
+  angles ease between Corner Mode (0.42 rad front, 0.50 rad rear) and Straight
+  Mode (0.08 rad, 0.10 rad). The sign of `flap_fraction` is render-only and never
+  feeds the simulation.
+
+**Measured (headless Monza start straight, s = 0 to 400 m, scripted shifts):**
+Corner Mode takes 4,941 ticks (9.882 s) and reaches 298.1 km/h; using Straight
+Mode takes 4,902 ticks (9.804 s) and reaches 309.1 km/h — 78 ms sooner and
+11.0 km/h faster at 400 m.
+
+## Overtake Mode
+
+- **Detection:** the track pack's Overtake detection point (`overtake.detection_s_m`,
+  Monza s = 4740 m before Turn 11) is checked when the car crosses it. If a car
+  ahead is **within 1.0 s** (`OVERTAKE_GAP_S`, inclusive), Overtake Mode is armed
+  for the **next lap**. A gap above 1 s does not arm it.
+- **Unavailable before the leader first crosses detection:** at the start of a
+  session no toggle has any effect and the HUD shows `OVERTAKE --`. The first
+  crossing of the detection point enables the system. The scripted gap to the car
+  ahead is supplied through `Session::set_car_ahead_gap_s` until race traffic
+  feeds it from positions.
+- **Next lap only:** crossing the start/finish line after an armed detection
+  makes Overtake Mode **available** for that lap; the availability and the extra
+  energy are cleared when the lap ends. The HUD shows `OVERTAKE NEXT` while armed
+  and `OVERTAKE READY` on the unlocked lap.
+- **Activation:** `Z` toggles Overtake Mode on or off while it is available; it
+  does nothing otherwise. The HUD shows `OVERTAKE ON` while active.
+- **Power:** normal deployment tapers from full 350 kW at 290 km/h linearly to
+  zero at 350 km/h. While Overtake Mode is active, full 350 kW MGU-K power holds
+  to **337 km/h** (`OVERTAKE_FULL_POWER_KMH`) and then tapers to zero at 350 km/h.
+- **Energy:** an unlocked lap adds **+0.5 MJ** (`OVERTAKE_EXTRA_ENERGY_J`) of
+  battery capacity, raising the 4.0 MJ store to 4.5 MJ so braking and coasting
+  can charge above the normal cap.
+- The track's activation point (`overtake.activation_s_m`) is the exit of Turn 11
+  where the mode is signalled; the unlock itself applies from the next lap line.
+
+**Measured:** scripted Monza laps cross the detection point at 96.404 s (tick
+48,202). With a scripted car 0.9 s ahead, `overtake_pending` becomes true at that
+crossing, `overtake_available` becomes true at the lap 2 line (114.566 s), and
+the battery capacity is 4,500,000 J on lap 2 and back to 4,000,000 J on lap 3.
+A 1.1 s gap never arms the mode; a 1.0 s gap arms it. At 320 km/h in 8th gear,
+normal deployment is 175 kW (575 kW total with the 400 kW ICE) while Overtake
+Mode deploys 350 kW (750 kW total, +175 kW). At 336 km/h Overtake still deploys
+350 kW; at 340 km/h it has begun to taper (about 270 kW).
+
+## Boost and deployment taper
+
+- Holding `Space` with throttle adds up to +150 kW (`BOOST_POWER_W`) and drains
+  the battery alongside normal deployment. Boost is active only while held and
+  on throttle.
+- Deployment is MGU-K power scaled by the throttle pedal: full 350 kW to 290 km/h,
+  linear to zero at 350 km/h unless Overtake Mode is active. Boost sits on top of
+  that limit, so electrical draw can reach 500 kW while Boost is held below 290 km/h.
+
+**Measured:** holding throttle and Boost at 250 km/h adds 150 kW at the crank
+and drains the battery at least 50 kJ more than throttle alone over 0.5 s, with
+a higher speed at the end.
+
+## Energy harvesting and lift-and-coast
+
+The battery is a 4.0 MJ store (`BATTERY_CAPACITY_J`), 4.5 MJ when Overtake Mode
+adds its +0.5 MJ. Four recharge paths are modelled:
+
+| Source | Condition | Harvest power |
+| --- | --- | --- |
+| Braking | Brake pedal pressed above 5% while moving | 60% of MGU-K power scaled by brake pedal (up to 210 kW) |
+| Lift-off | Off throttle and off brake while moving | 40% of MGU-K power (140 kW, tuned) |
+| Part throttle | Throttle between 5% and 95% | 60% of MGU-K power scaled by the missing throttle (up to 105 kW at half throttle, tuned) |
+| Superclip | Full throttle at 310 km/h or more with battery at 50% state of charge or more | Ramps to 60% of MGU-K power by 345 km/h (tuned) and loads the drivetrain |
+
+Harvesting is added to the battery and (except braking) subtracted from drive
+power, so it slows the car at the end of a straight or while partly lifted.
+Drive power uses the car's engine map and deployment; the battery is clamped to
+`0 ..= capacity`.
+
+**Lift-and-coast:** lifting early instead of staying on the throttle through a
+corner approach harvests while coasting and saves deployment. In the headless
+Monza segment from s = 250 m to 450 m, staying flat out takes 1,269 ticks
+(2.538 s) and drains 835 kJ; lifting at 250 m takes 1,559 ticks (3.118 s, +0.58 s)
+and charges 416 kJ. Part-throttle harvest at 330 km/h (105 kW) exceeds tapered
+deployment, so the battery charges even on partial throttle.
+
+## Brakes: bias and migration
+
+- **Brake bias:** `[`/`]` or MFD Brakes row 1 shift the front share by 1% per
+  press, clamped to 45–72% front (car tolerance 30–80%). More forward bias gives
+  stronger front braking but front lock-up risk; more rearward bias gives
+  rotation but rear lock-up risk.
+- **Brake migration:** MFD Brakes row 2 selects 0–5 (`BRAKE_MIGRATION_MAX`).
+  Migration moves the effective bias frontward at high pedal pressure and
+  rearward as the pedal is released: effective bias = bias + level × 0.05 ×
+  (brake pedal − 0.5), clamped to the car's bias range. At half pedal migration
+  is neutral.
+
+**Measured (full brake from 200 km/h in 6th gear):** forward bias 0.72 locks the
+fronts at tick 34 and the rears at tick 322; rearward bias 0.45 locks the fronts
+at tick 226 and the rears at tick 45. With base bias 0.60, migration 0 locks the
+fronts at tick 56 and rears at tick 93 (rear locked 92% of the stop); migration 5
+locks the fronts at tick 34 and rears at tick 341 (rear locked 73% of the stop).
+
+## Differential: entry, mid and exit
+
+The rear axle has a selectable lock level 0–4 (`DIFF_MAX_LEVEL`) for each corner
+phase; defaults are 0 (open) so the car starts neutral. The active phase is
+chosen from the driver's pedals each physics substep:
+
+- **Entry:** braking (brake pedal above 5%).
+- **Mid:** off throttle and off brake (coasting/steady corner).
+- **Exit:** on throttle.
+
+Each level adds a coupling torque proportional to the rear wheel speed difference
+(`DIFF_COUPLING_NM_PER_RAD_S`), limited to the lock share of the axle's drive or
+brake torque, shifting torque from the faster wheel to the slower one. More lock
+on entry and mid resists wheel-speed difference and rotation; more lock on exit
+reduces inside-wheel spin and improves traction.
+
+**Measured (car step at fixed controls):**
+
+- Entry (brake 0.8, steer 0.05 rad, 180 km/h): lock 4 vs 0 cuts peak sideslip
+  from 1.02° to 0.48° and heading change from 16.24° to 14.97°.
+- Mid (coast, steer 0.06 rad, 150 km/h): lock 4 vs 0 cuts peak yaw rate from
+  0.714 to 0.628 rad/s, sideslip from 2.27° to 0.52° and heading change from
+  30.4° to 26.4°.
+- Exit (full throttle, steer 0.06 rad, 70 km/h in 2nd): lock 4 vs 0 cuts rear
+  wheel slip difference from 1.79 to 0.06 and raises exit speed from 89.2 to
+  101.4 km/h.
+
+## Engine map / fuel mode
+
+The Energy MFD page selects **Save**, **Race** (default) or **Push**.
+
+| Map | ICE power scale | Fuel-flow scale |
+| --- | --- | --- |
+| Save | 0.90 | 0.85 |
+| Race | 1.00 | 1.00 |
+| Push | 1.06 | 1.15 |
+
+Fuel burn is `0.35 kg/s × throttle × fuel scale` while on throttle
+(`FUEL_FULL_FLOW_KG_S`, tuned). Save trades pace for range; Push burns more fuel
+for a small pace gain.
+
+**Measured (headless Monza start straight, 5 s from rest):** Push covers more
+ground and is faster than Save, and fuel used orders Push > Race > Save by at
+least 0.05 kg between adjacent maps (the car-level 2.5 s check measured Save
+131.4 km/h / 0.770 kg, Race 134.9 km/h / 0.921 kg, Push 135.4 km/h / 1.071 kg).
+
+## MFD pages
+
+The MFD opens with `O` and never pauses the simulation: the clock, physics and
+other driving keys keep running while it is open. `Tab` cycles pages, `;`/`'`
+select a row and `,`/`.` adjust it. Adjustments apply on the next tick and are
+recorded in the input log.
+
+| Page | Rows | Adjustable? |
+| --- | --- | --- |
+| **Brakes** | Brake bias (front %), Brake migration (0–5) | Yes |
+| **Differential** | Entry, Mid, Exit lock (0–4 each) | Yes |
+| **Energy** | Engine map / fuel mode (Save/Race/Push), Fuel used (kg) | Engine map only |
+| **Info** | Active Aero, Overtake Mode state, brake bias/migration, differential levels and active phase, engine map, fuel used, battery charge/capacity, power | Read-only |
+
+In Textmode the MFD is a boxed panel over the map; in the 3D view its page
+summary and key hint replace the two bottom text rows around the image.
+
+## HUD signals
+
+The session HUD (Textmode and the 3D view's five top text rows) shows:
+
+- `AERO Corner` / `AERO Straight` — Active Aero state.
+- `OVERTAKE --` (unavailable), `OVERTAKE NEXT` (armed for next lap),
+  `OVERTAKE READY` (unlocked this lap), `OVERTAKE ON` (active).
+- `BOOST off` / `BOOST ON`.
+- `BATTERY 100%` — state of charge of the current usable capacity (4.0 MJ, or
+  4.5 MJ on an Overtake-unlocked lap).
+- `BIAS 60/40` — brake bias front/rear percentage.
+
+## Tests
+
+- Headless session/car boundary: `crates/engine/tests/controls.rs` (15 tests
+  covering Active Aero, Overtake Mode thresholds and power/energy, Boost,
+  deployment taper, all four harvest paths, lift-and-coast, brake bias and
+  migration, differential entry/mid/exit, engine map, MFD pages and default
+  bindings/rebinding).
+- Terminal boundary: `crates/cli/tests/terminal.rs`
+  (`monza_hud_shows_2026_controls_and_mfd_adjusts_without_pausing`,
+  `settings_rebinds_overtake_mode_and_persists_the_new_key`) and
+  `crates/cli/tests/view3d.rs`
+  (`three_d_view_hud_shows_2026_controls_and_mfd_rows`, plus the existing
+  flap-mesh test and the `flap_animation_moves_visibly_between_corner_and_straight_modes`
+  unit test in `src/view3d.rs`).

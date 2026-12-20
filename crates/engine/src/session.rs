@@ -8,11 +8,17 @@
 use std::f64::consts::PI;
 
 use crate::TICK_MS;
-use crate::car::AeroMode;
+use crate::car::{
+    AeroMode, BRAKE_MIGRATION_MAX, DIFF_MAX_LEVEL, DiffPhase, EngineMap, OVERTAKE_EXTRA_ENERGY_J,
+};
 use crate::input::steering_lock_angle;
 use crate::input::{ActionState, Preset, SteeringCalibration};
 use crate::log::InputLog;
-use crate::sim::{DriveSim, ReplayResult, SimConfig};
+use crate::mfd::{MfdPage, MfdState};
+use crate::sim::{
+    BRAKE_BIAS_FORWARD_LIMIT, BRAKE_BIAS_REARWARD_LIMIT, BRAKE_BIAS_STEP, DriveSim, ReplayResult,
+    SimConfig,
+};
 use crate::track::TrackGeometry;
 
 /// Configuration for a production session. One seed drives every future draw.
@@ -20,6 +26,9 @@ pub type SessionConfig = SimConfig;
 
 /// Three timing sectors per lap (the track pack validator enforces the same).
 pub const SECTOR_COUNT: usize = 3;
+/// Gap to the car ahead at the Overtake Mode detection point that unlocks the
+/// mode for the next lap, seconds (spec and research §5.7: within 1 second).
+pub const OVERTAKE_GAP_S: f64 = 1.0;
 /// Preallocated trace capacity for one Monza lap at 500 Hz (about 2.7 laps of
 /// 80 s); keeps the per-tick trace push allocation-free in normal driving.
 const TRACE_CAPACITY: usize = 120_000;
@@ -53,8 +62,34 @@ pub struct SessionSnapshot {
     pub d_m: f64,
     pub aero_mode: AeroMode,
     pub battery_pct: f64,
+    pub battery_j: f64,
+    pub battery_capacity_j: f64,
     pub boost_active: bool,
     pub brake_bias: f64,
+    pub brake_migration: u8,
+    pub diff_entry: u8,
+    pub diff_mid: u8,
+    pub diff_exit: u8,
+    pub diff_phase: DiffPhase,
+    pub engine_map: EngineMap,
+    /// Electrical deployment including Boost, W.
+    pub deploy_power_w: f64,
+    /// Electrical harvesting into the battery, W.
+    pub harvest_power_w: f64,
+    /// Combined ICE and electric power delivered at the crank, W.
+    pub power_w: f64,
+    /// Fuel burned this session, kg.
+    pub fuel_used_kg: f64,
+    /// Overtake Mode is unlocked for the current lap.
+    pub overtake_available: bool,
+    /// Overtake Mode is currently switched on by the driver.
+    pub overtake_active: bool,
+    /// Overtake Mode was unlocked at the detection point and applies next lap.
+    pub overtake_pending: bool,
+    /// True once the leader has crossed the detection point (Overtake Mode is
+    /// unavailable before that).
+    pub leader_crossed_detection: bool,
+    pub mfd: MfdState,
     /// Current lap number, 1-based.
     pub lap: u32,
     pub current_lap_ms: u64,
@@ -120,6 +155,13 @@ pub struct Session {
     best_sector_times: [Option<u64>; SECTOR_COUNT],
     lap_trace: Vec<TraceSample>,
     best_trace: Vec<TraceSample>,
+    mfd: MfdState,
+    /// Scripted gap to the car ahead at the detection point, seconds.
+    car_ahead_gap_s: Option<f64>,
+    leader_crossed_detection: bool,
+    overtake_pending: bool,
+    overtake_available: bool,
+    overtake_active: bool,
 }
 
 impl Session {
@@ -142,7 +184,21 @@ impl Session {
             best_sector_times: [None; SECTOR_COUNT],
             lap_trace,
             best_trace: Vec::with_capacity(TRACE_CAPACITY),
+            mfd: MfdState::default(),
+            car_ahead_gap_s: None,
+            leader_crossed_detection: false,
+            overtake_pending: false,
+            overtake_available: false,
+            overtake_active: false,
         }
+    }
+
+    /// Sets the scripted gap in seconds to the car ahead as measured when the
+    /// car crosses the Overtake Mode detection point. `None` means the player
+    /// leads (no car ahead). Race sessions and headless tests feed the gap here
+    /// until full traffic feeds it from positions.
+    pub fn set_car_ahead_gap_s(&mut self, gap_s: Option<f64>) {
+        self.car_ahead_gap_s = gap_s;
     }
 
     pub fn config(&self) -> SimConfig {
@@ -178,9 +234,43 @@ impl Session {
         let prev_laps = self.sim.laps_completed;
         let prev_sector = self.sim.track.sector_index(prev_s);
         let old_best = self.sim.best_lap_ms;
+
+        // The MFD adjusts driver settings before the physics step, and never
+        // pauses the session.
+        self.handle_mfd(actions);
+
+        // Overtake Mode toggle (Advanced only; Beginner's automatic handling
+        // arrives with the Beginner scheme).
+        let advanced = self.sim.config.preset == Preset::Advanced;
+        if advanced && actions.overtake_toggle() && self.overtake_available {
+            self.overtake_active = !self.overtake_active;
+        }
+        if actions.reset() {
+            self.overtake_active = false;
+        }
+        // MFD settings survive a reset; the car state is re-synced afterwards.
+        let saved_mfd = self.driver_settings();
+        self.sync_energy_state();
         self.sim.tick(actions);
+        if actions.reset() {
+            self.restore_driver_settings(saved_mfd);
+        }
+        self.sync_energy_state();
         let after_s = self.sim.track_point.s;
         let after_sector = self.sim.track.sector_index(after_s);
+
+        // Overtake Mode detection point: the first crossing enables the
+        // system; a car ahead within 1 s arms the mode for the next lap.
+        let detection_s = self.sim.track.pack().overtake.detection_s_m;
+        if crossed_station(prev_s, after_s, detection_s, self.sim.track.length_m()) {
+            self.leader_crossed_detection = true;
+            if let Some(gap_s) = self.car_ahead_gap_s
+                && gap_s > 0.0
+                && gap_s <= OVERTAKE_GAP_S
+            {
+                self.overtake_pending = true;
+            }
+        }
 
         if self.sim.laps_completed > prev_laps {
             self.finish_lap(old_best, after_s);
@@ -246,6 +336,114 @@ impl Session {
         });
         self.sector_times = [None; SECTOR_COUNT];
         self.sector_start_ms = 0;
+
+        // A new lap starts: Overtake Mode unlocked at the previous lap's
+        // detection point becomes available for this lap only.
+        self.overtake_available = self.overtake_pending;
+        self.overtake_pending = false;
+        self.overtake_active = false;
+        self.sync_energy_state();
+    }
+
+    /// Applies one tick of MFD actions. The overlay opens and pages/rows move
+    /// only while open; adjustments change the selected driver setting.
+    fn handle_mfd(&mut self, actions: ActionState) {
+        if actions.mfd_open() {
+            self.mfd.toggle();
+        }
+        if !self.mfd.open {
+            return;
+        }
+        if actions.mfd_next_page() {
+            self.mfd.next_page();
+        }
+        if actions.mfd_select_up() {
+            self.mfd.select_up();
+        }
+        if actions.mfd_select_down() {
+            self.mfd.select_down();
+        }
+        let delta = if actions.mfd_adjust_up() {
+            1
+        } else if actions.mfd_adjust_down() {
+            -1
+        } else {
+            0
+        };
+        if delta != 0 {
+            self.adjust_mfd(delta);
+        }
+    }
+
+    fn adjust_mfd(&mut self, delta: i8) {
+        let state = &mut self.sim.car.state;
+        match self.mfd.page {
+            MfdPage::Brakes => match self.mfd.row {
+                0 => {
+                    if delta > 0 {
+                        state.brake_bias =
+                            (state.brake_bias + BRAKE_BIAS_STEP).min(BRAKE_BIAS_FORWARD_LIMIT);
+                    } else {
+                        state.brake_bias =
+                            (state.brake_bias - BRAKE_BIAS_STEP).max(BRAKE_BIAS_REARWARD_LIMIT);
+                    }
+                }
+                1 => {
+                    state.brake_migration =
+                        step_u8(state.brake_migration, delta, BRAKE_MIGRATION_MAX);
+                }
+                _ => {}
+            },
+            MfdPage::Differential => match self.mfd.row {
+                0 => state.diff_entry = step_u8(state.diff_entry, delta, DIFF_MAX_LEVEL),
+                1 => state.diff_mid = step_u8(state.diff_mid, delta, DIFF_MAX_LEVEL),
+                2 => state.diff_exit = step_u8(state.diff_exit, delta, DIFF_MAX_LEVEL),
+                _ => {}
+            },
+            MfdPage::Energy => {
+                if self.mfd.row == 0 {
+                    state.engine_map = state.engine_map.adjusted(delta);
+                }
+            }
+            MfdPage::Info => {}
+        }
+    }
+
+    fn driver_settings(&self) -> (u8, u8, u8, u8, EngineMap) {
+        let s = &self.sim.car.state;
+        (
+            s.brake_migration,
+            s.diff_entry,
+            s.diff_mid,
+            s.diff_exit,
+            s.engine_map,
+        )
+    }
+
+    fn restore_driver_settings(&mut self, saved: (u8, u8, u8, u8, EngineMap)) {
+        let s = &mut self.sim.car.state;
+        s.brake_migration = saved.0;
+        s.diff_entry = saved.1;
+        s.diff_mid = saved.2;
+        s.diff_exit = saved.3;
+        s.engine_map = saved.4;
+    }
+
+    /// Pushes the session's Overtake Mode state and extra energy allowance into
+    /// the car and clamps the battery to the current capacity.
+    fn sync_energy_state(&mut self) {
+        let extra = if self.overtake_available {
+            OVERTAKE_EXTRA_ENERGY_J
+        } else {
+            0.0
+        };
+        let capacity = self.sim.car.params.battery_capacity_j + extra;
+        let state = &mut self.sim.car.state;
+        state.overtake_active = self.overtake_active;
+        state.battery_extra_j = extra;
+        if state.battery_j > capacity {
+            state.battery_j = capacity;
+        }
     }
 
     /// Live delta against the best lap at the current station, milliseconds
@@ -303,8 +501,25 @@ impl Session {
             d_m: base.d,
             aero_mode: base.aero_mode,
             battery_pct: base.battery_pct,
+            battery_j: base.battery_j,
+            battery_capacity_j: base.battery_capacity_j,
             boost_active: base.boost_active,
             brake_bias: base.brake_bias,
+            brake_migration: base.brake_migration,
+            diff_entry: base.diff_entry,
+            diff_mid: base.diff_mid,
+            diff_exit: base.diff_exit,
+            diff_phase: base.diff_phase,
+            engine_map: base.engine_map,
+            deploy_power_w: base.deploy_power_w,
+            harvest_power_w: base.harvest_power_w,
+            power_w: base.power_w,
+            fuel_used_kg: base.fuel_used_kg,
+            overtake_available: self.overtake_available,
+            overtake_active: self.overtake_active,
+            overtake_pending: self.overtake_pending,
+            leader_crossed_detection: self.leader_crossed_detection,
+            mfd: self.mfd,
             lap: base.lap,
             current_lap_ms: base.current_lap_ms,
             last_lap_ms: base.last_lap_ms,
@@ -332,6 +547,25 @@ impl Session {
     pub fn replay_result(&self) -> ReplayResult {
         ReplayResult::from_sim(&self.sim)
     }
+}
+
+/// True when the car moved past `station_s` between `prev_s` and `next_s`,
+/// wrapping across the start/finish line.
+fn crossed_station(prev_s: f64, next_s: f64, station_s: f64, length_m: f64) -> bool {
+    if length_m <= 0.0 {
+        return false;
+    }
+    let station = station_s.rem_euclid(length_m);
+    if prev_s <= next_s {
+        prev_s < station && station <= next_s
+    } else {
+        station > prev_s || station <= next_s
+    }
+}
+
+/// Steps a bounded u8 setting by `delta`, clamped to `0..=max`.
+fn step_u8(value: u8, delta: i8, max: u8) -> u8 {
+    (i16::from(value) + i16::from(delta)).clamp(0, i16::from(max)) as u8
 }
 
 /// Replays a canonical input log headlessly on a track pack. The same actions

@@ -460,6 +460,7 @@ fn settings_rebinds_keys_persists_them_and_refuses_conflicts() {
     // Second row: Key bindings.
     session.send(DOWN);
     session.send(b"\r");
+    let first_page = format!("Actions 1-18 of {}", Action::ALL.len());
     session.wait_for_screen(&[
         "130R - Settings - Key bindings",
         "Column: Beginner",
@@ -467,7 +468,7 @@ fn settings_rebinds_keys_persists_them_and_refuses_conflicts() {
         "Beginner",
         "Advanced",
         "Arrow layout",
-        "Actions 1-18 of 24",
+        &first_page,
     ]);
 
     // Throttle is the first row: move to the Advanced column and bind it to K.
@@ -556,12 +557,13 @@ fn settings_rebinds_keys_persists_them_and_refuses_conflicts() {
     for _ in 0..(Action::ALL.len() - 1) {
         session.send(DOWN);
     }
-    session.wait_for_screen(&[
-        "Actions 7-24 of 24",
-        "Camera cycle",
-        "Pause",
-        "Arrow layout",
-    ]);
+    let last_page = format!(
+        "Actions {}-{} of {}",
+        Action::ALL.len() - 17,
+        Action::ALL.len(),
+        Action::ALL.len()
+    );
+    session.wait_for_screen(&[&last_page, "Camera cycle", "Pause", "Arrow layout"]);
 
     session.send(ESC);
     session.wait_for_screen(&["Camera: Chase camera"]);
@@ -1010,4 +1012,220 @@ fn a_menu_session_records_a_log_that_replays_headlessly_on_monza() {
         "stdout: {stdout}"
     );
     assert!(stdout.contains("history_hash: 0x"), "stdout: {stdout}");
+}
+
+/// Token after `label` on the line containing it (for MFD row values).
+fn mfd_token(screen: &str, label: &str) -> Option<String> {
+    screen
+        .lines()
+        .find(|line| line.contains(label))
+        .and_then(|line| {
+            let start = line.find(label)? + label.len();
+            line[start..].split_whitespace().next().map(str::to_string)
+        })
+}
+
+#[test]
+fn monza_hud_shows_2026_controls_and_mfd_adjusts_without_pausing() {
+    let dir = TempDir::new("monza-controls");
+    seed_profile(dir.path(), "Yash");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    enter_monza_session(&mut session);
+
+    // HUD shows Active Aero, Overtake Mode availability, Boost, battery and
+    // brake bias.
+    session.wait_for_screen(&[
+        "AERO Corner",
+        "BOOST off",
+        "OVERTAKE --",
+        "BATTERY 100%",
+        "BIAS 60/40",
+    ]);
+
+    // Open the MFD and prove the session clock keeps running while it is open.
+    let before = hud_current_lap(&session.parser.screen().contents()).expect("current lap");
+    session.send(b"o");
+    session.wait_for_screen(&[
+        "MFD - Brakes",
+        "Brake bias (front)",
+        "60 / 40 %",
+        "Brake migration",
+        "0 / 5",
+    ]);
+    session.wait_until("session clock advances while MFD is open", |screen| {
+        hud_current_lap(screen).is_some_and(|now| now != before)
+    });
+    assert!(!session.parser.screen().contents().contains("PAUSED"));
+
+    // Brakes page: adjust brake bias, select brake migration and raise it.
+    session.send(b".");
+    session.wait_until("brake bias 61", |screen| {
+        mfd_token(screen, "Brake bias (front)").as_deref() == Some("61")
+    });
+    session.send(b"'");
+    session.wait_until("migration row selected", |screen| {
+        screen
+            .lines()
+            .any(|line| line.contains("> Brake migration"))
+    });
+    for expected in ["1", "2", "3"] {
+        session.send(b".");
+        let label = format!("brake migration {expected}");
+        session.wait_until(&label, |screen| {
+            mfd_token(screen, "Brake migration").as_deref() == Some(expected)
+        });
+    }
+
+    // Differential page: Entry, Mid and Exit lock levels.
+    session.send(b"\t");
+    session.wait_for_screen(&["MFD - Differential", "Entry", "Mid", "Exit"]);
+    session.send(b".");
+    session.wait_until("entry 1", |screen| {
+        mfd_token(screen, "Entry").as_deref() == Some("1")
+    });
+    session.send(b"'");
+    session.wait_until("mid row selected", |screen| {
+        screen.lines().any(|line| line.contains("> Mid"))
+    });
+    for expected in ["1", "2"] {
+        session.send(b".");
+        let label = format!("mid {expected}");
+        session.wait_until(&label, |screen| {
+            mfd_token(screen, "Mid").as_deref() == Some(expected)
+        });
+    }
+    session.send(b"'");
+    session.wait_until("exit row selected", |screen| {
+        screen.lines().any(|line| line.contains("> Exit"))
+    });
+    session.send(b".");
+    session.wait_until("exit 1", |screen| {
+        mfd_token(screen, "Exit").as_deref() == Some("1")
+    });
+
+    // Energy page: engine map / fuel mode.
+    session.send(b"\t");
+    session.wait_for_screen(&["MFD - Energy", "Engine map / fuel", "Fuel used"]);
+    session.wait_until("engine map Race", |screen| {
+        mfd_token(screen, "Engine map / fuel").as_deref() == Some("Race")
+    });
+    session.send(b".");
+    session.wait_until("engine map Push", |screen| {
+        mfd_token(screen, "Engine map / fuel").as_deref() == Some("Push")
+    });
+    session.send(b",");
+    session.wait_until("engine map Race again", |screen| {
+        mfd_token(screen, "Engine map / fuel").as_deref() == Some("Race")
+    });
+    session.send(b",");
+    session.wait_until("engine map Save", |screen| {
+        mfd_token(screen, "Engine map / fuel").as_deref() == Some("Save")
+    });
+
+    // Info page is read-only; pages wrap and the MFD closes again.
+    session.send(b"\t");
+    session.wait_for_screen(&[
+        "MFD - Info",
+        "Active Aero",
+        "Overtake Mode",
+        "UNAVAILABLE",
+        "Battery",
+    ]);
+    session.send(b".");
+    session.pump_for(Duration::from_millis(80));
+    session.send(b"\t");
+    session.wait_for_screen(&["MFD - Brakes"]);
+    session.send(b"o");
+    session.wait_until("MFD closed", |screen| !screen.contains("MFD - "));
+
+    // Direct brake-bias keys work alongside the MFD (61/39 -> 62/38 -> 61/39).
+    session.send(b"]");
+    session.wait_for_screen(&["BIAS 62/38"]);
+    session.send(b"[");
+    session.wait_for_screen(&["BIAS 61/39"]);
+
+    // Active Aero toggle with X while on throttle inside the start zone; the
+    // held throttle expires after the fallback timeout, which is a lift, so
+    // the wings close automatically.
+    session.send(b"wx");
+    session.wait_for_screen(&["AERO Straight"]);
+    session.wait_until("lifting closes Active Aero", |screen| {
+        screen.contains("AERO Corner")
+    });
+
+    // Overtake Mode is unavailable before the detection point: Z does nothing.
+    session.send(b"z");
+    session.pump_for(Duration::from_millis(80));
+    let screen = session.parser.screen().contents();
+    assert!(screen.contains("OVERTAKE --"), "screen:\n{screen}");
+
+    session.send(&[0x03]);
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn settings_rebinds_overtake_mode_and_persists_the_new_key() {
+    let dir = TempDir::new("rebind-overtake");
+    seed_profile(dir.path(), "Yash");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    open_settings(&mut session);
+    session.send(DOWN);
+    session.send(b"\r");
+    let first_page = format!("Actions 1-18 of {}", Action::ALL.len());
+    session.wait_for_screen(&["130R - Settings - Key bindings", &first_page]);
+
+    // Move down to Overtake Mode, select the Advanced column and bind V.
+    let action_index = Action::ALL
+        .iter()
+        .position(|action| *action == Action::OvertakeMode)
+        .expect("Overtake Mode is a canonical action");
+    for _ in 0..action_index {
+        session.send(DOWN);
+    }
+    session.send(RIGHT);
+    session.wait_for_screen(&["Column: Advanced"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Press a new key for Overtake Mode (Advanced). Esc cancels."]);
+    session.send(b"v");
+    session.wait_for_screen(&["Overtake Mode is now V in Advanced."]);
+
+    let saved = Profile::load_from_dir(dir.path()).unwrap().unwrap();
+    assert_eq!(
+        saved
+            .settings
+            .bindings
+            .get(Layout::Advanced, Action::OvertakeMode),
+        Some(Key::Char('V'))
+    );
+    assert_eq!(
+        saved
+            .settings
+            .bindings
+            .get(Layout::Advanced, Action::ActiveAero),
+        Some(Key::Char('X'))
+    );
+
+    // The new MFD selection actions are listed in Settings at the end of the list.
+    for _ in 0..(Action::ALL.len() - 1 - action_index) {
+        session.send(DOWN);
+    }
+    session.wait_for_screen(&[
+        "MFD select up",
+        "MFD select down",
+        "Camera cycle",
+        &format!("of {}", Action::ALL.len()),
+    ]);
+
+    session.send(ESC);
+    session.wait_for_screen(&["Camera: Chase camera"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
 }

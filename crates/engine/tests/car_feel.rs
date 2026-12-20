@@ -248,7 +248,7 @@ fn steering_ramps_lock_curve_and_pedals_match_the_presets() {
 
     // Pedal ramps: Advanced throttle 0.12 s (60 ticks) and brake 0.08 s (40 ticks).
     let ticks_to_pedal =
-        |preset: Preset, calibration: SteeringCalibration, bit: u16, target: f64| -> u32 {
+        |preset: Preset, calibration: SteeringCalibration, bit: u32, target: f64| -> u32 {
             let car = Car::new(CarParams::spec_2026());
             let mut driver = DriverInput::new();
             let actions = ActionState::default().with(bit, true);

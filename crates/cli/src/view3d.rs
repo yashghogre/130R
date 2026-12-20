@@ -469,7 +469,7 @@ fn run_loop(
             } else {
                 0.0
             };
-            flap_fraction += (target - flap_fraction) * (camera_dt * 7.0).clamp(0.0, 1.0);
+            flap_fraction = ease_flaps(flap_fraction, target, camera_dt);
             spin_rad = (spin_rad + speed_mps * camera_dt / WHEEL_RADIUS_M) % std::f32::consts::TAU;
             scene_time += camera_dt;
         }
@@ -632,6 +632,12 @@ fn run_loop(
     Ok(Some((outcome, log)))
 }
 
+/// Render-only easing of the wing flap animation: `0.0` is Corner Mode and
+/// `1.0` is Straight Mode. Called once per rendered frame; never feeds the sim.
+pub(crate) fn ease_flaps(current: f32, target: f32, dt: f32) -> f32 {
+    current + (target - current) * (dt * 7.0).clamp(0.0, 1.0)
+}
+
 fn frame_params<'a>(
     camera: &'a CameraPose,
     instances: &'a [Instance],
@@ -712,20 +718,24 @@ fn compose_hud(
 ) {
     view.grid.clear();
     view.draw_hud(snapshot);
-    let status = session_ui::status_line(state, camera, bindings);
-    let status_ink = if state == PauseState::Running {
-        INK_DIM
+    if snapshot.mfd.open && state == PauseState::Running {
+        view.draw_mfd_status(snapshot, layout.rows - 2, layout.rows - 1);
     } else {
-        INK_ACCENT
-    };
-    view.grid.put_str(
-        1,
-        layout.rows - 2,
-        &status,
-        status_ink,
-        state != PauseState::Running,
-    );
-    view.grid.put_str(1, layout.rows - 1, hints, INK_DIM, false);
+        let status = session_ui::status_line(state, camera, bindings);
+        let status_ink = if state == PauseState::Running {
+            INK_DIM
+        } else {
+            INK_ACCENT
+        };
+        view.grid.put_str(
+            1,
+            layout.rows - 2,
+            &status,
+            status_ink,
+            state != PauseState::Running,
+        );
+        view.grid.put_str(1, layout.rows - 1, hints, INK_DIM, false);
+    }
     let colour = view.colour;
     view.grid.render_rows(colour, top_rows, top_out);
     view.grid.render_rows(colour, bottom_rows, bottom_out);
@@ -847,8 +857,35 @@ fn format_stats(
 
 #[cfg(test)]
 mod tests {
-    use super::{Layout, percentile, write_frame};
+    use super::{Layout, ease_flaps, percentile, write_frame};
     use crate::kitty;
+    use crate::render::car::CarVisual;
+
+    #[test]
+    fn flap_animation_moves_visibly_between_corner_and_straight_modes() {
+        let dt = 1.0 / 60.0;
+        let mut open = 0.0f32;
+        let mut ticks = 0;
+        while open < 0.99 && ticks < 600 {
+            open = ease_flaps(open, 1.0, dt);
+            ticks += 1;
+            assert!((0.0..=1.0).contains(&open));
+        }
+        assert!(
+            (5..=120).contains(&ticks),
+            "flaps should open gradually, took {ticks} frames"
+        );
+        let mut close = 1.0f32;
+        let mut close_ticks = 0;
+        while close > 0.01 && close_ticks < 600 {
+            close = ease_flaps(close, 0.0, dt);
+            close_ticks += 1;
+        }
+        assert!((5..=120).contains(&close_ticks));
+        let (corner_front, corner_rear) = CarVisual::flap_angles(false);
+        let (straight_front, straight_rear) = CarVisual::flap_angles(true);
+        assert!(corner_front > straight_front && corner_rear > straight_rear);
+    }
 
     #[test]
     fn layout_reserves_hud_rows_and_keeps_a_16_by_9_cell_rectangle() {

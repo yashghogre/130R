@@ -39,6 +39,8 @@ pub enum Action {
     MfdNextPage,
     MfdAdjustDown,
     MfdAdjustUp,
+    MfdSelectUp,
+    MfdSelectDown,
     ResetToTrack,
     HudDetail,
     Radio,
@@ -48,7 +50,7 @@ pub enum Action {
 
 impl Action {
     /// Every canonical action, in the order Settings lists them.
-    pub const ALL: [Action; 24] = [
+    pub const ALL: [Action; 26] = [
         Action::Throttle,
         Action::Brake,
         Action::SteerLeft,
@@ -68,6 +70,8 @@ impl Action {
         Action::MfdNextPage,
         Action::MfdAdjustDown,
         Action::MfdAdjustUp,
+        Action::MfdSelectUp,
+        Action::MfdSelectDown,
         Action::ResetToTrack,
         Action::HudDetail,
         Action::Radio,
@@ -97,6 +101,8 @@ impl Action {
             Action::MfdNextPage => "MFD next page",
             Action::MfdAdjustDown => "MFD adjust down",
             Action::MfdAdjustUp => "MFD adjust up",
+            Action::MfdSelectUp => "MFD select up",
+            Action::MfdSelectDown => "MFD select down",
             Action::ResetToTrack => "Reset to track",
             Action::HudDetail => "HUD detail",
             Action::Radio => "Radio",
@@ -293,6 +299,8 @@ fn default_key(layout: Layout, action: Action) -> Option<Key> {
             MfdNextPage => Some(Key::Tab),
             MfdAdjustDown => Some(Key::Char(',')),
             MfdAdjustUp => Some(Key::Char('.')),
+            MfdSelectUp => Some(Key::Char(';')),
+            MfdSelectDown => Some(Key::Char('\'')),
             ResetToTrack => Some(Key::Char('R')),
             HudDetail => Some(Key::Char('H')),
             Radio => Some(Key::Char('T')),
@@ -351,35 +359,45 @@ impl Bindings {
 /// Canonical action state for one tick. Logged as-is in replays, so it never
 /// contains physical key codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ActionState(u16);
+pub struct ActionState(u32);
 
 impl ActionState {
-    pub const THROTTLE: u16 = 1 << 0;
-    pub const BRAKE: u16 = 1 << 1;
-    pub const STEER_LEFT: u16 = 1 << 2;
-    pub const STEER_RIGHT: u16 = 1 << 3;
-    pub const HALF_THROTTLE: u16 = 1 << 4;
-    pub const HALF_BRAKE: u16 = 1 << 5;
-    pub const BOOST: u16 = 1 << 6;
-    pub const SHIFT_UP: u16 = 1 << 7;
-    pub const SHIFT_DOWN: u16 = 1 << 8;
-    pub const AERO_TOGGLE: u16 = 1 << 9;
-    pub const BIAS_REARWARD: u16 = 1 << 10;
-    pub const BIAS_FORWARD: u16 = 1 << 11;
-    pub const RESET: u16 = 1 << 12;
+    pub const THROTTLE: u32 = 1 << 0;
+    pub const BRAKE: u32 = 1 << 1;
+    pub const STEER_LEFT: u32 = 1 << 2;
+    pub const STEER_RIGHT: u32 = 1 << 3;
+    pub const HALF_THROTTLE: u32 = 1 << 4;
+    pub const HALF_BRAKE: u32 = 1 << 5;
+    pub const BOOST: u32 = 1 << 6;
+    pub const SHIFT_UP: u32 = 1 << 7;
+    pub const SHIFT_DOWN: u32 = 1 << 8;
+    pub const AERO_TOGGLE: u32 = 1 << 9;
+    pub const BIAS_REARWARD: u32 = 1 << 10;
+    pub const BIAS_FORWARD: u32 = 1 << 11;
+    pub const RESET: u32 = 1 << 12;
     /// Prototype A/B control: toggles between steering calibrations X and Y.
-    pub const CYCLE_CALIBRATION: u16 = 1 << 13;
+    pub const CYCLE_CALIBRATION: u32 = 1 << 13;
+    /// Toggles Overtake Mode (only when it is unlocked for the current lap).
+    pub const OVERTAKE_TOGGLE: u32 = 1 << 14;
+    pub const MFD_OPEN: u32 = 1 << 15;
+    pub const MFD_NEXT_PAGE: u32 = 1 << 16;
+    pub const MFD_SELECT_UP: u32 = 1 << 17;
+    pub const MFD_SELECT_DOWN: u32 = 1 << 18;
+    pub const MFD_ADJUST_UP: u32 = 1 << 19;
+    pub const MFD_ADJUST_DOWN: u32 = 1 << 20;
+    /// Mask covering every defined action bit.
+    pub const ALL_BITS: u32 = (1 << 21) - 1;
 
-    pub fn from_bits(bits: u16) -> Self {
-        Self(bits & 0x3fff)
+    pub fn from_bits(bits: u32) -> Self {
+        Self(bits & Self::ALL_BITS)
     }
 
-    pub fn bits(self) -> u16 {
+    pub fn bits(self) -> u32 {
         self.0
     }
 
     /// Returns a copy with `bit` set or cleared.
-    pub fn with(self, bit: u16, held: bool) -> Self {
+    pub fn with(self, bit: u32, held: bool) -> Self {
         if held {
             Self(self.0 | bit)
         } else {
@@ -387,7 +405,7 @@ impl ActionState {
         }
     }
 
-    pub fn contains(self, bit: u16) -> bool {
+    pub fn contains(self, bit: u32) -> bool {
         self.0 & bit != 0
     }
 
@@ -432,6 +450,27 @@ impl ActionState {
     }
     pub fn cycle_calibration(self) -> bool {
         self.contains(Self::CYCLE_CALIBRATION)
+    }
+    pub fn overtake_toggle(self) -> bool {
+        self.contains(Self::OVERTAKE_TOGGLE)
+    }
+    pub fn mfd_open(self) -> bool {
+        self.contains(Self::MFD_OPEN)
+    }
+    pub fn mfd_next_page(self) -> bool {
+        self.contains(Self::MFD_NEXT_PAGE)
+    }
+    pub fn mfd_select_up(self) -> bool {
+        self.contains(Self::MFD_SELECT_UP)
+    }
+    pub fn mfd_select_down(self) -> bool {
+        self.contains(Self::MFD_SELECT_DOWN)
+    }
+    pub fn mfd_adjust_up(self) -> bool {
+        self.contains(Self::MFD_ADJUST_UP)
+    }
+    pub fn mfd_adjust_down(self) -> bool {
+        self.contains(Self::MFD_ADJUST_DOWN)
     }
 }
 

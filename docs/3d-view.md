@@ -104,10 +104,12 @@ session starts (inside the menu's raw-mode terminal guard):
   measured from loop start to terminal flush, excluding the 60 Hz deadline
   wait. Pacing uses an absolute 16.667 ms deadline with a 1.5 ms spin margin
   after the coarse sleep.
-- **HUD**: the existing session HUD (title, speed/gear/RPM/throttle/brake/aero/
-  boost, lap/times/battery/bias, sectors/delta, flags) in rows 0–4, camera and
-  pause/quit status plus the key hint line in the bottom two rows. Pause and
-  quit confirmation text replaces the status row.
+- **HUD**: the session HUD (title, speed/gear/RPM/throttle/brake/aero/
+  boost/overtake state, lap/times/battery/bias, sectors/delta, flags) in rows
+  0–4, camera and pause/quit status plus the key hint line in the bottom two
+  rows. While the MFD is open (key `O`), those bottom rows show the current MFD
+  page summary and its key hints; the session keeps running. Pause and quit
+  confirmation text replaces the status row. See [controls.md](controls.md).
 
 ## `130r doctor`
 

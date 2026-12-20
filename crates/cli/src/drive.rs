@@ -51,8 +51,8 @@ pub struct DriveOptions {
 }
 
 enum KeyRole {
-    Hold(u16),
-    Edge(u16),
+    Hold(u32),
+    Edge(u32),
     Quit,
     Ignore,
 }

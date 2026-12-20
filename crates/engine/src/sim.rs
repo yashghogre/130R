@@ -6,7 +6,7 @@
 //! [`TickAccumulator`] and only reads [`DriveSnapshot`]s.
 
 use crate::TICK_MS;
-use crate::car::{AeroMode, Car, CarParams};
+use crate::car::{AeroMode, Car, CarParams, DiffPhase, EngineMap};
 use crate::input::{ActionState, DriverInput, InputParams, Preset, SteeringCalibration};
 use crate::log::InputLog;
 use crate::test_track::TestTrack;
@@ -75,8 +75,25 @@ pub struct DriveSnapshot {
     pub off_track: bool,
     pub aero_mode: AeroMode,
     pub battery_pct: f64,
+    pub battery_j: f64,
+    pub battery_capacity_j: f64,
     pub boost_active: bool,
     pub brake_bias: f64,
+    pub brake_migration: u8,
+    pub diff_entry: u8,
+    pub diff_mid: u8,
+    pub diff_exit: u8,
+    pub diff_phase: DiffPhase,
+    pub engine_map: EngineMap,
+    pub overtake_active: bool,
+    /// Combined ICE and electric power delivered at the crank, W.
+    pub power_w: f64,
+    /// Electrical power drawn from the battery (MGU-K deployment plus Boost), W.
+    pub deploy_power_w: f64,
+    /// Electrical power harvested into the battery, W.
+    pub harvest_power_w: f64,
+    /// Fuel burned this session, kg.
+    pub fuel_used_kg: f64,
     pub lap: u32,
     pub current_lap_ms: u64,
     pub last_lap_ms: Option<u64>,
@@ -300,6 +317,7 @@ impl<T: TrackModel> DriveSim<T> {
             s.slip_ratio[crate::car::WHEEL_FL] < -0.7 || s.slip_ratio[crate::car::WHEEL_FR] < -0.7;
         let rear_lock =
             s.slip_ratio[crate::car::WHEEL_RL] < -0.7 || s.slip_ratio[crate::car::WHEEL_RR] < -0.7;
+        let battery_capacity_j = params.battery_capacity_j + s.battery_extra_j;
         DriveSnapshot {
             tick: self.tick,
             elapsed_ms: self.tick * TICK_MS,
@@ -320,9 +338,22 @@ impl<T: TrackModel> DriveSim<T> {
             d: self.track_point.d,
             off_track: self.off_track,
             aero_mode: s.aero_mode,
-            battery_pct: 100.0 * s.battery_j / params.battery_capacity_j,
+            battery_pct: 100.0 * s.battery_j / battery_capacity_j,
+            battery_j: s.battery_j,
+            battery_capacity_j,
             boost_active: self.boost_active,
             brake_bias: s.brake_bias,
+            brake_migration: s.brake_migration,
+            diff_entry: s.diff_entry,
+            diff_mid: s.diff_mid,
+            diff_exit: s.diff_exit,
+            diff_phase: s.diff_phase,
+            engine_map: s.engine_map,
+            overtake_active: s.overtake_active,
+            power_w: s.drive_power_w,
+            deploy_power_w: s.deploy_power_w,
+            harvest_power_w: s.harvest_power_w,
+            fuel_used_kg: s.fuel_used_kg,
             lap: self.laps_completed + 1,
             current_lap_ms: self.current_lap_ms(),
             last_lap_ms: self.last_lap_ms,
@@ -350,7 +381,16 @@ impl<T: TrackModel> DriveSim<T> {
             s.yaw_rate,
             s.shift_timer,
             s.battery_j,
+            s.battery_extra_j,
             s.brake_bias,
+            f64::from(s.brake_migration),
+            f64::from(s.diff_entry),
+            f64::from(s.diff_mid),
+            f64::from(s.diff_exit),
+            f64::from(s.engine_map as u8),
+            s.fuel_used_kg,
+            s.deploy_power_w,
+            s.harvest_power_w,
             s.ax_filt,
             s.ay_filt,
             s.engine_rpm,
@@ -380,6 +420,12 @@ impl<T: TrackModel> DriveSim<T> {
         }
         fnv.write_u64(s.gear as i64 as u64);
         fnv.write_u64(u64::from(matches!(s.aero_mode, AeroMode::Straight)));
+        fnv.write_u64(u64::from(s.overtake_active));
+        fnv.write_u64(match s.diff_phase {
+            DiffPhase::Entry => 0,
+            DiffPhase::Mid => 1,
+            DiffPhase::Exit => 2,
+        });
         fnv.write_u64(u64::from(self.off_track));
         fnv.write_u64(u64::from(self.aero_requested));
         fnv.write_u64(u64::from(self.boost_active));
