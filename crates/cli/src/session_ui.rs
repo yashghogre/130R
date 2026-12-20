@@ -13,10 +13,12 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use crossterm::terminal;
 use engine::input::{Action, ActionState, Bindings, Key, Layout, Preset, SteeringCalibration};
 use engine::log::{InputLog, TrackId};
+use engine::profile::{Camera, Settings};
 use engine::session::{Session, SessionConfig, SessionSnapshot, interpolate_pose};
 use engine::sim::{DEFAULT_SUBSTEPS, TickAccumulator};
 use engine::track::{TrackGeometry, TrackPack};
 
+use crate::caps::{self, DisplayPath, EnvHints};
 use crate::keyboard::{HeldKeys, KeyboardEnhancement};
 use crate::textmode::{
     ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DIM, INK_GOOD, INK_LABEL, INK_PURPLE, INK_VALUE,
@@ -42,7 +44,7 @@ pub enum SessionOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PauseState {
+pub(crate) enum PauseState {
     Running,
     Paused,
     ConfirmQuit,
@@ -86,7 +88,7 @@ pub fn load_monza() -> Result<TrackGeometry, String> {
     Ok(TrackGeometry::new(pack))
 }
 
-fn key_label(bindings: &Bindings, action: Action) -> String {
+pub(crate) fn key_label(bindings: &Bindings, action: Action) -> String {
     bindings
         .get(LAYOUT, action)
         .map(|key| key.label())
@@ -126,8 +128,9 @@ fn edge_bit(action: Action) -> Option<u16> {
 }
 
 /// Runs the interactive Monza Time Trial session until the player confirms
-/// quitting to the menu or presses Ctrl-C.
-pub fn run(bindings: &Bindings) -> Result<SessionOutcome, String> {
+/// quitting to the menu or presses Ctrl-C. Picks the 3D view or Textmode from
+/// the terminal's capabilities and the Player profile's display setting.
+pub fn run(bindings: &Bindings, settings: &Settings) -> Result<SessionOutcome, String> {
     let track = load_monza()?;
     let config = SessionConfig {
         preset: Preset::Advanced,
@@ -135,9 +138,40 @@ pub fn run(bindings: &Bindings) -> Result<SessionOutcome, String> {
         substeps: DEFAULT_SUBSTEPS,
         seed: SEED,
     };
-    let session = Session::new(track.clone(), config);
+    // Detection runs inside the menu's raw-mode terminal guard so the active
+    // Kitty graphics probe can read its reply.
+    let hints = EnvHints::from_env();
+    // A forced Textmode never needs the active probe.
+    let active_probe = settings.display_override != engine::profile::DisplayOverride::Textmode;
+    let capability = caps::detect(&hints, active_probe);
+    let path = caps::chosen_display(&capability, settings.display_override);
     let keyboard = KeyboardEnhancement::enable();
-    let outcome = run_loop(&track, session, config, bindings);
+    let outcome = match path {
+        DisplayPath::ThreeDView => {
+            match crate::view3d::run(&track, config, bindings, &capability, settings) {
+                crate::view3d::View3dOutcome::Finished(outcome, log) => Ok((outcome, log)),
+                crate::view3d::View3dOutcome::FallbackToTextmode => {
+                    // Terminal refused every frame medium or no GPU: the same
+                    // session rules run in Textmode, gameplay is identical.
+                    run_loop(
+                        &track,
+                        Session::new(track.clone(), config),
+                        config,
+                        bindings,
+                    )
+                }
+            }
+        }
+        DisplayPath::Textmode { .. } => {
+            let _ = settings.camera;
+            run_loop(
+                &track,
+                Session::new(track.clone(), config),
+                config,
+                bindings,
+            )
+        }
+    };
     drop(keyboard);
     let (outcome, log) = outcome?;
     if let Some(path) = env::var_os("130R_SESSION_LOG") {
@@ -181,9 +215,14 @@ fn run_loop(
                         quit = Some(SessionOutcome::QuitApp);
                         break;
                     }
-                    if let Some(result) =
-                        handle_key(&key, &mut state, bindings, &mut held, &mut pending)
-                    {
+                    if let Some(result) = handle_key(
+                        &key,
+                        &mut state,
+                        bindings,
+                        &mut held,
+                        &mut pending,
+                        &mut || {},
+                    ) {
                         quit = Some(result);
                         break;
                     }
@@ -247,12 +286,13 @@ fn run_loop(
 
 /// Updates held keys, edge pulses and pause state; returns an outcome when the
 /// player confirmed quitting the session.
-fn handle_key(
+pub(crate) fn handle_key(
     key: &KeyEvent,
     state: &mut PauseState,
     bindings: &Bindings,
     held: &mut HeldKeys,
     pending: &mut ActionState,
+    camera_cycle: &mut dyn FnMut(),
 ) -> Option<SessionOutcome> {
     let core_key = crate::key_from_event(key);
     let action = core_key.and_then(|key| action_for_key(bindings, key));
@@ -282,6 +322,11 @@ fn handle_key(
                 *pending = ActionState::default();
                 return None;
             }
+            if action == Some(Action::CameraCycle) && pressed {
+                // Camera state lives only in the view; it never reaches the simulation.
+                camera_cycle();
+                return None;
+            }
             let action = action?;
             if let Some(bit) = hold_bit(action) {
                 if key.kind == KeyEventKind::Release {
@@ -299,19 +344,24 @@ fn handle_key(
     None
 }
 
-struct View {
-    grid: Grid,
-    map: TrackMap,
-    colour: ColourMode,
-    output: String,
+pub(crate) struct View {
+    pub(crate) grid: Grid,
+    pub(crate) map: TrackMap,
+    pub(crate) colour: ColourMode,
+    pub(crate) output: String,
     scratch: String,
-    hints: String,
+    pub(crate) hints: String,
     pause_lines: [String; 4],
     confirm_lines: [String; 4],
 }
 
 impl View {
-    fn new(track: &TrackGeometry, cols: usize, rows: usize, bindings: &Bindings) -> Self {
+    pub(crate) fn new(
+        track: &TrackGeometry,
+        cols: usize,
+        rows: usize,
+        bindings: &Bindings,
+    ) -> Self {
         let mut hints = String::new();
         let _ = write!(
             hints,
@@ -350,7 +400,7 @@ impl View {
         }
     }
 
-    fn resize(&mut self, track: &TrackGeometry, cols: usize, rows: usize) {
+    pub(crate) fn resize(&mut self, track: &TrackGeometry, cols: usize, rows: usize) {
         self.grid.resize(cols.max(1), rows.max(1));
         self.map = TrackMap::new(track, cols.max(1), rows.max(1));
     }
@@ -384,7 +434,9 @@ impl View {
         out.flush()
     }
 
-    fn draw_hud(&mut self, s: &SessionSnapshot) {
+    /// Draws the session HUD rows (title, speed/gear, laps, sectors, flags)
+    /// into the grid. Shared by Textmode and the 3D view's text rows.
+    pub(crate) fn draw_hud(&mut self, s: &SessionSnapshot) {
         let grid = &mut self.grid;
         let scratch = &mut self.scratch;
 
@@ -766,7 +818,26 @@ fn draw_bar(grid: &mut Grid, col: usize, row: usize, value: f64, width: usize, i
     col + width
 }
 
-fn draw_panel(grid: &mut Grid, title: &str, lines: &[String]) {
+/// One-line pause/quit status text for the 3D view's bottom status row.
+pub(crate) fn status_line(state: PauseState, camera: Camera, bindings: &Bindings) -> String {
+    match state {
+        PauseState::Running => format!(
+            " Camera: {}   {} cycles camera   resolution steps automatically",
+            camera.label(),
+            key_label(bindings, Action::CameraCycle)
+        ),
+        PauseState::Paused => format!(
+            " PAUSED - session clock frozen.   {} resume   Q quit session",
+            key_label(bindings, Action::Pause)
+        ),
+        PauseState::ConfirmQuit => {
+            " Quit session? Your lap times will be lost.   Y quit to main menu   N keep driving"
+                .to_string()
+        }
+    }
+}
+
+pub(crate) fn draw_panel(grid: &mut Grid, title: &str, lines: &[String]) {
     let text_width = lines
         .iter()
         .map(|line| line.chars().count())

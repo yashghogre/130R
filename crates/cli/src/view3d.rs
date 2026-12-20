@@ -1,0 +1,915 @@
+//! 3D view session: wgpu offscreen renderer, Kitty graphics presenter, 60 Hz
+//! deadline pacing, adaptive resolution and the terminal-text HUD in the rows
+//! around the image. The simulation is the same fixed 500 Hz session as
+//! Textmode; cameras, wheels spin, aero flaps and HUD state never feed back.
+
+use std::env;
+use std::fmt::Write as _;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::terminal;
+use engine::AeroMode;
+use engine::input::{ActionState, Bindings};
+use engine::log::{InputLog, TrackId};
+use engine::profile::Settings;
+use engine::session::{Session, SessionConfig, SessionSnapshot, interpolate_pose};
+use engine::sim::TickAccumulator;
+use engine::track::TrackGeometry;
+
+use crate::caps::Capability;
+use crate::keyboard::HeldKeys;
+use crate::kitty::{self, FrameSize, Medium};
+use crate::presenter::{self, Presenter, PresenterConfig};
+use crate::render::camera::{CameraPose, CameraRig, CarPose};
+use crate::render::car::{
+    CarMesh, CarVisual, INSTANCES_PER_CAR, WHEEL_RADIUS_M, push_car_instances, team_palette,
+};
+use crate::render::math::Vec3;
+use crate::render::scenery::{build_monza, elevation_at};
+use crate::render::{FrameParams, Instance, Renderer};
+use crate::session_ui::{self, PauseState, SessionOutcome, View};
+use crate::textmode::{INK_ACCENT, INK_DIM};
+use crate::tier::{self, AdaptiveResolution};
+use engine::profile::ResolutionTier;
+
+/// HUD text rows reserved above the image.
+pub const TOP_ROWS: usize = 5;
+/// Status and hint rows reserved below the image.
+pub const BOTTOM_ROWS: usize = 2;
+/// Smallest terminal that still fits the HUD and a usable image.
+pub const MIN_COLS: usize = 60;
+pub const MIN_ROWS: usize = 16;
+/// Target frame rate and the absolute frame period it implies.
+const TARGET_FPS: u64 = 60;
+/// Longest frame delta fed to the simulation accumulator, ms.
+const MAX_FRAME_GAP_MS: u64 = 100;
+/// A terminal cell is about twice as tall as it is wide, so a 16:9 image
+/// needs 32 columns of cells for every 9 rows.
+const CELLS_WIDE: usize = 32;
+const CELLS_HIGH: usize = 9;
+/// Sun direction, sky haze and fog density for dry sessions.
+const SUN_DIRECTION: Vec3 = Vec3::new(0.46, 0.72, -0.52);
+const FOG_COLOUR: [f32; 3] = [0.58, 0.72, 0.90];
+const FOG_DENSITY: f32 = 0.00085;
+/// Sleep until this close to the deadline, then spin (macOS sleep overshoots 1-3 ms).
+const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+
+/// How the 3D view attempt ended.
+pub enum View3dOutcome {
+    /// Session finished normally and produced its canonical input log.
+    Finished(SessionOutcome, InputLog),
+    /// Terminal too small, no GPU or no accepted transport: run Textmode.
+    FallbackToTextmode,
+}
+
+/// Cell rectangle of the image inside the terminal grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    pub cols: usize,
+    pub rows: usize,
+    /// Zero-based cell column of the image's top-left corner.
+    pub img_col0: usize,
+    /// Zero-based cell row of the image's top-left corner.
+    pub img_row0: usize,
+    pub img_cols: u32,
+    pub img_rows: u32,
+}
+
+impl Layout {
+    /// Largest 16:9 cell rectangle that fits between the HUD rows.
+    pub fn compute(cols: usize, rows: usize) -> Option<Self> {
+        if cols < MIN_COLS || rows < MIN_ROWS {
+            return None;
+        }
+        let available_rows = rows - TOP_ROWS - BOTTOM_ROWS;
+        let img_rows = available_rows.min(cols * CELLS_HIGH / CELLS_WIDE);
+        if img_rows < 4 {
+            return None;
+        }
+        let img_cols = (img_rows * CELLS_WIDE / CELLS_HIGH).min(cols);
+        Some(Self {
+            cols,
+            rows,
+            img_col0: (cols - img_cols) / 2,
+            img_row0: TOP_ROWS + (available_rows - img_rows) / 2,
+            img_cols: img_cols as u32,
+            img_rows: img_rows as u32,
+        })
+    }
+
+    pub fn top_rows(&self) -> Vec<usize> {
+        (0..TOP_ROWS).collect()
+    }
+
+    pub fn bottom_rows(&self) -> Vec<usize> {
+        (self.rows - BOTTOM_ROWS..self.rows).collect()
+    }
+}
+
+struct Pending {
+    slot: usize,
+    layout: Layout,
+    dims: (u32, u32),
+}
+
+/// Deletes the terminal image and closes any open synchronized update when
+/// the 3D view leaves, however it leaves.
+struct ImageGuard;
+
+impl Drop for ImageGuard {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = out.write_all(b"\x1b[?2026l");
+        let _ = out.write_all(kitty::DELETE_ALL_IMAGES);
+        let _ = out.write_all(kitty::SHOW_CURSOR);
+        let _ = out.flush();
+    }
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
+/// Presenter configuration: forced medium from `130R_TRANSPORT`, inline zlib
+/// for remote/tmux, otherwise local shared memory → temp file → inline zlib.
+pub fn presenter_config(capability: &Capability) -> PresenterConfig {
+    let tmux = capability.env.tmux;
+    if let Some(forced) = env::var("130R_TRANSPORT")
+        .ok()
+        .and_then(|value| presenter::parse_transport_override(&value))
+    {
+        return PresenterConfig::forced(forced, tmux);
+    }
+    if capability.env.remote || tmux {
+        PresenterConfig::remote(tmux)
+    } else {
+        PresenterConfig::local(false)
+    }
+}
+
+/// Runs the 3D view session. Any setup failure or refused transport becomes
+/// `FallbackToTextmode`; terminal I/O errors surface through Textmode.
+pub fn run(
+    track: &TrackGeometry,
+    config: SessionConfig,
+    bindings: &Bindings,
+    capability: &Capability,
+    settings: &Settings,
+) -> View3dOutcome {
+    match run_inner(track, config, bindings, capability, settings) {
+        Ok(Some((outcome, log))) => View3dOutcome::Finished(outcome, log),
+        Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
+    }
+}
+
+fn run_inner(
+    track: &TrackGeometry,
+    config: SessionConfig,
+    bindings: &Bindings,
+    capability: &Capability,
+    settings: &Settings,
+) -> Result<Option<(SessionOutcome, InputLog)>, String> {
+    // A freshly opened terminal window can report a zero size for a few
+    // milliseconds; wait briefly for a usable size before giving up.
+    let Some(mut layout) = wait_for_layout(Duration::from_millis(600)) else {
+        crate::debug_log::log("3D view: terminal too small; falling back to Textmode");
+        return Ok(None);
+    };
+    {
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(b"\x1b[2J\x1b[H  Preparing the 3D view...\r\n");
+        let _ = out.flush();
+    }
+
+    crate::debug_log::log("3D view: building scenery mesh");
+    let world = build_monza(track);
+    let car_mesh = CarMesh::build();
+    crate::debug_log::log("3D view: scenery built; creating renderer");
+    let initial_dims = tier::dims(settings.resolution_tier);
+    let Ok(mut renderer) = Renderer::new(initial_dims.0, initial_dims.1, &world, &car_mesh) else {
+        crate::debug_log::log("3D view: no GPU renderer; falling back to Textmode");
+        return Ok(None);
+    };
+    let _image_guard = ImageGuard;
+    let mut presenter = Presenter::new(presenter_config(capability));
+
+    let keyboard = crate::keyboard::KeyboardEnhancement::enable();
+    let result = run_loop(
+        track,
+        config,
+        bindings,
+        settings,
+        &car_mesh,
+        &mut renderer,
+        &mut presenter,
+        &mut layout,
+    );
+    drop(keyboard);
+    result
+}
+
+/// Polls the terminal size until it fits the 3D view layout or `timeout` ends.
+fn wait_for_layout(timeout: Duration) -> Option<Layout> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let (cols, rows) = terminal::size().unwrap_or((0, 0));
+        if let Some(layout) = Layout::compute(cols as usize, rows as usize) {
+            return Some(layout);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_loop(
+    track: &TrackGeometry,
+    config: SessionConfig,
+    bindings: &Bindings,
+    settings: &Settings,
+    car_mesh: &CarMesh,
+    renderer: &mut Renderer,
+    presenter: &mut Presenter,
+    layout: &mut Layout,
+) -> Result<Option<(SessionOutcome, InputLog)>, String> {
+    let mut session = Session::new(track.clone(), config);
+    let mut state = PauseState::Running;
+    let mut held = HeldKeys::new();
+    let mut actions_pending = ActionState::default();
+    let mut actions_log: Vec<ActionState> = Vec::with_capacity(120_000);
+    let mut accumulator = TickAccumulator::new();
+    let mut prev = session.snapshot();
+    let mut current = prev;
+
+    let mut view = View::new(track, layout.cols, layout.rows, bindings);
+    let hints = view.hints.clone();
+    let mut top_rows = layout.top_rows();
+    let mut bottom_rows = layout.bottom_rows();
+    let mut top_prev: Option<String> = None;
+    let mut bottom_prev: Option<String> = None;
+    let mut top_out = String::with_capacity(layout.cols * 8);
+    let mut bottom_out = String::with_capacity(layout.cols * 8);
+
+    let mut adaptive = AdaptiveResolution::new(settings.resolution_tier);
+    let start_tier = adaptive.tier();
+    let mut dims = tier::dims(start_tier);
+    let mut aspect = dims.0 as f32 / dims.1 as f32;
+    let mut resize_to: Option<ResolutionTier> = None;
+    let mut tier_changes = 0usize;
+    let mut rig = CameraRig::new(settings.camera);
+    let mut spin_rad = 0.0f32;
+    let mut flap_fraction = 0.0f32;
+    let mut scene_time = 0.0f32;
+
+    let mut instances: Vec<Instance> = Vec::with_capacity(1 + INSTANCES_PER_CAR);
+    instances.push(Instance::default());
+    let mut pixels: Vec<u8> = Vec::with_capacity((dims.0 * dims.1 * 4) as usize);
+    let mut pending: Option<Pending> = None;
+    let bench_frames = env_u64("130R_BENCH_FRAMES").filter(|&limit| limit > 0);
+    let stats_path: Option<PathBuf> = env::var_os("130R_FRAME_STATS").map(PathBuf::from);
+    let mut work_samples: Vec<f64> = Vec::new();
+    let mut presented: u64;
+
+    // Initial car at rest on the start/finish line, then the first frame is
+    // used to establish the frame transport with the terminal.
+    let rest_pose = car_pose(track, &current);
+    let mut camera = rig.pose_now(&rest_pose, 0.0, aspect);
+    let mut focus = rest_pose.position;
+    let mut established = false;
+    while !established {
+        let car = build_car(&rest_pose, &current, 0.0, 0.0, &mut instances, car_mesh);
+        let _ = car;
+        let params = frame_params(&camera, &instances, focus, scene_time);
+        renderer.submit(0, &params)?;
+        renderer.readback(0, &mut pixels)?;
+        let wire = presenter
+            .encode(
+                &pixels,
+                FrameSize {
+                    width: dims.0,
+                    height: dims.1,
+                    cols: layout.img_cols,
+                    rows: layout.img_rows,
+                },
+            )
+            .map_err(|err| format!("3D view frame encode failed: {err}"))?;
+        compose_hud(
+            &mut view,
+            &current,
+            PauseState::Running,
+            rig.mode(),
+            bindings,
+            &hints,
+            layout,
+            &top_rows,
+            &bottom_rows,
+            &mut top_out,
+            &mut bottom_out,
+        );
+        {
+            let mut out = io::stdout().lock();
+            out.write_all(b"\x1b[2J")
+                .and_then(|_| {
+                    write_frame(&mut out, layout, &wire, Some(&top_out), Some(&bottom_out))
+                })
+                .map_err(|err| format!("terminal error: {err}"))?;
+        }
+        top_prev = Some(top_out.clone());
+        bottom_prev = Some(bottom_out.clone());
+        if presenter.needs_reply() {
+            if presenter.await_first_frame_reply() {
+                presenter.mark_established();
+                established = true;
+            } else if !presenter.next_medium() {
+                crate::debug_log::log(
+                    "3D view: no frame medium accepted; falling back to Textmode",
+                );
+                return Ok(None);
+            }
+        } else {
+            established = true;
+        }
+    }
+    presented = 1;
+
+    let period = Duration::from_nanos(1_000_000_000 / TARGET_FPS);
+    let loop_started = Instant::now();
+    let mut next_deadline = loop_started + period;
+    let mut last_tick_time = loop_started;
+    let mut last_camera_time = loop_started;
+    let outcome = loop {
+        let iter_start = Instant::now();
+        let mut quit: Option<SessionOutcome> = None;
+        let mut resized_to: Option<Layout> = None;
+        while event::poll(Duration::ZERO).map_err(|err| format!("terminal error: {err}"))? {
+            match event::read().map_err(|err| format!("terminal error: {err}"))? {
+                Event::Key(key) => {
+                    if key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        quit = Some(SessionOutcome::QuitApp);
+                        break;
+                    }
+                    if let Some(result) = session_ui::handle_key(
+                        &key,
+                        &mut state,
+                        bindings,
+                        &mut held,
+                        &mut actions_pending,
+                        &mut || {
+                            rig.cycle();
+                        },
+                    ) {
+                        quit = Some(result);
+                        break;
+                    }
+                }
+                Event::Resize(new_cols, new_rows) if new_cols > 0 && new_rows > 0 => {
+                    let (new_cols, new_rows) = (new_cols as usize, new_rows as usize);
+                    view.resize(track, new_cols, new_rows);
+                    if let Some(new_layout) = Layout::compute(new_cols, new_rows) {
+                        resized_to = Some(new_layout);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(result) = quit {
+            break result;
+        }
+
+        // Fixed 500 Hz simulation ticks behind the render loop.
+        let mut camera_dt = 0.0f32;
+        if state == PauseState::Running {
+            let now = Instant::now();
+            let elapsed_ns = now
+                .saturating_duration_since(last_tick_time)
+                .as_nanos()
+                .min(u128::from(MAX_FRAME_GAP_MS * 1_000_000)) as u64;
+            last_tick_time = now;
+            camera_dt = now.duration_since(last_camera_time).as_secs_f32().min(0.1);
+            let due = accumulator.frame(elapsed_ns);
+            for _ in 0..due {
+                let actions = held.apply(Instant::now(), actions_pending);
+                actions_pending = ActionState::default();
+                session.tick(actions);
+                actions_log.push(actions);
+            }
+            if due > 0 {
+                prev = current;
+                current = session.snapshot();
+            }
+        } else {
+            last_tick_time = Instant::now();
+        }
+        last_camera_time = Instant::now();
+        let alpha = if state == PauseState::Running {
+            accumulator.alpha()
+        } else {
+            0.0
+        };
+
+        // A terminal resize: flush the old frame at the old cell rectangle,
+        // adopt the new layout and repaint the HUD rows.
+        if let Some(new_layout) = resized_to {
+            if let Some(old) = pending.take() {
+                present_pending(
+                    renderer,
+                    presenter,
+                    &mut pixels,
+                    &old,
+                    top_prev.as_deref(),
+                    bottom_prev.as_deref(),
+                )?;
+                presented += 1;
+            }
+            *layout = new_layout;
+            top_rows = layout.top_rows();
+            bottom_rows = layout.bottom_rows();
+            let mut out = io::stdout().lock();
+            out.write_all(b"\x1b[2J")
+                .and_then(|_| out.flush())
+                .map_err(|err| format!("terminal error: {err}"))?;
+            top_prev = None;
+            bottom_prev = None;
+        }
+
+        // A resolution tier change: flush the pending frame, then resize.
+        if let Some(new_tier) = resize_to.take() {
+            if let Some(old) = pending.take() {
+                present_pending(
+                    renderer,
+                    presenter,
+                    &mut pixels,
+                    &old,
+                    top_prev.as_deref(),
+                    bottom_prev.as_deref(),
+                )?;
+                presented += 1;
+            }
+            let new_dims = tier::dims(new_tier);
+            renderer.resize(new_dims.0, new_dims.1);
+            dims = new_dims;
+            aspect = dims.0 as f32 / dims.1 as f32;
+        }
+
+        // Render-only animation: aero flaps, wheel spin, chase smoothing.
+        let speed_mps = (current.speed_kmh / 3.6) as f32;
+        if state == PauseState::Running {
+            let target = if current.aero_mode == AeroMode::Straight {
+                1.0
+            } else {
+                0.0
+            };
+            flap_fraction += (target - flap_fraction) * (camera_dt * 7.0).clamp(0.0, 1.0);
+            spin_rad = (spin_rad + speed_mps * camera_dt / WHEEL_RADIUS_M) % std::f32::consts::TAU;
+            scene_time += camera_dt;
+        }
+        let pose = car_pose(track, &current);
+        let interpolated = interpolate_pose(&prev, &current, alpha);
+        let pose = CarPose {
+            position: Vec3::new(
+                interpolated.x as f32,
+                pose.position.y,
+                interpolated.z as f32,
+            ),
+            yaw: interpolated.yaw as f32,
+            slope: pose.slope,
+        };
+        camera = rig.update(
+            &pose,
+            speed_mps,
+            if state == PauseState::Running {
+                camera_dt
+            } else {
+                0.0
+            },
+            aspect,
+        );
+        focus = pose.position;
+        build_car(
+            &pose,
+            &current,
+            spin_rad,
+            flap_fraction,
+            &mut instances,
+            car_mesh,
+        );
+
+        // HUD text in the rows above and below the image.
+        compose_hud(
+            &mut view,
+            &current,
+            state,
+            rig.mode(),
+            bindings,
+            &hints,
+            layout,
+            &top_rows,
+            &bottom_rows,
+            &mut top_out,
+            &mut bottom_out,
+        );
+        let top_changed = top_prev.as_deref() != Some(top_out.as_str());
+        let bottom_changed = bottom_prev.as_deref() != Some(bottom_out.as_str());
+
+        // Submit this frame into the free staging slot, then present the
+        // previous one: GPU readback overlaps the encode and terminal handoff.
+        let slot = pending.as_ref().map_or(0, |item| 1 - item.slot);
+        let params = frame_params(&camera, &instances, focus, scene_time);
+        renderer.submit(slot, &params)?;
+        let current_dims = renderer.size();
+
+        if let Some(old) = pending.take() {
+            renderer.readback(old.slot, &mut pixels)?;
+            let wire = presenter
+                .encode(
+                    &pixels,
+                    FrameSize {
+                        width: old.dims.0,
+                        height: old.dims.1,
+                        cols: old.layout.img_cols,
+                        rows: old.layout.img_rows,
+                    },
+                )
+                .map_err(|err| format!("3D view frame encode failed: {err}"))?;
+            {
+                let mut out = io::stdout().lock();
+                write_frame(
+                    &mut out,
+                    &old.layout,
+                    &wire,
+                    top_changed.then_some(top_out.as_str()),
+                    bottom_changed.then_some(bottom_out.as_str()),
+                )
+                .map_err(|err| format!("terminal error: {err}"))?;
+            }
+            presented += 1;
+            if top_changed {
+                top_prev = Some(top_out.clone());
+            }
+            if bottom_changed {
+                bottom_prev = Some(bottom_out.clone());
+            }
+        }
+        pending = Some(Pending {
+            slot,
+            layout: *layout,
+            dims: current_dims,
+        });
+
+        // Frame work = everything this loop iteration did except waiting for
+        // the next 60 Hz deadline (same idea as Spike 1's `work` stage).
+        let work_ms = iter_start.elapsed().as_secs_f64() * 1000.0;
+        if stats_path.is_some() {
+            work_samples.push(work_ms);
+        }
+        if let Some(new_tier) = adaptive.record(work_ms) {
+            tier_changes += 1;
+            resize_to = Some(new_tier);
+        }
+        if bench_frames.is_some_and(|limit| presented >= limit) {
+            break SessionOutcome::QuitToMenu;
+        }
+        // Test seam: lets the PTY test check that a panic inside the 3D view
+        // removes terminal images and restores the terminal. Debug builds only.
+        #[cfg(debug_assertions)]
+        if env_u64("130R_PANIC_AFTER_FRAMES") == Some(presented) {
+            panic!("deliberate test panic inside the 3D view");
+        }
+
+        // Absolute 60 Hz deadline: coarse sleep first, then a short spin so
+        // the operating system's sleep overshoot does not eat the budget.
+        let now = Instant::now();
+        if now < next_deadline {
+            let remaining = next_deadline - now;
+            if remaining > SPIN_MARGIN + Duration::from_millis(1) {
+                thread::sleep(remaining - SPIN_MARGIN);
+            }
+            while Instant::now() < next_deadline {
+                std::hint::spin_loop();
+            }
+        }
+        next_deadline += period;
+        if Instant::now() > next_deadline + period {
+            next_deadline = Instant::now() + period;
+        }
+    };
+
+    if let Some(path) = stats_path {
+        let wall_s = loop_started.elapsed().as_secs_f64();
+        let stats = format_stats(
+            renderer.adapter_name(),
+            presenter.medium(),
+            presenter.failed_media(),
+            &work_samples,
+            presented,
+            wall_s,
+            start_tier,
+            adaptive.tier(),
+            tier_changes,
+            layout,
+        );
+        let _ = std::fs::write(&path, stats);
+    }
+
+    let log = InputLog {
+        preset: config.preset,
+        calibration: config.calibration,
+        substeps: config.substeps,
+        seed: config.seed,
+        track: TrackId::Monza,
+        actions: actions_log,
+    };
+    Ok(Some((outcome, log)))
+}
+
+fn frame_params<'a>(
+    camera: &'a CameraPose,
+    instances: &'a [Instance],
+    focus: Vec3,
+    time: f32,
+) -> FrameParams<'a> {
+    FrameParams {
+        camera,
+        instances,
+        car_count: 1,
+        shadow_focus: focus,
+        sun_dir: SUN_DIRECTION.normalized(),
+        fog_colour: FOG_COLOUR,
+        fog_density: FOG_DENSITY,
+        wetness: 0.0,
+        ambient: 0.92,
+        sun_intensity: 1.22,
+        time,
+    }
+}
+
+/// Car pose from a snapshot: simulation x/z, track elevation and heading.
+fn car_pose(track: &TrackGeometry, snapshot: &SessionSnapshot) -> CarPose {
+    let slope =
+        (elevation_at(track, snapshot.s_m + 2.5) - elevation_at(track, snapshot.s_m - 2.5)) / 5.0;
+    CarPose {
+        position: Vec3::new(
+            snapshot.x as f32,
+            elevation_at(track, snapshot.s_m),
+            snapshot.z as f32,
+        ),
+        yaw: snapshot.yaw as f32,
+        slope,
+    }
+}
+
+fn build_car(
+    pose: &CarPose,
+    snapshot: &SessionSnapshot,
+    spin_rad: f32,
+    flap_fraction: f32,
+    instances: &mut Vec<Instance>,
+    car_mesh: &CarMesh,
+) -> CarVisual {
+    let (front_corner, rear_corner) = CarVisual::flap_angles(false);
+    let (front_straight, rear_straight) = CarVisual::flap_angles(true);
+    let car = CarVisual {
+        x: pose.position.x,
+        y: pose.position.y,
+        z: pose.position.z,
+        yaw: pose.yaw,
+        // Visual steering angle from the front-wheel angle; never fed back.
+        steer_rad: (snapshot.steer_angle as f32).clamp(-0.42, 0.42),
+        wheel_spin_rad: spin_rad,
+        front_flap_rad: front_corner + (front_straight - front_corner) * flap_fraction,
+        rear_flap_rad: rear_corner + (rear_straight - rear_corner) * flap_fraction,
+        palette: team_palette(0, true),
+    };
+    instances.clear();
+    instances.push(Instance::default());
+    push_car_instances(instances, car_mesh, &car);
+    car
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_hud(
+    view: &mut View,
+    snapshot: &SessionSnapshot,
+    state: PauseState,
+    camera: engine::profile::Camera,
+    bindings: &Bindings,
+    hints: &str,
+    layout: &Layout,
+    top_rows: &[usize],
+    bottom_rows: &[usize],
+    top_out: &mut String,
+    bottom_out: &mut String,
+) {
+    view.grid.clear();
+    view.draw_hud(snapshot);
+    let status = session_ui::status_line(state, camera, bindings);
+    let status_ink = if state == PauseState::Running {
+        INK_DIM
+    } else {
+        INK_ACCENT
+    };
+    view.grid.put_str(
+        1,
+        layout.rows - 2,
+        &status,
+        status_ink,
+        state != PauseState::Running,
+    );
+    view.grid.put_str(1, layout.rows - 1, hints, INK_DIM, false);
+    let colour = view.colour;
+    view.grid.render_rows(colour, top_rows, top_out);
+    view.grid.render_rows(colour, bottom_rows, bottom_out);
+}
+
+/// Writes one synchronized terminal frame: changed HUD text rows, then the
+/// cursor moved to the image rectangle and the image escape, inside DEC 2026.
+fn write_frame(
+    out: &mut impl Write,
+    layout: &Layout,
+    wire: &[u8],
+    top: Option<&str>,
+    bottom: Option<&str>,
+) -> io::Result<()> {
+    let mut buffer = Vec::with_capacity(wire.len() + 512);
+    buffer.extend_from_slice(kitty::SYNC_BEGIN);
+    if let Some(text) = top {
+        buffer.extend_from_slice(text.as_bytes());
+    }
+    if let Some(text) = bottom {
+        buffer.extend_from_slice(text.as_bytes());
+    }
+    let _ = write!(
+        buffer,
+        "\x1b[{};{}H",
+        layout.img_row0 + 1,
+        layout.img_col0 + 1
+    );
+    buffer.extend_from_slice(wire);
+    buffer.extend_from_slice(kitty::SYNC_END);
+    out.write_all(&buffer)?;
+    out.flush()
+}
+
+fn present_pending(
+    renderer: &mut Renderer,
+    presenter: &mut Presenter,
+    pixels: &mut Vec<u8>,
+    pending: &Pending,
+    top: Option<&str>,
+    bottom: Option<&str>,
+) -> Result<(), String> {
+    renderer.readback(pending.slot, pixels)?;
+    let wire = presenter
+        .encode(
+            pixels,
+            FrameSize {
+                width: pending.dims.0,
+                height: pending.dims.1,
+                cols: pending.layout.img_cols,
+                rows: pending.layout.img_rows,
+            },
+        )
+        .map_err(|err| format!("3D view frame encode failed: {err}"))?;
+    let mut out = io::stdout().lock();
+    write_frame(&mut out, &pending.layout, &wire, top, bottom)
+        .map_err(|err| format!("terminal error: {err}"))
+}
+
+/// Percentile of sorted samples (nearest-rank).
+pub fn percentile(samples: &[f64], fraction: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let rank = (sorted.len() as f64 * fraction).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_stats(
+    adapter: &str,
+    medium: Medium,
+    failed_media: usize,
+    samples: &[f64],
+    frames: u64,
+    wall_s: f64,
+    start_tier: ResolutionTier,
+    end_tier: ResolutionTier,
+    tier_changes: usize,
+    layout: &Layout,
+) -> String {
+    let start = tier::dims(start_tier);
+    let end = tier::dims(end_tier);
+    let mut text = String::new();
+    let _ = writeln!(text, "130r 3d view frame stats");
+    let _ = writeln!(text, "adapter: {adapter}");
+    let _ = writeln!(
+        text,
+        "transport: {} (refused media before it: {failed_media})",
+        medium.label()
+    );
+    let _ = writeln!(text, "frames_presented: {frames}");
+    let _ = writeln!(text, "wall_seconds: {wall_s:.3}");
+    let _ = writeln!(
+        text,
+        "presented_fps: {:.1}",
+        frames as f64 / wall_s.max(1e-6)
+    );
+    let _ = writeln!(text, "work_samples: {}", samples.len());
+    let _ = writeln!(text, "work_p50_ms: {:.2}", percentile(samples, 0.50));
+    let _ = writeln!(text, "work_p95_ms: {:.2}", percentile(samples, 0.95));
+    let _ = writeln!(text, "work_max_ms: {:.2}", percentile(samples, 1.0));
+    let _ = writeln!(text, "tier_start: {}x{}", start.0, start.1);
+    let _ = writeln!(text, "tier_end: {}x{}", end.0, end.1);
+    let _ = writeln!(text, "tier_changes: {tier_changes}");
+    let _ = writeln!(
+        text,
+        "image_cells: {}x{} at col {}, row {}",
+        layout.img_cols, layout.img_rows, layout.img_col0, layout.img_row0
+    );
+    let _ = writeln!(
+        text,
+        "work_definition: ms per frame from loop start to terminal flush, excluding the 60 Hz deadline wait"
+    );
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Layout, percentile, write_frame};
+    use crate::kitty;
+
+    #[test]
+    fn layout_reserves_hud_rows_and_keeps_a_16_by_9_cell_rectangle() {
+        let layout = Layout::compute(120, 30).expect("default terminal fits");
+        assert_eq!(layout.img_rows, 23);
+        assert_eq!(layout.img_cols, 81);
+        assert_eq!(layout.img_row0, 5);
+        assert_eq!(layout.img_col0, 19);
+        assert!(layout.img_row0 + layout.img_rows as usize <= 30 - 2);
+        let ratio = layout.img_cols as f64 / (layout.img_rows as f64 * 2.0);
+        assert!(
+            (ratio - 16.0 / 9.0).abs() < 0.05,
+            "pixel aspect ratio {ratio}"
+        );
+        assert_eq!(layout.top_rows(), vec![0, 1, 2, 3, 4]);
+        assert_eq!(layout.bottom_rows(), vec![28, 29]);
+    }
+
+    #[test]
+    fn layout_centres_when_width_is_the_limit_and_scales_with_the_terminal() {
+        let narrow = Layout::compute(70, 40).expect("fits");
+        assert_eq!(narrow.img_rows, 19, "70 cols * 9 / 32 = 19 rows");
+        assert_eq!(narrow.img_cols, 67, "19 rows * 32 / 9 = 67 cols");
+        assert!(narrow.img_col0 == 1);
+        let small = Layout::compute(60, 16).expect("minimum terminal fits");
+        assert!(small.img_cols >= 1 && small.img_rows >= 4);
+        let wide = Layout::compute(200, 60).expect("large terminal fits");
+        assert_eq!(wide.img_rows, 53);
+        assert!(wide.img_cols <= 200);
+    }
+
+    #[test]
+    fn tiny_terminals_fall_back_instead_of_crashing() {
+        assert!(Layout::compute(40, 24).is_none());
+        assert!(Layout::compute(120, 10).is_none());
+    }
+
+    #[test]
+    fn frame_is_wrapped_in_dec_2026_with_cursor_moved_before_the_image() {
+        let layout = Layout::compute(120, 30).expect("fits");
+        let mut out = Vec::new();
+        write_frame(&mut out, &layout, b"\x1b_Ga=T...", Some("TOP"), Some("BOT")).expect("write");
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(
+            text.starts_with("\x1b[?2026hTOPBOT\x1b[6;20H\x1b_Ga=T"),
+            "frame: {text}"
+        );
+        assert!(text.ends_with("\x1b[?2026l"));
+        let opens = text.matches("\x1b[?2026h").count();
+        let closes = text.matches("\x1b[?2026l").count();
+        assert_eq!((opens, closes), (1, 1));
+        assert_eq!(kitty::SYNC_BEGIN, b"\x1b[?2026h");
+    }
+
+    #[test]
+    fn percentile_uses_nearest_rank() {
+        let samples: Vec<f64> = (1..=100).map(|v| v as f64).collect();
+        assert_eq!(percentile(&samples, 0.50), 50.0);
+        assert_eq!(percentile(&samples, 0.95), 95.0);
+        assert_eq!(percentile(&samples, 1.0), 100.0);
+        assert_eq!(percentile(&[], 0.95), 0.0);
+        assert_eq!(percentile(&[7.0], 0.95), 7.0);
+    }
+}
