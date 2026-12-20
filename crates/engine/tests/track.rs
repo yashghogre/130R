@@ -67,6 +67,10 @@ fn monza_path() -> PathBuf {
     shipped_tracks_dir().join("monza.json")
 }
 
+fn suzuka_path() -> PathBuf {
+    shipped_tracks_dir().join("suzuka.json")
+}
+
 fn load_monza() -> TrackPack {
     TrackPack::load(&monza_path()).expect("the shipped Monza pack loads and validates")
 }
@@ -77,6 +81,10 @@ fn cota_path() -> PathBuf {
 
 fn load_cota() -> TrackPack {
     TrackPack::load(&cota_path()).expect("the shipped COTA pack loads and validates")
+}
+
+fn load_suzuka() -> TrackPack {
+    TrackPack::load(&suzuka_path()).expect("the shipped Suzuka pack loads and validates")
 }
 
 fn joint(problems: &[String]) -> String {
@@ -99,7 +107,7 @@ fn every_shipped_track_pack_passes_validation() {
                 .into_owned()
         })
         .collect();
-    for expected in ["monza.json", "buddh.json", "cota.json"] {
+    for expected in ["monza.json", "suzuka.json", "buddh.json", "cota.json"] {
         assert!(
             names.iter().any(|name| name == expected),
             "missing shipped track pack {expected}: {names:?}"
@@ -147,6 +155,549 @@ fn monza_lap_length_sits_within_the_tighter_half_percent_target() {
             (2.5..=5.0).contains(&gap),
             "centreline spacing near s = {} m is {gap:.2} m",
             frame.s_m
+        );
+    }
+}
+
+#[test]
+fn suzuka_lap_length_sits_within_the_tighter_half_percent_target() {
+    let pack = load_suzuka();
+
+    assert_eq!(pack.circuit, "suzuka");
+    assert_eq!(pack.name, "Suzuka International Racing Course");
+    assert_eq!(pack.format, "130r.track-pack/1");
+    assert_eq!(pack.official_length_m, 5807.0);
+
+    let delta_pct =
+        (pack.centerline.length_m - pack.official_length_m).abs() / pack.official_length_m * 100.0;
+    assert!(
+        delta_pct <= LENGTH_TARGET_PCT,
+        "Suzuka is {delta_pct:.3} % from the official 5.807 km; target is within {LENGTH_TARGET_PCT} %"
+    );
+    assert!(pack.centerline.closed);
+    assert!(pack.centerline.points.len() > 1000);
+    assert_eq!(pack.centerline.points[0], [0.0, 0.0]);
+    let samples = CenterlineSamples::new(&pack.centerline);
+    for frame in samples.frames() {
+        let next = samples.at_s(frame.s_m + 4.0);
+        let gap = (next.x - frame.x).hypot(next.z - frame.z);
+        assert!(
+            (2.5..=5.0).contains(&gap),
+            "centreline spacing near s = {} m is {gap:.2} m",
+            frame.s_m
+        );
+    }
+    assert_eq!(pack.geometry.direction_of_travel, Direction::Clockwise);
+    assert!(pack.geometry.signed_area_m2 < 0.0);
+    assert!((pack.geometry.origin_lat_deg - 34.8454501).abs() < 1e-6);
+    assert!((pack.geometry.origin_lon_deg - 136.5381516).abs() < 1e-6);
+}
+
+#[test]
+fn suzuka_figure_of_eight_crossing_is_allowed_only_with_the_overpass_bridge() {
+    let pack = load_suzuka();
+    assert_eq!(pack.features.tunnels.len(), 0);
+    assert_eq!(pack.features.bridges.len(), 1);
+    let bridge = &pack.features.bridges[0];
+    assert!(bridge.name.contains("overpass"), "{}", bridge.name);
+    assert_eq!(bridge.start_s_m, 4966.0);
+    assert_eq!(bridge.end_s_m, 5022.0);
+    assert!((bridge.clearance_m - 5.0).abs() < 0.01);
+
+    // The crossing sits between the back straight just before 130R and the
+    // section between Degner 2 and the hairpin.
+    let samples = CenterlineSamples::new(&pack.centerline);
+    let upper = samples.at_s(4994.5);
+    let lower = samples.at_s(2614.5);
+    let crossing_gap = (upper.x - lower.x).hypot(upper.z - lower.z);
+    assert!(
+        crossing_gap < 2.0,
+        "expected the two centreline stations to cross, found gap {crossing_gap:.2} m"
+    );
+    assert!(
+        upper.s_m >= bridge.start_s_m && upper.s_m <= bridge.end_s_m,
+        "the bridge span must cover the upper road at the crossing"
+    );
+
+    // The same centreline without a bridge or tunnel span is rejected.
+    let mut broken = load_suzuka();
+    broken.features.bridges.clear();
+    let problems = joint(&broken.validate().unwrap_err());
+    assert!(
+        problems.contains("self-intersects") && problems.contains("no bridge or tunnel"),
+        "{problems}"
+    );
+    // A tunnel span covering either road explains the crossing too.
+    let mut with_tunnel = load_suzuka();
+    with_tunnel.features.bridges.clear();
+    with_tunnel.features.tunnels.push(FeatureSpan {
+        name: "underpass".to_string(),
+        start_s_m: 2600.0,
+        end_s_m: 2630.0,
+        clearance_m: 5.0,
+    });
+    assert_eq!(with_tunnel.validate(), Ok(()));
+
+    // Overpass height: the back straight clears the road below it.
+    let elevation_at = |s_m: f64| -> f64 {
+        let anchors = &pack.elevation_profile.anchors;
+        for pair in anchors.windows(2) {
+            if s_m >= pair[0].s_m && s_m <= pair[1].s_m {
+                let span = pair[1].s_m - pair[0].s_m;
+                let t = if span > 0.0 {
+                    (s_m - pair[0].s_m) / span
+                } else {
+                    0.0
+                };
+                return pair[0].y_m + (pair[1].y_m - pair[0].y_m) * t;
+            }
+        }
+        anchors[0].y_m
+    };
+    let upper_y = elevation_at(4994.5);
+    let lower_y = elevation_at(2614.5);
+    assert!(
+        upper_y - lower_y >= bridge.clearance_m + 1.0,
+        "back straight at {upper_y:.2} m should clear the lower road at {lower_y:.2} m by more than the {:.1} m clearance",
+        bridge.clearance_m
+    );
+}
+
+#[test]
+fn suzuka_overpass_projection_stays_on_each_layer() {
+    use engine::track::TrackModel;
+
+    let pack = load_suzuka();
+    let track = engine::track::TrackGeometry::new(pack);
+    let cases = [
+        (2614.5_f64, "lower road under the bridge"),
+        (4994.5_f64, "upper road on the bridge"),
+    ];
+    for (station, label) in cases {
+        for step in -14..=14 {
+            for lateral in [-5.0, -2.5, 0.0, 2.5, 5.0] {
+                let s_m = station + step as f64;
+                let frame = track.frame(s_m);
+                let x = frame.x + frame.left_x * lateral;
+                let z = frame.z + frame.left_z * lateral;
+                let near = track.project_near(x, z, station + step as f64 - 0.5);
+                let mut station_error = (near.s - s_m).abs();
+                let length = track.length_m();
+                station_error = station_error.min(length - station_error);
+                assert!(
+                    station_error < 3.0,
+                    "{label}: lateral {lateral} m at s = {s_m:.1} m projected to s = {:.1} m",
+                    near.s
+                );
+                assert!(
+                    (near.d - lateral).abs() < 0.15,
+                    "{label}: lateral {lateral} m at s = {s_m:.1} m projected to d = {:.2} m",
+                    near.d
+                );
+                assert!(
+                    track.is_on_track(near.s, near.d),
+                    "{label}: must stay on track"
+                );
+            }
+        }
+        // On the centreline the plain nearest-point projection already picks
+        // the road the point sits on.
+        let frame = track.frame(station);
+        let plain = track.project(frame.x, frame.z);
+        let mut station_error = (plain.s - station).abs();
+        let length = track.length_m();
+        station_error = station_error.min(length - station_error);
+        assert!(
+            station_error < 1.0,
+            "{label}: plain projection returned s = {:.1} m",
+            plain.s
+        );
+        // The trait's default forwarding is overridden by TrackGeometry.
+        let via_trait = TrackModel::project_near(&track, frame.x, frame.z, station);
+        assert!((via_trait.s - plain.s).abs() < 1.0);
+    }
+}
+
+#[test]
+fn suzuka_metadata_covers_every_feature_the_game_needs() {
+    let pack = load_suzuka();
+    let length_m = pack.centerline.length_m;
+
+    // Width profile and track-limit boundary.
+    assert!(pack.width_profile.anchors.len() >= 20);
+    assert_eq!(
+        pack.track_limit_boundary.left.len(),
+        pack.centerline.points.len()
+    );
+    assert_eq!(
+        pack.track_limit_boundary.right.len(),
+        pack.centerline.points.len()
+    );
+    let mut widths_vary = false;
+    let first_width = pack.width_profile.anchors[0].left_m;
+    for anchor in &pack.width_profile.anchors {
+        assert!(anchor.left_m > 0.0 && anchor.right_m > 0.0);
+        widths_vary |= (anchor.left_m - first_width).abs() > 0.1;
+    }
+    assert!(widths_vary, "the width profile should vary around the lap");
+
+    // Elevation profile: published change about 40.4 m, closed loop, lowest
+    // between Turns 1 and 2 and highest just out of Spoon.
+    let elevation = &pack.elevation_profile;
+    assert!((elevation.published_range_m - 40.4).abs() < 0.05);
+    assert!((elevation.range_m() - 40.4).abs() < 0.05);
+    assert_eq!(elevation.anchors[0].s_m, 0.0);
+    let last = &elevation.anchors[elevation.anchors.len() - 1];
+    assert!((last.s_m - length_m).abs() < 0.01);
+    assert!((last.y_m - elevation.anchors[0].y_m).abs() < 0.01);
+    let lowest = elevation
+        .anchors
+        .iter()
+        .min_by(|a, b| a.y_m.total_cmp(&b.y_m))
+        .unwrap();
+    let highest = elevation
+        .anchors
+        .iter()
+        .max_by(|a, b| a.y_m.total_cmp(&b.y_m))
+        .unwrap();
+    assert!((lowest.s_m - 780.0).abs() < 1.0);
+    assert!((highest.s_m - 4190.0).abs() < 1.0);
+
+    // Three sectors that tile the lap: 2.184 km, 2.526 km and 1.097 km.
+    assert_eq!(pack.sectors.len(), SECTOR_COUNT);
+    assert_eq!(pack.sectors[0].start_s_m, 0.0);
+    assert_eq!(pack.sectors[0].end_s_m, 2184.0);
+    assert_eq!(pack.sectors[1].end_s_m, 4710.0);
+    assert!((pack.sectors[2].end_s_m - length_m).abs() < 0.01);
+
+    // Named corners covering all eighteen turns.
+    let labels: Vec<&str> = pack
+        .corners
+        .iter()
+        .map(|corner| corner.turns.as_str())
+        .collect();
+    for expected in [
+        "T1-2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11", "T12", "T13-14", "T15",
+        "T16", "T17", "T18",
+    ] {
+        assert!(
+            labels.contains(&expected),
+            "missing corner {expected}: {labels:?}"
+        );
+    }
+    let corner_name = |turns: &str| {
+        pack.corners
+            .iter()
+            .find(|corner| corner.turns == turns)
+            .map(|corner| corner.name.as_str())
+    };
+    assert_eq!(corner_name("T1-2"), Some("First Curve"));
+    assert_eq!(corner_name("T8"), Some("Degner 1"));
+    assert_eq!(corner_name("T9"), Some("Degner 2"));
+    assert_eq!(corner_name("T11"), Some("Hairpin"));
+    assert_eq!(corner_name("T13-14"), Some("Spoon Curve"));
+    assert_eq!(corner_name("T15"), Some("130R"));
+    assert_eq!(corner_name("T16"), Some("Casio Triangle"));
+    assert_eq!(corner_name("T18"), Some("Last Curve"));
+
+    // 20 grid slots before the start/finish line, alternating sides.
+    assert_eq!(pack.grid_slots.len(), GRID_SLOT_COUNT);
+    assert_eq!(pack.grid_slots.len(), 20);
+    for (index, slot) in pack.grid_slots.iter().enumerate() {
+        assert_eq!(slot.slot as usize, index + 1);
+        assert!(
+            slot.s_m > 5600.0 && slot.s_m < length_m,
+            "slot {} is off the main straight",
+            slot.slot
+        );
+        if index > 0 {
+            assert!(slot.s_m < pack.grid_slots[index - 1].s_m);
+            assert!(slot.lateral_m * pack.grid_slots[index - 1].lateral_m < 0.0);
+        }
+    }
+
+    // Pit lane: right-hand side, entry near the end of Turn 18, exit before
+    // Turn 1, 20 boxes on the main straight and the 80 km/h limit.
+    let pit = &pack.pit_lane;
+    assert_eq!(pit.speed_limit_kmh, 80.0);
+    assert_eq!(pit.side, Side::Right);
+    assert_eq!(pit.boxes.len(), PIT_BOX_COUNT);
+    assert_eq!(pit.boxes.len(), 20);
+    assert!(pit.entry_s_m > length_m - 300.0 && pit.entry_s_m < length_m);
+    assert!(pit.exit_s_m > 500.0 && pit.exit_s_m < 700.0);
+    assert!(pit.lane_offset_m > 7.5);
+    assert!(pit.path.len() >= 20);
+    for (index, pit_box) in pit.boxes.iter().enumerate() {
+        assert_eq!(pit_box.slot as usize, index + 1);
+        assert!(pit_box.s_m > 0.0 && pit_box.s_m < pit.exit_s_m);
+        if index > 0 {
+            assert!(pit_box.s_m > pit.boxes[index - 1].s_m);
+        }
+    }
+
+    // Kerbs, run-off and barriers.
+    assert!(pack.kerbs.len() >= 12);
+    assert!(pack.kerbs.iter().any(|kerb| kerb.side == Side::Left));
+    assert!(pack.kerbs.iter().any(|kerb| kerb.side == Side::Right));
+    assert!(pack.run_off.len() >= 8);
+    assert!(
+        pack.run_off
+            .iter()
+            .any(|area| area.surface == engine::track::RunOffSurface::Gravel)
+    );
+    assert!(
+        pack.run_off
+            .iter()
+            .any(|area| area.surface == engine::track::RunOffSurface::Asphalt)
+    );
+    for side in [Side::Left, Side::Right] {
+        let mut covered_to = 0.0;
+        let mut count = 0;
+        for barrier in pack.barriers.iter().filter(|barrier| barrier.side == side) {
+            assert!((barrier.start_s_m - covered_to).abs() < 0.01);
+            assert!(barrier.end_s_m > barrier.start_s_m);
+            covered_to = barrier.end_s_m;
+            count += 1;
+        }
+        assert!(count >= 10, "{side:?} should have a full set of barriers");
+        assert!((covered_to - length_m).abs() < 0.01);
+        assert!(
+            pack.barriers
+                .iter()
+                .any(|barrier| barrier.side == side && barrier.kind == BarrierKind::Guardrail)
+        );
+    }
+    assert!(
+        pack.barriers
+            .iter()
+            .any(|barrier| barrier.kind == BarrierKind::PitWall && barrier.side == Side::Right)
+    );
+
+    // Scenery anchors for the 3D view, including the signature sections.
+    assert!(pack.scenery_anchors.len() >= 24);
+    for kind in [
+        SceneryKind::Grandstand,
+        SceneryKind::PitBuilding,
+        SceneryKind::StartGantry,
+        SceneryKind::TreeCluster,
+        SceneryKind::MarshalPost,
+        SceneryKind::BigScreen,
+    ] {
+        assert!(
+            pack.scenery_anchors
+                .iter()
+                .any(|anchor| anchor.kind == kind),
+            "missing scenery kind {kind:?}"
+        );
+    }
+    let labels: Vec<&str> = pack
+        .scenery_anchors
+        .iter()
+        .map(|anchor| anchor.label.as_str())
+        .collect();
+    for needle in [
+        "s_curves",
+        "degner",
+        "hairpin",
+        "spoon",
+        "crossover",
+        "130r",
+        "chicane",
+    ] {
+        assert!(
+            labels.iter().any(|label| label.contains(needle)),
+            "missing scenery anchor for {needle}: {labels:?}"
+        );
+    }
+}
+
+#[test]
+fn suzuka_has_two_straight_mode_zones_and_overtake_around_turn_17() {
+    let pack = load_suzuka();
+    let length_m = pack.centerline.length_m;
+
+    let zones = &pack.straight_mode_zones;
+    assert_eq!(zones.len(), 2);
+    let names: Vec<&str> = zones.iter().map(|zone| zone.name.as_str()).collect();
+    assert_eq!(names, ["t14_t15_back_straight", "start_finish"]);
+    let zone = |name: &str| {
+        zones
+            .iter()
+            .find(|zone| zone.name == name)
+            .unwrap_or_else(|| panic!("missing Straight Mode zone {name}"))
+    };
+    let corner = |turns: &str| {
+        pack.corners
+            .iter()
+            .find(|corner| corner.turns == turns)
+            .unwrap_or_else(|| panic!("missing corner {turns}"))
+    };
+    let spoon = corner("T13-14");
+    let t15 = corner("T15");
+    let back_straight = zone("t14_t15_back_straight");
+    assert!(back_straight.start_s_m < back_straight.end_s_m);
+    assert!(
+        back_straight.start_s_m >= spoon.exit_s_m,
+        "the T14-T15 zone starts after Spoon exits"
+    );
+    assert!(
+        back_straight.end_s_m <= t15.entry_s_m + 1.0,
+        "the T14-T15 zone ends at the 130R braking point"
+    );
+    assert!(back_straight.end_s_m - back_straight.start_s_m > 600.0);
+
+    let start_finish = zone("start_finish");
+    assert!(
+        start_finish.start_s_m > start_finish.end_s_m,
+        "the start/finish zone must wrap past the start/finish line"
+    );
+    let t1 = corner("T1-2");
+    let t18 = corner("T18");
+    assert!(start_finish.start_s_m >= t18.entry_s_m);
+    assert!(start_finish.end_s_m <= t1.entry_s_m + 1.0);
+    assert!(start_finish.end_s_m >= t1.entry_s_m - 20.0);
+
+    // Overtake detection at the exit of Turn 17, activation at the Turn 18
+    // apex (2026 Japanese Grand Prix circuit data).
+    let t17 = corner("T17");
+    let overtake = pack
+        .overtake
+        .first()
+        .expect("Suzuka has one Overtake Mode pair");
+    assert!(
+        overtake.detection_s_m >= t17.entry_s_m && overtake.detection_s_m <= t17.exit_s_m,
+        "detection {} m should sit at the exit of Turn 17 ({:.1}-{:.1} m)",
+        overtake.detection_s_m,
+        t17.entry_s_m,
+        t17.exit_s_m
+    );
+    assert!(
+        overtake.activation_s_m >= t18.entry_s_m && overtake.activation_s_m <= t18.exit_s_m,
+        "activation {} m should sit at the Turn 18 apex",
+        overtake.activation_s_m
+    );
+    assert!(overtake.activation_s_m > overtake.detection_s_m);
+    assert!(overtake.activation_s_m < length_m);
+}
+
+#[test]
+fn suzuka_racing_line_and_speed_profile_are_usable_by_the_ai() {
+    let pack = load_suzuka();
+    let line = &pack.racing_line;
+    let count = pack.centerline.points.len();
+    let length_m = pack.centerline.length_m;
+    let samples = CenterlineSamples::new(&pack.centerline);
+
+    assert!(!line.method.is_empty());
+    assert!(line.source.starts_with("estimated"));
+    assert_eq!(line.offset_m.len(), count);
+    assert_eq!(line.speed_kmh.len(), count);
+
+    let mut widest_left = f64::NEG_INFINITY;
+    let mut widest_right = f64::INFINITY;
+    for (index, frame) in samples.frames().iter().enumerate() {
+        let (left_width, right_width) = pack.width_profile.sample(frame.s_m, length_m);
+        let offset = line.offset_m[index];
+        assert!(
+            offset <= left_width - line.lateral_margin_m + 0.01
+                && offset >= -(right_width - line.lateral_margin_m) - 0.01,
+            "racing line offset {offset:.2} m leaves the corridor at s = {:.1} m",
+            frame.s_m
+        );
+        widest_left = widest_left.max(offset);
+        widest_right = widest_right.min(offset);
+        assert!(line.speed_kmh[index] > 20.0 && line.speed_kmh[index] <= 400.0);
+    }
+    assert!(
+        widest_left > 2.5 && widest_right < -2.5,
+        "the racing line should use the track width (left {widest_left:.2}, right {widest_right:.2})"
+    );
+    let slowest = line.speed_kmh.iter().copied().fold(f64::INFINITY, f64::min);
+    let fastest = line
+        .speed_kmh
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        (50.0..=120.0).contains(&slowest),
+        "slowest speed {slowest:.1} km/h"
+    );
+    assert!(
+        (300.0..=350.0).contains(&fastest),
+        "top speed {fastest:.1} km/h"
+    );
+    let model = &line.speed_model;
+    assert!(
+        (75.0..=115.0).contains(&model.estimated_lap_time_s),
+        "estimated lap time {:.2} s",
+        model.estimated_lap_time_s
+    );
+}
+
+#[test]
+fn suzuka_provenance_records_odbl_and_field_sources() {
+    let pack = load_suzuka();
+    let provenance = &pack.provenance;
+    assert_eq!(provenance.source, "OpenStreetMap");
+    assert!(
+        provenance
+            .source_url
+            .contains("openstreetmap.org/way/183391665")
+    );
+    assert!(provenance.queried_via.contains("Overpass"));
+    assert_eq!(provenance.osm_base_timestamp, "2026-12-17T08:44:27Z");
+    assert_eq!(provenance.license, "ODbL 1.0");
+    assert_eq!(provenance.attribution, "© OpenStreetMap contributors");
+    assert!(!provenance.official_f1_fia_maps_or_satellite_imagery_used);
+    assert!(!provenance.tum_racetrack_database_used);
+    assert_eq!(provenance.draft, "data/tracks/drafts/suzuka.json");
+
+    let sources = &provenance.field_sources;
+    for key in [
+        "centerline",
+        "start_finish",
+        "sectors",
+        "corners",
+        "width_profile",
+        "elevation_profile",
+        "grid_slots",
+        "pit_lane",
+        "straight_mode_zones",
+        "overtake",
+        "kerbs",
+        "run_off",
+        "barriers",
+        "track_limit_boundary",
+        "racing_line",
+        "racing_line_speed_profile",
+        "scenery_anchors",
+        "features",
+    ] {
+        let value = sources
+            .get(key)
+            .unwrap_or_else(|| panic!("missing field source for {key}"));
+        assert!(!value.trim().is_empty(), "empty source for {key}");
+    }
+    assert!(sources["centerline"].contains("OpenStreetMap"));
+    assert!(sources["start_finish"].contains("OpenStreetMap"));
+    assert!(sources["straight_mode_zones"].contains("sourced"));
+    assert!(sources["overtake"].contains("sourced"));
+    assert!(sources["features"].contains("OpenStreetMap"));
+    for estimated in [
+        "width_profile",
+        "elevation_profile",
+        "grid_slots",
+        "kerbs",
+        "run_off",
+        "barriers",
+        "racing_line",
+        "racing_line_speed_profile",
+        "scenery_anchors",
+    ] {
+        assert!(
+            sources[estimated].contains("estimated"),
+            "{estimated} must be labelled estimated: {}",
+            sources[estimated]
         );
     }
 }
@@ -1082,7 +1633,7 @@ fn input_log_round_trips_the_cota_track_id() {
     assert_eq!(TrackId::Cota.label(), "cota");
     assert_eq!(TrackId::Cota.as_u8(), 3);
     assert_eq!(TrackId::from_u8(3), Some(TrackId::Cota));
-    assert_eq!(TrackId::from_u8(4), None);
+    assert_eq!(TrackId::from_u8(5), None);
     let log = engine::InputLog {
         preset: engine::Preset::Advanced,
         calibration: engine::SteeringCalibration::X,

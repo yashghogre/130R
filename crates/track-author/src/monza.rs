@@ -11,52 +11,25 @@
 //! (track-limit boundary, racing line, speed profile). No official F1/FIA
 //! maps, satellite imagery or TUM racetrack data were used.
 
-use std::collections::BTreeMap;
-
-use engine::track::Barrier;
 use engine::track::BarrierKind;
-use engine::track::Centerline;
 use engine::track::CenterlineSamples;
-use engine::track::Corner;
 use engine::track::Direction;
-use engine::track::ElevationAnchor;
-use engine::track::ElevationProfile;
-use engine::track::FeatureSpan;
-use engine::track::Features;
-use engine::track::Geometry;
-use engine::track::GridSlot;
-use engine::track::Kerb;
-use engine::track::Overtake;
 use engine::track::PitBox;
 use engine::track::PitLane;
-use engine::track::Provenance;
-use engine::track::RunOff;
 use engine::track::RunOffSurface;
-use engine::track::SceneryAnchor;
 use engine::track::SceneryKind;
-use engine::track::Sector;
 use engine::track::Side;
-use engine::track::StartFinish;
-use engine::track::TRACK_PACK_FORMAT;
 use engine::track::TrackPack;
-use engine::track::WidthAnchor;
-use engine::track::WidthProfile;
-use engine::track::Zone;
 
 use crate::Draft;
-use crate::common::{build_boundary, point_at, round_to, signed_area};
-use crate::racing_line;
+use crate::common::{point_at, round_to};
+use crate::pack;
+use crate::pack::PackMeta;
 
 /// Pits and grid sit on the left of the main straight.
 const PIT_LANE_OFFSET_M: f64 = 11.5;
 /// 2026 pit-lane speed limit, in km/h (80 km/h at Monza).
 const PIT_SPEED_LIMIT_KMH: f64 = 80.0;
-/// Distance from the start/finish line back to pole position, in metres.
-const GRID_POLE_SETBACK_M: f64 = 12.0;
-/// Distance between consecutive grid slots along the track, in metres.
-const GRID_SLOT_SPACING_M: f64 = 8.0;
-/// Lateral offset of each grid slot from the centreline, in metres.
-const GRID_SLOT_LATERAL_M: f64 = 2.6;
 
 /// Track half-widths (s, left, right) in metres. Estimated from the centreline
 /// shape; narrower through Lesmo and the chicanes, wider on the straights.
@@ -547,256 +520,37 @@ const FIELD_SOURCES: &[(&str, &str)] = &[
     ("features", "none: the Monza layout has no bridge or tunnel"),
 ];
 
+const META: PackMeta = PackMeta {
+    draft_path: "data/tracks/drafts/monza.json",
+    direction: Direction::Clockwise,
+    geometry_notes: &[
+        "Monza runs clockwise seen from above: the signed area in the x-z plane is negative and right-hand corners dominate.",
+    ],
+    sector_1_end_m: SECTOR_1_END_M,
+    sector_2_end_m: SECTOR_2_END_M,
+    corners: CORNERS,
+    width_source: "estimated: hand-authored track half-widths; the TUM racetrack database was not used",
+    width_anchors: WIDTH_ANCHORS,
+    elevation_source: "estimated: hand-tuned curve spanning the published ~12.8 m elevation change; not surveyed",
+    elevation_published_range_m: ELEVATION_PUBLISHED_RANGE_M,
+    elevation_anchors: ELEVATION_ANCHORS,
+    zones: STRAIGHT_MODE_ZONES,
+    overtake_detection_m: OVERTAKE_DETECTION_M,
+    overtake_activation_m: OVERTAKE_ACTIVATION_M,
+    kerbs: KERBS,
+    run_off: RUN_OFF,
+    barriers_left: BARRIERS_LEFT,
+    barriers_right: BARRIERS_RIGHT,
+    scenery: SCENERY,
+    field_sources: FIELD_SOURCES,
+    bridges: &[],
+    tunnels: &[],
+};
+
 /// Builds the production Monza pack from the draft centreline and the curated
 /// metadata in this module.
 pub fn build(draft: &Draft) -> TrackPack {
-    let mut centerline = Centerline {
-        closed: draft.centerline.closed,
-        spline: draft.centerline.spline.clone(),
-        length_m: 0.0,
-        points: draft.centerline.points.clone(),
-    };
-    let initial_samples = CenterlineSamples::new(&centerline);
-    let length_m = initial_samples.length_m();
-    let stored_length_m = round_to(length_m, 2);
-    centerline.length_m = stored_length_m;
-    let samples = CenterlineSamples::new(&centerline);
-
-    let geometry = Geometry {
-        units: "metres".to_string(),
-        x_axis: "east".to_string(),
-        z_axis: "north".to_string(),
-        y_axis: "up".to_string(),
-        direction_of_travel: Direction::Clockwise,
-        signed_area_m2: round_to(signed_area(&centerline.points), 1),
-        origin_lat_deg: draft.projection.origin_lat_deg,
-        origin_lon_deg: draft.projection.origin_lon_deg,
-        lateral_convention: "d is signed lateral offset in metres: positive left of the travel direction, negative right; left normal = (-tangent_z, tangent_x)".to_string(),
-        notes: vec![
-            "Local tangent plane in metres: x is east, z is north, y is elevation up.".to_string(),
-            "The centreline is closed and starts at the start/finish line at (0, 0); the closing segment from the last point back to the first is implicit.".to_string(),
-            "s is arc length in metres from the start/finish line and wraps at the lap length.".to_string(),
-            "Heading is measured in degrees from +x (east) towards +z (north).".to_string(),
-            "Monza runs clockwise seen from above: the signed area in the x-z plane is negative and right-hand corners dominate.".to_string(),
-        ],
-    };
-
-    let first_frame = samples.frames()[0];
-    let start_finish = StartFinish {
-        s_m: 0.0,
-        x: round_to(draft.start_finish.x, 3),
-        z: round_to(draft.start_finish.z, 3),
-        heading_deg: round_to(
-            first_frame
-                .tangent_z
-                .atan2(first_frame.tangent_x)
-                .to_degrees(),
-            2,
-        ),
-    };
-
-    let sectors = vec![
-        Sector {
-            sector: 1,
-            start_s_m: 0.0,
-            end_s_m: SECTOR_1_END_M,
-        },
-        Sector {
-            sector: 2,
-            start_s_m: SECTOR_1_END_M,
-            end_s_m: SECTOR_2_END_M,
-        },
-        Sector {
-            sector: 3,
-            start_s_m: SECTOR_2_END_M,
-            end_s_m: stored_length_m,
-        },
-    ];
-
-    let corners: Vec<Corner> = CORNERS
-        .iter()
-        .map(|&(turns, name, entry_s_m, apex_s_m, exit_s_m)| Corner {
-            turns: turns.to_string(),
-            name: name.to_string(),
-            entry_s_m,
-            apex_s_m,
-            exit_s_m,
-            bank_deg: None,
-        })
-        .collect();
-
-    let width_profile = WidthProfile {
-        source:
-            "estimated: hand-authored track half-widths; the TUM racetrack database was not used"
-                .to_string(),
-        anchors: WIDTH_ANCHORS
-            .iter()
-            .map(|&(s_m, left_m, right_m)| WidthAnchor {
-                s_m,
-                left_m,
-                right_m,
-            })
-            .collect(),
-    };
-
-    let mut elevation_anchors: Vec<ElevationAnchor> = ELEVATION_ANCHORS
-        .iter()
-        .map(|&(s_m, y_m)| ElevationAnchor { s_m, y_m })
-        .collect();
-    elevation_anchors.push(ElevationAnchor {
-        s_m: stored_length_m,
-        y_m: ELEVATION_ANCHORS[0].1,
-    });
-    let elevation_profile = ElevationProfile {
-        source: "estimated: hand-tuned curve spanning the published ~12.8 m elevation change; not surveyed"
-            .to_string(),
-        published_range_m: ELEVATION_PUBLISHED_RANGE_M,
-        anchors: elevation_anchors,
-    };
-
-    let grid_slots: Vec<GridSlot> = (0..20)
-        .map(|index| {
-            let s_m = round_to(
-                length_m - GRID_POLE_SETBACK_M - GRID_SLOT_SPACING_M * index as f64,
-                2,
-            );
-            let lateral_m = if index % 2 == 0 {
-                -GRID_SLOT_LATERAL_M
-            } else {
-                GRID_SLOT_LATERAL_M
-            };
-            let [x, z] = point_at(&samples, s_m, lateral_m);
-            GridSlot {
-                slot: (index + 1) as u8,
-                s_m,
-                lateral_m,
-                x,
-                z,
-            }
-        })
-        .collect();
-
-    let pit_lane = build_pit_lane(&samples, length_m);
-    let [detection_x, detection_z] = point_at(&samples, OVERTAKE_DETECTION_M, 0.0);
-    let [activation_x, activation_z] = point_at(&samples, OVERTAKE_ACTIVATION_M, 0.0);
-
-    let straight_mode_zones: Vec<Zone> = STRAIGHT_MODE_ZONES
-        .iter()
-        .map(|&(name, start_s_m, end_s_m)| Zone {
-            name: name.to_string(),
-            start_s_m,
-            end_s_m,
-        })
-        .collect();
-
-    let overtake = vec![Overtake {
-        detection_s_m: OVERTAKE_DETECTION_M,
-        detection_x,
-        detection_z,
-        activation_s_m: OVERTAKE_ACTIVATION_M,
-        activation_x,
-        activation_z,
-    }];
-
-    let kerbs: Vec<Kerb> = KERBS
-        .iter()
-        .map(|&(corner, start_s_m, end_s_m, side, width_m)| Kerb {
-            corner: corner.to_string(),
-            start_s_m,
-            end_s_m,
-            side,
-            width_m,
-        })
-        .collect();
-
-    let run_off: Vec<RunOff> = RUN_OFF
-        .iter()
-        .map(
-            |&(corner, start_s_m, end_s_m, side, surface, width_m)| RunOff {
-                corner: corner.to_string(),
-                start_s_m,
-                end_s_m,
-                side,
-                surface,
-                width_m,
-            },
-        )
-        .collect();
-
-    let barriers = build_barriers(stored_length_m);
-
-    let track_limit_boundary = build_boundary(&samples, &width_profile);
-
-    let racing_line = racing_line::compute(&centerline, &samples, &width_profile);
-
-    let scenery_anchors: Vec<SceneryAnchor> = SCENERY
-        .iter()
-        .map(|&(kind, label, s_m, lateral_m)| {
-            let [x, z] = point_at(&samples, s_m, lateral_m);
-            SceneryAnchor {
-                kind,
-                label: label.to_string(),
-                s_m,
-                lateral_m,
-                x,
-                z,
-            }
-        })
-        .collect();
-
-    let field_sources: BTreeMap<String, String> = FIELD_SOURCES
-        .iter()
-        .map(|&(key, value)| (key.to_string(), value.to_string()))
-        .collect();
-
-    let provenance = Provenance {
-        source: draft.provenance.source.clone(),
-        source_url: draft.provenance.source_url.clone(),
-        queried_via: draft.provenance.queried_via.clone(),
-        osm_base_timestamp: draft.provenance.osm_base_timestamp.clone(),
-        license: draft.provenance.license.clone(),
-        license_url: draft.provenance.license_url.clone(),
-        attribution: draft.provenance.attribution.clone(),
-        official_f1_fia_maps_or_satellite_imagery_used: draft
-            .provenance
-            .official_f1_fia_maps_or_satellite_imagery_used,
-        tum_racetrack_database_used: false,
-        tum_license: None,
-        tum_attribution: None,
-        importer: draft.provenance.importer.clone(),
-        authoring_tool: format!("track-author {}", env!("CARGO_PKG_VERSION")),
-        draft: "data/tracks/drafts/monza.json".to_string(),
-        field_sources,
-    };
-
-    TrackPack {
-        format: TRACK_PACK_FORMAT.to_string(),
-        circuit: draft.circuit.clone(),
-        name: draft.name.clone(),
-        official_length_m: draft.official_length_m,
-        provenance,
-        geometry,
-        centerline,
-        start_finish,
-        sectors,
-        corners,
-        width_profile,
-        elevation_profile,
-        grid_slots,
-        pit_lane,
-        straight_mode_zones,
-        overtake,
-        kerbs,
-        run_off,
-        barriers,
-        track_limit_boundary,
-        racing_line,
-        scenery_anchors,
-        features: Features {
-            bridges: Vec::<FeatureSpan>::new(),
-            tunnels: Vec::<FeatureSpan>::new(),
-        },
-    }
+    pack::build(draft, &META, build_pit_lane)
 }
 
 fn build_pit_lane(samples: &CenterlineSamples, length_m: f64) -> PitLane {
@@ -843,31 +597,4 @@ fn build_pit_lane(samples: &CenterlineSamples, length_m: f64) -> PitLane {
         path,
         boxes,
     }
-}
-
-fn build_barriers(length_m: f64) -> Vec<Barrier> {
-    let mut barriers = Vec::with_capacity(BARRIERS_LEFT.len() + BARRIERS_RIGHT.len());
-    for &(name, start_s_m, end_s_m, offset_m, kind) in BARRIERS_LEFT {
-        let end_s_m = if end_s_m.is_nan() { length_m } else { end_s_m };
-        barriers.push(Barrier {
-            name: name.to_string(),
-            start_s_m,
-            end_s_m,
-            side: Side::Left,
-            offset_m,
-            kind,
-        });
-    }
-    for &(name, start_s_m, end_s_m, offset_m, kind) in BARRIERS_RIGHT {
-        let end_s_m = if end_s_m.is_nan() { length_m } else { end_s_m };
-        barriers.push(Barrier {
-            name: name.to_string(),
-            start_s_m,
-            end_s_m,
-            side: Side::Right,
-            offset_m,
-            kind,
-        });
-    }
-    barriers
 }

@@ -193,7 +193,10 @@ impl<T: TrackModel> DriveSim<T> {
         }
 
         // Surface under the car before the step decides grip for this tick.
-        let before = self.track.project(self.car.state.x, self.car.state.y);
+        // The previous station keeps the car on its layer at a bridge crossing.
+        let before = self
+            .track
+            .project_near(self.car.state.x, self.car.state.y, self.prev_s);
         let before_on_track = self.track.is_on_track(before.s, before.d);
         self.car.grip_scale = if before_on_track { 1.0 } else { OFF_TRACK_GRIP };
 
@@ -248,7 +251,9 @@ impl<T: TrackModel> DriveSim<T> {
         self.car
             .step(&controls, &params.assists, dt, self.config.substeps);
 
-        let after = self.track.project(self.car.state.x, self.car.state.y);
+        let after = self
+            .track
+            .project_near(self.car.state.x, self.car.state.y, self.prev_s);
         self.tick += 1;
 
         if !reset_this_tick

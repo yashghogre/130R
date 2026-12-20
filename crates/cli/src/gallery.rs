@@ -1,6 +1,7 @@
 //! Screenshot gallery: renders scripted 3D scenes offscreen to PNG files with
 //! no terminal and no GPU window, so the player and the agent can review the
-//! real 3D graphics and catch visual regressions.
+//! real 3D graphics and catch visual regressions. Every shipped circuit has its
+//! own scene list: each camera, signature corners and the Suzuka overpass.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -89,6 +90,7 @@ fn scenes() -> Vec<Scene<'static>> {
     use TrackId::Buddh;
     use TrackId::Cota;
     use TrackId::Monza;
+    use TrackId::Suzuka;
     vec![
         Scene::new(
             Monza,
@@ -131,24 +133,89 @@ fn scenes() -> Vec<Scene<'static>> {
         Scene::new(Monza, "10-monza-heavy-rain-chase.png", 300.0, -1.6, Chase)
             .wet()
             .speed(182.0),
+        // Suzuka: all three cameras on the main straight, the Esses, Degner,
+        // the hairpin, Spoon, the back straight, both sides of the overpass,
+        // 130R, the chicane, a grid and heavy rain.
+        Scene::new(
+            Suzuka,
+            "11-suzuka-main-straight-chase.png",
+            250.0,
+            -1.6,
+            Chase,
+        )
+        .straight()
+        .speed(300.0),
+        Scene::new(
+            Suzuka,
+            "12-suzuka-main-straight-tcam.png",
+            250.0,
+            -1.6,
+            Tcam,
+        )
+        .straight()
+        .speed(300.0),
+        Scene::new(
+            Suzuka,
+            "13-suzuka-main-straight-cockpit.png",
+            250.0,
+            -1.6,
+            Cockpit,
+        )
+        .straight()
+        .speed(300.0),
+        Scene::new(Suzuka, "14-suzuka-s-curves-chase.png", 1395.0, 0.5, Chase).speed(160.0),
+        Scene::new(Suzuka, "15-suzuka-degner-chase.png", 2335.0, 1.2, Chase).speed(95.0),
+        Scene::new(Suzuka, "16-suzuka-hairpin-chase.png", 2950.0, -0.8, Chase).speed(85.0),
+        Scene::new(Suzuka, "17-suzuka-spoon-chase.png", 4005.0, -1.2, Chase).speed(115.0),
+        Scene::new(
+            Suzuka,
+            "18-suzuka-back-straight-chase.png",
+            4560.0,
+            -1.2,
+            Chase,
+        )
+        .straight()
+        .speed(310.0),
+        Scene::new(
+            Suzuka,
+            "19-suzuka-overpass-upper-chase.png",
+            4976.0,
+            -1.2,
+            Chase,
+        )
+        .speed(250.0),
+        Scene::new(
+            Suzuka,
+            "20-suzuka-overpass-under-chase.png",
+            2565.0,
+            0.0,
+            Chase,
+        )
+        .speed(110.0),
+        Scene::new(Suzuka, "21-suzuka-130r-chase.png", 5002.0, -1.0, Chase).speed(255.0),
+        Scene::new(Suzuka, "22-suzuka-chicane-chase.png", 5425.0, 0.3, Chase).speed(90.0),
+        Scene::new(Suzuka, "23-suzuka-grid-pack-chase.png", 0.0, 0.0, Chase).grid(11),
+        Scene::new(Suzuka, "24-suzuka-heavy-rain-chase.png", 250.0, -1.6, Chase)
+            .wet()
+            .speed(210.0),
         // Buddh: all three cameras on the start/finish straight, the long
         // T3-T4 back straight, the Turn 4 braking zone, the banked Turn 10-12
         // complex, the final Turn 16 and a full grid under the gantry.
         Scene::new(
             Buddh,
-            "11-buddh-main-straight-chase.png",
+            "25-buddh-main-straight-chase.png",
             120.0,
             -1.6,
             Chase,
         )
         .straight()
         .speed(250.0),
-        Scene::new(Buddh, "12-buddh-main-straight-tcam.png", 120.0, -1.6, Tcam)
+        Scene::new(Buddh, "26-buddh-main-straight-tcam.png", 120.0, -1.6, Tcam)
             .straight()
             .speed(250.0),
         Scene::new(
             Buddh,
-            "13-buddh-main-straight-cockpit.png",
+            "27-buddh-main-straight-cockpit.png",
             120.0,
             -1.6,
             Cockpit,
@@ -157,52 +224,52 @@ fn scenes() -> Vec<Scene<'static>> {
         .speed(250.0),
         Scene::new(
             Buddh,
-            "14-buddh-back-straight-chase.png",
+            "28-buddh-back-straight-chase.png",
             1400.0,
             0.0,
             Chase,
         )
         .straight()
         .speed(330.0),
-        Scene::new(Buddh, "15-buddh-turn-4-chase.png", 1850.0, 1.6, Chase).speed(120.0),
+        Scene::new(Buddh, "29-buddh-turn-4-chase.png", 1850.0, 1.6, Chase).speed(120.0),
         Scene::new(
             Buddh,
-            "16-buddh-banked-curves-chase.png",
+            "30-buddh-banked-curves-chase.png",
             3320.0,
             -1.5,
             Chase,
         )
         .speed(190.0),
-        Scene::new(Buddh, "17-buddh-banked-curves-tcam.png", 3450.0, 0.5, Tcam).speed(200.0),
-        Scene::new(Buddh, "18-buddh-turn-16-chase.png", 4660.0, -1.8, Chase).speed(100.0),
-        Scene::new(Buddh, "19-buddh-pack-grid-chase.png", 0.0, 0.0, Chase).grid(11),
+        Scene::new(Buddh, "31-buddh-banked-curves-tcam.png", 3450.0, 0.5, Tcam).speed(200.0),
+        Scene::new(Buddh, "32-buddh-turn-16-chase.png", 4660.0, -1.8, Chase).speed(100.0),
+        Scene::new(Buddh, "33-buddh-pack-grid-chase.png", 0.0, 0.0, Chase).grid(11),
         // COTA: all three cameras on the main straight, the Turn 1 hill,
         // the Esses, the T11-T12 back straight, the stadium section and the
         // final Turn 20.
-        Scene::new(Cota, "20-cota-main-straight-chase.png", 140.0, -1.6, Chase).speed(220.0),
-        Scene::new(Cota, "21-cota-main-straight-tcam.png", 140.0, -1.6, Tcam).speed(220.0),
+        Scene::new(Cota, "34-cota-main-straight-chase.png", 140.0, -1.6, Chase).speed(220.0),
+        Scene::new(Cota, "35-cota-main-straight-tcam.png", 140.0, -1.6, Tcam).speed(220.0),
         Scene::new(
             Cota,
-            "22-cota-main-straight-cockpit.png",
+            "36-cota-main-straight-cockpit.png",
             140.0,
             -1.6,
             Cockpit,
         )
         .speed(220.0),
-        Scene::new(Cota, "23-cota-turn-1-hill-chase.png", 305.0, 2.0, Chase).speed(96.0),
-        Scene::new(Cota, "24-cota-esses-chase.png", 1130.0, 1.5, Chase).speed(150.0),
-        Scene::new(Cota, "25-cota-back-straight-chase.png", 2700.0, -1.2, Chase)
+        Scene::new(Cota, "37-cota-turn-1-hill-chase.png", 305.0, 2.0, Chase).speed(96.0),
+        Scene::new(Cota, "38-cota-esses-chase.png", 1130.0, 1.5, Chase).speed(150.0),
+        Scene::new(Cota, "39-cota-back-straight-chase.png", 2700.0, -1.2, Chase)
             .straight()
             .speed(318.0),
         Scene::new(
             Cota,
-            "26-cota-stadium-section-chase.png",
+            "40-cota-stadium-section-chase.png",
             4035.0,
             -1.0,
             Chase,
         )
         .speed(148.0),
-        Scene::new(Cota, "27-cota-turn-20-chase.png", 5018.0, 1.0, Chase).speed(104.0),
+        Scene::new(Cota, "41-cota-turn-20-chase.png", 5018.0, 1.0, Chase).speed(104.0),
     ]
 }
 
@@ -275,7 +342,8 @@ fn close_up_camera(pose: &CarPose, aspect: f32) -> CameraPose {
     CameraPose::look_at(eye, target, 36.0f32.to_radians(), aspect)
 }
 
-/// Renders every gallery scene into `out_dir` at `width`×`height`.
+/// Renders every gallery scene for every shipped circuit into `out_dir` at
+/// `width`×`height`.
 pub fn render_gallery(out_dir: &Path, width: u32, height: u32) -> Result<Vec<PathBuf>, String> {
     let car_mesh = CarMesh::build();
     fs::create_dir_all(out_dir).map_err(|err| {
@@ -488,5 +556,85 @@ mod tests {
         // Compile-time guard: the function exists and returns a Result.
         let _ = render_gallery
             as fn(&std::path::Path, u32, u32) -> Result<Vec<std::path::PathBuf>, String>;
+    }
+
+    #[test]
+    fn gallery_scenes_cover_every_circuit_each_camera_and_signature_views() {
+        let all = scenes();
+        let monza: Vec<&str> = all
+            .iter()
+            .filter(|scene| scene.track == TrackId::Monza)
+            .map(|scene| scene.file)
+            .collect();
+        assert_eq!(monza.len(), 10);
+        for camera in [Camera::Chase, Camera::Tcam, Camera::Cockpit] {
+            assert!(
+                all.iter()
+                    .any(|scene| scene.track == TrackId::Monza && scene.camera == camera),
+                "Monza gallery is missing a {camera:?} scene"
+            );
+        }
+
+        let suzuka = all
+            .iter()
+            .filter(|scene| scene.track == TrackId::Suzuka)
+            .collect::<Vec<_>>();
+        assert!(suzuka.len() >= 10);
+        for camera in [Camera::Chase, Camera::Tcam, Camera::Cockpit] {
+            assert!(
+                suzuka.iter().any(|scene| scene.camera == camera),
+                "Suzuka gallery is missing a {camera:?} scene"
+            );
+        }
+        for needle in [
+            "s-curves",
+            "degner",
+            "hairpin",
+            "spoon",
+            "overpass-upper",
+            "overpass-under",
+            "130r",
+            "chicane",
+            "grid",
+            "heavy-rain",
+        ] {
+            assert!(
+                suzuka.iter().any(|scene| scene.file.contains(needle)),
+                "Suzuka gallery is missing a {needle} scene"
+            );
+        }
+        assert!(
+            suzuka
+                .iter()
+                .all(|scene| scene.file.contains("suzuka") && scene.file.ends_with(".png")),
+            "Suzuka scene files should be named suzuka-*.png"
+        );
+
+        // Every gallery filename is numbered sequentially in scene order.
+        let mut sorted: Vec<&&str> = all.iter().map(|scene| &scene.file).collect();
+        sorted.sort_unstable();
+        for (index, file) in sorted.iter().enumerate() {
+            let expected = format!("{:02}-", index + 1);
+            assert!(
+                file.starts_with(&expected),
+                "gallery file {file} should start with {expected}"
+            );
+        }
+
+        // The Suzuka poses used by the signature scenes sit on the track.
+        let track = load_track(TrackId::Suzuka).expect("Suzuka pack");
+        for scene in &suzuka {
+            let pose = pose_on_track(&track, scene.s_m, scene.lateral_m);
+            let frame = track.frame(scene.s_m);
+            let x = frame.x + frame.left_x * scene.lateral_m;
+            let z = frame.z + frame.left_z * scene.lateral_m;
+            assert!((pose.position.x - x as f32).abs() < 1e-2);
+            assert!((pose.position.z - z as f32).abs() < 1e-2);
+            assert!(
+                pose.position.y > 10.0,
+                "{} sits below the terrain",
+                scene.file
+            );
+        }
     }
 }

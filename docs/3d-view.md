@@ -1,9 +1,9 @@
 # 3D view: renderer, Kitty presenter, circuit scenes, cameras and doctor
 
 The 3D view streams GPU-rendered frames of the selected circuit (Monza,
-Buddh or COTA from the Time Trial circuit picker) into Ghostty 1.4+ or kitty.
-The same code runs everywhere else in **Textmode**. Both paths drive the same
-fixed 500 Hz simulation and produce the same session input log. Decision
+Buddh, COTA or Suzuka from the Time Trial circuit picker) into Ghostty 1.4+ or
+kitty. The same code runs everywhere else in **Textmode**. Both paths drive the
+same fixed 500 Hz simulation and produce the same session input log. Decision
 record: [ADR 0001](adr/0001-kitty-graphics-3d-primary.md); transport and
 resolution evidence: [Spike 1](spikes/spike-01-frame-pipeline.md).
 
@@ -85,20 +85,32 @@ session starts (inside the menu's raw-mode terminal guard):
   checkered start/finish band, sector lines, grid marks, red/white kerbs,
   run-off (asphalt, gravel, grass), pit wall, concrete walls, guardrails and
   tyre barriers with sponsor bands, pit lane ribbon with edge lines and 20
-  painted pit boxes, start gantry with five red lamps, grandstands (stepped
-  tiers, spectator blocks, cantilever roof), pit building with 20 garage bays
-  facing the pit lane, tree clusters, park trees scattered past the local
-  barriers, marshal posts with flags, big screens, towers (the COTA
-  observation tower), fictional trackside boards and a 96×96-cell terrain
-  skirt with rolling hills and distant ridges. The layout, counts and
-  elevation come from the loaded pack: Monza's pack has 8 grandstands, 2 big
-  screens and 25 scenery anchors, Buddh's has 14 grandstands, 4 big screens
-  and 37 anchors with its Turn 10–12 corners carrying `bank_deg`, and COTA's
-  has 8 grandstands, 2 big screens, 27 anchors, a 40 m elevation range and an
-  observation tower. Banked corners tilt the road, kerbs, run-off and
-  barriers, and terrain corners near the track are dropped to the lowest road
-  within one grid cell, so the skirt follows COTA's elevation change and
-  never covers the road at the Turn 1 crest or the hairpins.
+  painted pit boxes, start gantry with five red lamps, bridges (a raised deck
+  with girders, concrete parapets, a coloured accent band, an underside slab
+  and piers reaching the ground below — the Suzuka figure-of-eight overpass
+  where the back straight crosses about 7.5 m above the Degner–hairpin
+  section), grandstands (stepped tiers, spectator blocks, cantilever roof),
+  pit building with 20 garage bays facing the pit lane, tree clusters, park
+  trees scattered past the local barriers, marshal posts with flags, big
+  screens, towers (the COTA observation tower), fictional trackside boards
+  and a 96×96-cell terrain skirt with rolling hills and distant ridges. The
+  layout, counts and elevation come from the loaded pack: Monza's pack has 8
+  grandstands, 2 big screens and 25 scenery anchors, Suzuka's has the bridge
+  deck, Buddh's has 14 grandstands, 4 big screens and 37 anchors with its
+  Turn 10–12 corners carrying `bank_deg`, and COTA's has 8 grandstands, 2 big
+  screens, 27 anchors, a 40 m elevation range and an observation tower.
+  Banked corners tilt the road, kerbs, run-off and barriers, and terrain
+  corners near the track are dropped to the lowest road within one grid cell,
+  so the skirt follows COTA's elevation change and never covers the road at
+  the Turn 1 crest or the hairpins. Around a bridge the terrain follows the
+  road passing underneath and drops beside the approach embankment so the
+  underpass stays clear.
+- **Scene orientation**: track data uses x east, z north, y up, which with y
+  up is a left-handed compass frame (left of travel is `(-tangent_z,
+  tangent_x)`). The game camera builds its screen right as `up × forward` so
+  circuits appear in their true orientation (a right-hand corner turns right
+  on screen); the shadow-map light view keeps the ordinary right-handed
+  `Mat4::look_at`.
 - **Shading** (`render/mod.rs` WGSL): sky gradient with sun glow and cloud
   bands, directional sunlight + hemispheric ambient, 3×3 PCF shadow map,
   a specular/fresnel highlight on car paint, distance fog, and wet mode
@@ -138,17 +150,22 @@ cargo run --release -p cli -- gallery --out docs/screenshots/3d-view
 # optional: --width 960 --height 540 (default 960×540)
 ```
 
-Writes 27 scripted 960×540 PNG frames with no terminal:
+Writes 41 scripted 960×540 PNG frames with no terminal, one set per shipped
+circuit:
 
 - **Monza** (files 01–10): main straight (Chase, T-cam, Cockpit), Variante del
   Rettifilo, Curva Grande in Straight Mode, Parabolica, car close-up in Corner
   and Straight Mode, a 20-car grid pack with the player's car marked, and a
   Heavy rain variant.
-- **Buddh** (files 11–19): main straight (Chase, T-cam, Cockpit), the long
+- **Suzuka** (files 11–24): main straight (Chase, T-cam, Cockpit), S Curves,
+  Degner, Hairpin, Spoon, the back straight in Straight Mode, the overpass
+  from the upper deck and from the lower road underneath, 130R, the Casio
+  Triangle chicane, a 20-car grid pack and a Heavy rain variant.
+- **Buddh** (files 25–33): main straight (Chase, T-cam, Cockpit), the long
   T3–T4 back straight in Straight Mode, Turn 4 at the end of the back straight,
   the banked Turn 10–12 complex (Chase and T-cam), the final Turn 16 and a
   20-car grid pack.
-- **COTA** (files 20–27): main straight climb (Chase, T-cam, Cockpit), the
+- **COTA** (files 34–41): main straight climb (Chase, T-cam, Cockpit), the
   Turn 1 hill, the Esses, the T11–12 back straight in Straight Mode, the
   stadium section with the observation tower, and Turn 20.
 
@@ -211,10 +228,11 @@ is frames presented ÷ wall seconds.
   end to end; only the framing has unit tests. They are best effort.
 - Linux/Vulkan and Windows were not run. Windows starts on Textmode because
   local-media and probe code paths are Unix-gated.
-- Heavy rain, the 20-car pack in motion, and the other circuits are
+- Heavy rain, the 20-car pack in motion, and the remaining circuits are
   represented only in the gallery/offscreen renders. Live sessions (Textmode
-  and 3D view) cover the Monza and Buddh Dry Time Trials, and Textmode also
-  covers COTA; the frame measurements above were taken on Monza only.
+  and 3D view) cover the Monza, Buddh, COTA and Suzuka Dry Time Trials, and
+  Textmode also covers the Suzuka overpass marker; the frame measurements
+  above were taken on Monza only.
 
 ## Diagnostic environment variables
 

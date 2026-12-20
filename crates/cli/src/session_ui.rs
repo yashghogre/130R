@@ -1,6 +1,6 @@
-//! Textmode session view: the main-menu Time Trial session on Monza with the
-//! fixed 500 Hz simulation behind an accumulator, interpolated rendering, HUD,
-//! pause and quit confirmation.
+//! Textmode session view: the main-menu Time Trial session on a chosen shipped
+//! circuit with the fixed 500 Hz simulation behind an accumulator, interpolated
+//! rendering, HUD, pause and quit confirmation.
 
 use std::env;
 use std::fmt::Write as _;
@@ -92,9 +92,9 @@ pub fn load_track(track_id: TrackId) -> Result<TrackGeometry, String> {
 }
 
 fn circuit_title(track: &TrackGeometry) -> String {
-    let circuit = track.pack().circuit.as_str();
-    match circuit {
+    match track.pack().circuit.as_str() {
         "monza" => "Monza".to_string(),
+        "suzuka" => "Suzuka".to_string(),
         "buddh" => "Buddh".to_string(),
         "cota" => "COTA".to_string(),
         other => {

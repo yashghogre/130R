@@ -1,17 +1,19 @@
 //! Developer-only authoring tool for production track packs.
 //!
 //! It reads a reviewed OpenStreetMap draft (`data/tracks/drafts/<circuit>.json`)
-//! and writes `data/tracks/<circuit>.json` from the draft centreline plus the
-//! curated metadata in the circuit module (`monza.rs`, `buddh.rs` or
-//! `cota.rs`). The generated pack is validated with the public library
-//! validator before it is written. `--circuit` selects the preset: `monza`
-//! (default), `buddh` or `cota`.
+//! and writes the production pack (`data/tracks/<circuit>.json`) from the draft
+//! centreline plus the curated metadata in the circuit module (`monza.rs`,
+//! `suzuka.rs`, `buddh.rs` or `cota.rs`). The generated pack is validated with
+//! the public library validator before it is written. `--circuit` selects one
+//! preset: `monza`, `suzuka`, `buddh` or `cota`; without it all four are built.
 
 mod buddh;
 mod common;
 mod cota;
 mod monza;
+mod pack;
 mod racing_line;
+mod suzuka;
 
 use std::fs;
 use std::path::Path;
@@ -28,6 +30,11 @@ const CIRCUITS: &[(&str, &str, &str)] = &[
         "data/tracks/monza.json",
     ),
     (
+        "suzuka",
+        "data/tracks/drafts/suzuka.json",
+        "data/tracks/suzuka.json",
+    ),
+    (
         "buddh",
         "data/tracks/drafts/buddh.json",
         "data/tracks/buddh.json",
@@ -38,6 +45,9 @@ const CIRCUITS: &[(&str, &str, &str)] = &[
         "data/tracks/cota.json",
     ),
 ];
+
+const USAGE: &str =
+    "usage: track-author [--circuit monza|suzuka|buddh|cota] [--draft <path>] [--out <path>]";
 
 #[derive(Debug, Deserialize)]
 pub struct Draft {
@@ -97,7 +107,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<String, String> {
-    let mut circuit = "monza".to_string();
+    let mut circuit: Option<String> = None;
     let mut draft_override: Option<PathBuf> = None;
     let mut out_override: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
@@ -106,13 +116,11 @@ fn run() -> Result<String, String> {
             "--circuit" => {
                 let value = args
                     .next()
-                    .ok_or_else(|| "--circuit needs monza, buddh or cota".to_string())?;
+                    .ok_or_else(|| format!("--circuit needs a circuit; {USAGE}"))?;
                 if !CIRCUITS.iter().any(|&(key, _, _)| key == value) {
-                    return Err(format!(
-                        "unknown circuit `{value}`; expected monza, buddh or cota"
-                    ));
+                    return Err(format!("unknown circuit `{value}`; {USAGE}"));
                 }
-                circuit = value;
+                circuit = Some(value);
             }
             "--draft" => {
                 let value = args
@@ -127,17 +135,33 @@ fn run() -> Result<String, String> {
                 out_override = Some(PathBuf::from(value));
             }
             other => {
-                return Err(format!(
-                    "unknown argument `{other}`; usage: track-author [--circuit monza|buddh|cota] [--draft <path>] [--out <path>]"
-                ));
+                return Err(format!("unknown argument `{other}`; {USAGE}"));
             }
         }
     }
+    if let Some(circuit) = circuit {
+        return build_circuit(&circuit, draft_override, out_override);
+    }
+    if draft_override.is_some() || out_override.is_some() {
+        return Err(format!("--draft and --out require --circuit; {USAGE}"));
+    }
+    let mut summaries = Vec::with_capacity(CIRCUITS.len());
+    for &(key, _, _) in CIRCUITS {
+        summaries.push(build_circuit(key, None, None)?);
+    }
+    Ok(summaries.join("\n"))
+}
+
+fn build_circuit(
+    circuit: &str,
+    draft_override: Option<PathBuf>,
+    out_override: Option<PathBuf>,
+) -> Result<String, String> {
     let (_, default_draft, default_out) = CIRCUITS
         .iter()
         .find(|&&(key, _, _)| key == circuit)
         .copied()
-        .expect("circuit was checked against CIRCUITS");
+        .ok_or_else(|| format!("unknown circuit `{circuit}`; {USAGE}"))?;
     let draft_path = draft_override.unwrap_or_else(|| PathBuf::from(default_draft));
     let out_path = out_override.unwrap_or_else(|| PathBuf::from(default_out));
     let draft_text = fs::read_to_string(&draft_path)
@@ -151,8 +175,9 @@ fn run() -> Result<String, String> {
             draft.circuit
         ));
     }
-    let pack = match circuit.as_str() {
+    let pack = match circuit {
         "monza" => monza::build(&draft),
+        "suzuka" => suzuka::build(&draft),
         "buddh" => buddh::build(&draft),
         "cota" => cota::build(&draft),
         other => return Err(format!("unknown circuit `{other}`")),
