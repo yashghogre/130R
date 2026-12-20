@@ -844,7 +844,11 @@ impl DriverInput {
         self.steer_angle = self.steer * lock;
 
         // Pedals: full key beats half key; ramps differ for press and release.
-        let throttle_target = if actions.throttle() {
+        // In Beginner the automatic box's reverse gear turns held brake into
+        // reverse drive, so S backs the car up once reverse is selected.
+        let reverse_drive =
+            params.auto_gearbox && car.state.gear < 0 && actions.brake() && !actions.throttle();
+        let throttle_target = if reverse_drive || actions.throttle() {
             1.0
         } else if actions.half_throttle() {
             params.half_pedal_level
@@ -862,7 +866,9 @@ impl DriverInput {
             self.throttle = (self.throttle - throttle_rate * dt).max(throttle_target);
         }
 
-        let brake_target = if actions.brake() {
+        let brake_target = if reverse_drive {
+            0.0
+        } else if actions.brake() {
             1.0
         } else if actions.half_brake() {
             params.half_pedal_level
@@ -888,6 +894,8 @@ impl DriverInput {
             let gear = car.state.gear;
             let rpm = car.current_rpm();
             let idle = car.state.shift_timer <= 0.0;
+            // Only W (throttle) leaves reverse or neutral: in Beginner S drives
+            // reverse through the pedal targets above and must never upshift.
             let leave_low = idle && gear <= 0 && actions.throttle();
             let up = leave_low || (idle && (1..8).contains(&gear) && rpm > params.auto_up_rpm);
             let down = idle

@@ -11,7 +11,7 @@ use engine::car::{
 };
 use engine::input::{Action, ActionState, Bindings, Key, Layout};
 use engine::session::{Session, SessionSnapshot};
-use engine::sim::{DriveSim, SimConfig};
+use engine::sim::{DriveSim, DriveSnapshot, SimConfig};
 use engine::track::{TrackGeometry, TrackPack};
 use engine::{Preset, SteeringCalibration};
 
@@ -1077,5 +1077,397 @@ fn advanced_keeps_every_assist_off_and_requires_the_overtake_toggle() {
     assert!(
         session.snapshot().overtake_active,
         "the Advanced Overtake toggle activates the unlocked mode"
+    );
+}
+
+/// Forward displacement from `start`, metres; negative means the car moved backward.
+fn forward_displacement(snapshot: &DriveSnapshot, start: &DriveSnapshot) -> f64 {
+    (snapshot.x - start.x) * start.yaw.cos() + (snapshot.y - start.y) * start.yaw.sin()
+}
+
+/// Holds brake from rest until reverse engages; returns the tick count.
+fn tick_until_reverse(drive: &mut DriveSim, brake: ActionState) -> u64 {
+    for tick in 1..=500u64 {
+        drive.tick(brake);
+        if drive.snapshot().gear == -1 {
+            return tick;
+        }
+    }
+    panic!("holding brake at rest never selected reverse within 500 ticks");
+}
+
+#[test]
+fn beginner_holding_s_at_rest_selects_reverse_and_drives_backward() {
+    let brake = ActionState::default().with(ActionState::BRAKE, true);
+    let mut drive = sim(Preset::Beginner);
+    let start = drive.snapshot();
+
+    // S brakes to a standstill; the existing 0.35 s reverse-hold rule then
+    // selects gear -1 while the car stays at rest.
+    let mut reverse_tick = 0u64;
+    for tick in 1..=500u64 {
+        drive.tick(brake);
+        let snapshot = drive.snapshot();
+        if snapshot.gear == -1 {
+            reverse_tick = tick;
+            break;
+        }
+        assert_eq!(
+            snapshot.gear, 1,
+            "Beginner stays in first while braking at rest"
+        );
+        assert_eq!(
+            snapshot.throttle, 0.0,
+            "brake alone never raises throttle before reverse"
+        );
+        assert!(
+            snapshot.speed_kmh.abs() < 1e-9,
+            "braking at rest must not move the car"
+        );
+    }
+    assert!(
+        (210..=230).contains(&reverse_tick),
+        "measured: 0.35 s hold plus the brake ramp selects reverse at tick 219, got {reverse_tick}"
+    );
+    assert_eq!(
+        drive.snapshot().speed_kmh,
+        0.0,
+        "the car is at rest when reverse engages"
+    );
+    assert_eq!(
+        forward_displacement(&drive.snapshot(), &start).abs(),
+        0.0,
+        "the car must not roll before reverse engages"
+    );
+
+    // While S stays held, the pedal mapping drives reverse: throttle rises on
+    // the 0.25 s Beginner ramp and brake falls on the 0.12 s fall ramp, and
+    // the automatic gearbox stays in gear -1.
+    let mut peak_forward = 0.0f64;
+    for tick in 1..=500u64 {
+        drive.tick(brake);
+        let snapshot = drive.snapshot();
+        assert_eq!(snapshot.gear, -1, "S never leaves reverse at +{tick} ticks");
+        peak_forward = peak_forward.max(forward_displacement(&snapshot, &start));
+        if tick == 30 {
+            assert!(
+                (snapshot.throttle - 0.24).abs() < 1e-9,
+                "throttle at +30 ticks: {}",
+                snapshot.throttle
+            );
+            assert!(
+                (snapshot.brake - 0.5).abs() < 1e-9,
+                "brake at +30 ticks: {}",
+                snapshot.brake
+            );
+        }
+        if tick == 125 {
+            assert!((snapshot.throttle - 1.0).abs() < 1e-9);
+            assert!(snapshot.brake.abs() < 1e-9);
+        }
+    }
+    let end = drive.snapshot();
+    assert_eq!(end.gear, -1, "holding S keeps reverse gear");
+    assert!(
+        (end.throttle - 1.0).abs() < 1e-9,
+        "held S fills the throttle pedal in reverse"
+    );
+    assert!(
+        end.brake.abs() < 1e-9,
+        "held S leaves the brake pedal empty in reverse"
+    );
+    assert!(
+        peak_forward <= 1e-9,
+        "reverse drive must never move the car forward, peak {peak_forward} m"
+    );
+    let backward = -forward_displacement(&end, &start);
+    assert!(
+        end.speed_kmh > 15.0,
+        "holding S for 1 s after reverse accelerates backward, speed {:.2} km/h",
+        end.speed_kmh
+    );
+    assert!(
+        backward > 1.5,
+        "holding S for 1 s after reverse covers measured 2.116 m backward, got {backward:.3} m"
+    );
+}
+
+#[test]
+fn beginner_releasing_s_ends_reverse_drive_and_car_coasts() {
+    let brake = ActionState::default().with(ActionState::BRAKE, true);
+    let mut drive = sim(Preset::Beginner);
+    let _ = tick_until_reverse(&mut drive, brake);
+    for _ in 0..500 {
+        drive.tick(brake);
+    }
+    let release = drive.snapshot();
+    assert_eq!(release.gear, -1);
+    assert!(
+        release.speed_kmh > 15.0,
+        "the car is reversing before S is released"
+    );
+
+    // Releasing S ramps the throttle down over 0.15 s; the car then coasts in
+    // reverse, slows toward rest and never creeps forward.
+    let mut peak_forward = 0.0f64;
+    for tick in 1..=3000u64 {
+        drive.tick(ActionState::default());
+        let snapshot = drive.snapshot();
+        peak_forward = peak_forward.max(forward_displacement(&snapshot, &release));
+        assert_eq!(
+            snapshot.gear, -1,
+            "coasting keeps reverse gear at tick {tick}"
+        );
+        assert!(
+            snapshot.brake.abs() < 1e-9,
+            "brake stays released at tick {tick}"
+        );
+        if tick == 75 {
+            assert!(
+                snapshot.throttle.abs() < 1e-9,
+                "throttle falls to zero in 0.15 s"
+            );
+        }
+        if tick == 500 {
+            assert!(snapshot.throttle.abs() < 1e-9);
+            assert!(
+                snapshot.speed_kmh < release.speed_kmh,
+                "coasting slows the car: {:.2} km/h at release, {:.2} km/h after 1 s",
+                release.speed_kmh,
+                snapshot.speed_kmh
+            );
+        }
+        if tick == 2500 {
+            assert!(
+                snapshot.speed_kmh < 1.0,
+                "coasts near rest by 5 s, speed {:.3} km/h",
+                snapshot.speed_kmh
+            );
+        }
+    }
+    let end = drive.snapshot();
+    assert!(
+        peak_forward <= 1e-9,
+        "coasting in reverse must never creep forward, peak {peak_forward} m"
+    );
+    assert!(
+        end.speed_kmh < 1e-6,
+        "the car comes to rest in reverse, speed {:.4} km/h",
+        end.speed_kmh
+    );
+    assert!(
+        forward_displacement(&end, &release) < -10.0,
+        "measured 13.63 m of backward coasting before rest, got {:.2} m",
+        -forward_displacement(&end, &release)
+    );
+}
+
+#[test]
+fn beginner_w_leaves_reverse_and_beats_s_when_both_held() {
+    let brake = ActionState::default().with(ActionState::BRAKE, true);
+    let throttle = ActionState::default().with(ActionState::THROTTLE, true);
+    let both = throttle.with(ActionState::BRAKE, true);
+
+    // W from reverse shifts -1 -> 0 -> 1 in two ticks and drives forward; it
+    // never uses the reverse drive.
+    let mut drive = sim(Preset::Beginner);
+    let start = drive.snapshot();
+    for _ in 0..300 {
+        drive.tick(brake);
+    }
+    let at_w = drive.snapshot();
+    assert_eq!(at_w.gear, -1, "reverse is engaged before W is pressed");
+    drive.tick(throttle);
+    assert_eq!(
+        drive.snapshot().gear,
+        0,
+        "first W tick shifts reverse to neutral"
+    );
+    drive.tick(throttle);
+    assert_eq!(
+        drive.snapshot().gear,
+        1,
+        "second W tick shifts neutral to first"
+    );
+    for _ in 2..500 {
+        drive.tick(throttle);
+    }
+    let end = drive.snapshot();
+    assert_eq!(end.gear, 1, "W leaves reverse for first gear");
+    assert!(
+        end.speed_kmh > 25.0,
+        "W drives forward after reverse, speed {:.2} km/h",
+        end.speed_kmh
+    );
+    assert!(
+        forward_displacement(&end, &at_w) > 3.0,
+        "measured 3.71 m forward in 1 s of W after reverse, got {:.3} m",
+        forward_displacement(&end, &at_w)
+    );
+    assert!(
+        forward_displacement(&end, &start) > 3.0,
+        "the car ends ahead of its starting point, got {:.3} m",
+        forward_displacement(&end, &start)
+    );
+
+    // W from rest never drives the car backward.
+    let mut fresh = sim(Preset::Beginner);
+    let fresh_start = fresh.snapshot();
+    let mut min_forward = f64::INFINITY;
+    for _ in 0..500 {
+        fresh.tick(throttle);
+        min_forward = min_forward.min(forward_displacement(&fresh.snapshot(), &fresh_start));
+    }
+    let fresh_end = fresh.snapshot();
+    assert_eq!(fresh_end.gear, 1);
+    assert!(
+        min_forward > -1e-5,
+        "W from rest must never move backward, min {min_forward} m"
+    );
+    assert!(
+        fresh_end.speed_kmh > 25.0,
+        "measured 27.57 km/h after 1 s of W, got {:.2}",
+        fresh_end.speed_kmh
+    );
+    assert!(
+        forward_displacement(&fresh_end, &fresh_start) > 2.5,
+        "measured 2.957 m forward after 1 s of W, got {:.3} m",
+        forward_displacement(&fresh_end, &fresh_start)
+    );
+
+    // W and S together from reverse: W wins the gearbox in two ticks and S
+    // brakes the rolling car to rest instead of continuing backward.
+    let mut drive = sim(Preset::Beginner);
+    for _ in 0..720 {
+        drive.tick(brake);
+    }
+    let at_both = drive.snapshot();
+    assert_eq!(at_both.gear, -1);
+    assert!(
+        at_both.speed_kmh > 15.0,
+        "car is reversing before W+S, speed {:.2}",
+        at_both.speed_kmh
+    );
+    drive.tick(both);
+    assert_eq!(
+        drive.snapshot().gear,
+        0,
+        "W wins the first tick in reverse: neutral"
+    );
+    drive.tick(both);
+    assert_eq!(
+        drive.snapshot().gear,
+        1,
+        "W wins the second tick: first gear"
+    );
+    let mut most_backward = 0.0f64;
+    let mut position_at_500 = 0.0;
+    for tick in 3..=1000u64 {
+        drive.tick(both);
+        let snapshot = drive.snapshot();
+        assert_eq!(snapshot.gear, 1, "W+S holds first gear at tick {tick}");
+        let forward = forward_displacement(&snapshot, &at_both);
+        most_backward = most_backward.max(-forward);
+        if tick == 500 {
+            position_at_500 = forward;
+        }
+    }
+    let end = drive.snapshot();
+    assert_eq!(end.gear, 1, "holding W+S keeps first gear");
+    assert!(
+        end.speed_kmh < 0.05,
+        "S brakes the car to rest with W+S held, speed {:.3} km/h",
+        end.speed_kmh
+    );
+    assert!((end.throttle - 1.0).abs() < 1e-9 && (end.brake - 1.0).abs() < 1e-9);
+    let end_forward = forward_displacement(&end, &at_both);
+    assert!(
+        (end_forward - position_at_500).abs() < 1e-3,
+        "W+S holds the car at rest, moved {:.4} m",
+        end_forward - position_at_500
+    );
+    assert!(
+        most_backward < 1.0,
+        "S stops the rolling car within measured 0.80 m, rolled {most_backward:.3} m backward"
+    );
+
+    // W+S from rest stays in first gear at rest.
+    let mut drive = sim(Preset::Beginner);
+    let start = drive.snapshot();
+    for tick in 1..=500u64 {
+        drive.tick(both);
+        let snapshot = drive.snapshot();
+        assert_eq!(
+            snapshot.gear, 1,
+            "W+S at rest stays in first at tick {tick}"
+        );
+        assert!(
+            forward_displacement(&snapshot, &start).abs() < 1e-6,
+            "W+S at rest must not move the car"
+        );
+    }
+    assert!(drive.snapshot().speed_kmh.abs() < 1e-6);
+}
+
+#[test]
+fn advanced_reverse_stays_brake_and_w_is_the_reverse_throttle() {
+    let brake = ActionState::default().with(ActionState::BRAKE, true);
+    let throttle = ActionState::default().with(ActionState::THROTTLE, true);
+    let mut drive = sim(Preset::Advanced);
+    let start = drive.snapshot();
+    let reverse_tick = tick_until_reverse(&mut drive, brake);
+    assert!(
+        (180..=210).contains(&reverse_tick),
+        "measured Advanced reverse at tick 194, got {reverse_tick}"
+    );
+
+    // S stays the brake in Advanced reverse: holding it after reverse engages
+    // never drives the car backward.
+    for _ in 0..500 {
+        drive.tick(brake);
+        let snapshot = drive.snapshot();
+        assert_eq!(
+            snapshot.gear, -1,
+            "Advanced reverse is manual: S never changes gear"
+        );
+        assert!(
+            snapshot.speed_kmh.abs() < 1e-9,
+            "S stays the brake in Advanced reverse, speed {}",
+            snapshot.speed_kmh
+        );
+        assert!(
+            snapshot.throttle.abs() < 1e-9,
+            "Advanced S never raises throttle"
+        );
+        assert!(
+            (snapshot.brake - 1.0).abs() < 1e-9,
+            "Advanced S holds full brake"
+        );
+        assert!(
+            forward_displacement(&snapshot, &start).abs() < 1e-9,
+            "the car stays at rest"
+        );
+    }
+
+    // W is the reverse throttle in Advanced: gear stays -1 and the car backs up.
+    let at_w = drive.snapshot();
+    for _ in 0..500 {
+        drive.tick(throttle);
+    }
+    let end = drive.snapshot();
+    assert_eq!(end.gear, -1, "Advanced W holds reverse gear");
+    assert!(
+        end.speed_kmh > 18.0,
+        "W drives backward in Advanced reverse, speed {:.2} km/h",
+        end.speed_kmh
+    );
+    let backward = -forward_displacement(&end, &at_w);
+    assert!(
+        backward > 2.0,
+        "measured 2.495 m backward after 1 s of W, got {backward:.3} m"
+    );
+    assert!(
+        (end.throttle - 1.0).abs() < 1e-9 && end.brake.abs() < 1e-9,
+        "Advanced W is throttle only"
     );
 }
