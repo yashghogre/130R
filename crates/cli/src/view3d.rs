@@ -100,12 +100,16 @@ enum ViewMode<'a> {
     },
     Race {
         config: RaceConfig,
-        /// Qualifying classification the race grid comes from (Grand Prix);
-        /// `None` for Quick Race.
+        /// Qualifying classification the race grid comes from (Grand Prix or
+        /// Career); `None` for Quick Race.
         qualifying: Option<&'a QualifyingResult>,
+        /// HUD mode label: "Quick Race", "Grand Prix" or "Career".
+        title: &'a str,
     },
     Qualifying {
         config: RaceConfig,
+        /// HUD mode label: "Grand Prix Qualifying" or "Career Qualifying".
+        title: &'a str,
     },
 }
 
@@ -114,7 +118,7 @@ impl ViewMode<'_> {
         match self {
             ViewMode::Solo { config, .. } => config.preset,
             ViewMode::Race { config, .. } => config.preset,
-            ViewMode::Qualifying { config } => config.preset,
+            ViewMode::Qualifying { config, .. } => config.preset,
         }
     }
 
@@ -122,7 +126,7 @@ impl ViewMode<'_> {
         match self {
             ViewMode::Solo { config, .. } => config.weather,
             ViewMode::Race { config, .. } => config.weather,
-            ViewMode::Qualifying { config } => config.weather,
+            ViewMode::Qualifying { config, .. } => config.weather,
         }
     }
 }
@@ -294,18 +298,27 @@ pub fn run(
     }
 }
 
-/// Runs a Quick Race in the 3D view. Falls back to Textmode when the terminal
-/// or GPU cannot show the 3D view.
+/// Runs a Quick Race or a Grand Prix/Career race in the 3D view. Falls back
+/// to Textmode when the terminal or GPU cannot show the 3D view.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a race 3D run needs the track, config, optional Qualifying grid, HUD title, bindings, capability, settings and player name"
+)]
 pub fn run_race(
     track: &TrackGeometry,
     config: RaceConfig,
     qualifying: Option<&QualifyingResult>,
+    mode_title: &str,
     bindings: &Bindings,
     capability: &Capability,
     settings: &Settings,
     player_name: &str,
 ) -> View3dOutcome {
-    let mode = ViewMode::Race { config, qualifying };
+    let mode = ViewMode::Race {
+        config,
+        qualifying,
+        title: mode_title,
+    };
     let mut no_record = None;
     match run_inner(
         track,
@@ -322,18 +335,27 @@ pub fn run_race(
     }
 }
 
-/// Runs the Qualifying session of a Grand Prix in the 3D view. Falls back to
-/// Textmode when the terminal or GPU cannot show the 3D view.
+/// Runs the Qualifying session of a Grand Prix or Career round in the 3D
+/// view. Falls back to Textmode when the terminal or GPU cannot show the 3D
+/// view.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a Qualifying 3D run needs the track, config, HUD title, bindings, capability, settings and player name"
+)]
 pub fn run_qualifying(
     track: &TrackGeometry,
     config: RaceConfig,
+    mode_title: &str,
     bindings: &Bindings,
     capability: &Capability,
     settings: &Settings,
     player_name: &str,
 ) -> View3dOutcome {
     let team = config.team;
-    let mode = ViewMode::Qualifying { config };
+    let mode = ViewMode::Qualifying {
+        config,
+        title: mode_title,
+    };
     let mut no_record = None;
     match run_inner(
         track,
@@ -458,7 +480,9 @@ fn run_loop(
             )?);
             Drive::Solo(session)
         }
-        ViewMode::Race { config, qualifying } => {
+        ViewMode::Race {
+            config, qualifying, ..
+        } => {
             let mut race = Box::new(match qualifying {
                 Some(result) => RaceSession::new_from_qualifying(track.clone(), config, result),
                 None => RaceSession::new(track.clone(), config),
@@ -466,7 +490,7 @@ fn run_loop(
             race_ui::apply_test_start(&mut race);
             Drive::Race(race)
         }
-        ViewMode::Qualifying { config } => {
+        ViewMode::Qualifying { config, .. } => {
             let mut qualifying = Box::new(QualifyingSession::new(track.clone(), config));
             qualifying_hook.start(&mut qualifying);
             Drive::Qualifying(qualifying)
@@ -505,12 +529,11 @@ fn run_loop(
         weather,
     );
     match mode {
-        ViewMode::Race { config, qualifying } => {
-            let mode_title = if qualifying.is_some() {
-                "Grand Prix"
-            } else {
-                "Quick Race"
-            };
+        ViewMode::Race {
+            config,
+            title: mode_title,
+            ..
+        } => {
             view.set_title(format!(
                 "130R | {} | {} | {} | {} | {} ({})",
                 session_ui::circuit_title(track),
@@ -521,10 +544,14 @@ fn run_loop(
                 engine::roster::selected_team(config.team).name
             ));
         }
-        ViewMode::Qualifying { config } => {
+        ViewMode::Qualifying {
+            config,
+            title: mode_title,
+        } => {
             view.set_title(format!(
-                "130R | {} | Grand Prix Qualifying | {} | {} | {} ({})",
+                "130R | {} | {} | {} | {} | {} ({})",
                 session_ui::circuit_title(track),
+                mode_title,
                 config.preset.name(),
                 config.difficulty.label(),
                 player_name,

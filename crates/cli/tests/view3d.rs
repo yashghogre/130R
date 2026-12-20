@@ -1846,6 +1846,193 @@ fn three_d_view_grand_prix_shows_qualifying_out_lap_flying_lap_and_results_from_
 }
 
 // ---------------------------------------------------------------------------
+// Career in the 3D view
+// ---------------------------------------------------------------------------
+
+#[test]
+fn three_d_view_career_runs_round_intro_qualifying_race_results_and_standings() {
+    let dir = TempDir::new("3d-career");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config);
+    env.push(("130R_QUALIFY_SPRINT", "1"));
+    env.push(("130R_RACE_FINAL_LAP", "1"));
+    env.push(("130R_RACE_SEED", "130"));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+
+    // Main menu: Career is the fourth row.
+    session.wait_for_screen(&["Player profile: Yash", "Grand Prix", "Career", "Settings"]);
+    session.send(b"\x1b[B\x1b[B\x1b[B");
+    session.wait_until("Career highlighted", |session| {
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Career"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Career - New Career setup",
+        "Player profile: Yash",
+        "Asterion Motorsport",
+        "teammate M. Quintero",
+        "Locked for the season",
+        "Enter start Career   Esc back",
+    ]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Career - Round 1/5",
+        "Circuit: Monza",
+        "Weather preset: Light rain (drawn for this round)",
+        "Team: Asterion Motorsport (teammate M. Quintero)",
+        "Scheme: Beginner",
+        "Race distance: Short (3 laps)",
+        "AI difficulty: Pro",
+        "Starting Compound: Medium",
+        "Enter start Qualifying   Esc back to the Career calendar",
+    ]);
+    session.send(b"\r");
+
+    // Qualifying renders in the 3D view with the Career Qualifying title.
+    session.wait_for_raw("first Career Qualifying 3D view frame", |raw| {
+        first_frame_header(raw).is_some()
+    });
+    session.wait_for_screen(&[
+        "130R | Monza | Career Qualifying | Beginner | Pro | Yash (Asterion Motorsport)",
+        "PHASE OUT LAP",
+        "LAP 1/2",
+        "WEATHER Light rain",
+    ]);
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(10),
+        &[
+            "130R - Career - Round 1/5 - Qualifying classification",
+            "Press Enter to start the race.",
+        ],
+    );
+    let qualifying = session.screen();
+    assert!(
+        qualifying.contains(
+            "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Light rain"
+        ),
+        "3D view Career Qualifying classification shows the drawn weather; screen:\n{qualifying}"
+    );
+    assert!(
+        qualifying
+            .lines()
+            .any(|line| line.trim_start().starts_with("> 1 ") && line.contains("Yash")),
+        "the player takes pole in the 3D view Career Qualifying; screen:\n{qualifying}"
+    );
+    assert!(
+        session.raw_text().contains("\x1b_Ga=d,d=A"),
+        "leaving Career Qualifying for its classification deletes the 3D view image"
+    );
+
+    // The Career race starts from the Qualifying grid in the 3D view with the
+    // same Light rain Weather preset and Career title.
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R | Monza | Career | Beginner | Pro | Yash (Asterion Motorsport)",
+        "PRE-START",
+        "○ ○ ○ ○ ○",
+    ]);
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(20),
+        &["POS", "LAP 3/3", "FINAL LAP", "LIGHTS OUT"],
+    );
+    let race_hud = session.screen();
+    for needle in [
+        "POS 1/20",
+        "LAP 3/3",
+        "FINAL LAP",
+        "LIGHTS OUT",
+        "TYRE Intermediate",
+        "WEATHER Light rain",
+        "130R | Monza | Career | Beginner | Pro | Yash (Asterion Motorsport)",
+    ] {
+        assert!(
+            race_hud.contains(needle),
+            "3D view Career race HUD is missing {needle:?}; screen:\n{race_hud}"
+        );
+    }
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(20),
+        &[
+            "130R - Career - Round 1/5 - Results",
+            "Press Enter for the standings.",
+        ],
+    );
+    let results = session.screen();
+    for needle in [
+        "Player: Yash   Team: Asterion Motorsport",
+        "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Light rain",
+        "POS",
+        "DRIVER",
+        "TEAM",
+        "Fastest lap:",
+        "Press Enter for the standings.",
+    ] {
+        assert!(
+            results.contains(needle),
+            "3D view Career results are missing {needle:?}; screen:\n{results}"
+        );
+    }
+    assert!(
+        results
+            .lines()
+            .any(|line| line.trim_start().starts_with('>') && line.contains("Yash")),
+        "the player's Career race row carries the > marker; screen:\n{results}"
+    );
+
+    // Enter moves on to the Career calendar and Right opens the drivers'
+    // standings from the round just saved.
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Career - Calendar",
+        "Round 1/5  Monza",
+        "Complete",
+        "Winner: Yash",
+        "Player: P1 +25 pts",
+        "Enter start Round 2/5",
+    ]);
+    session.send(b"\x1b[C");
+    session.wait_for_screen(&[
+        "130R - Career - Drivers' standings",
+        "Round 2/5 next   Player: Yash",
+        "POS",
+        "DRIVER",
+        "TEAM",
+        "PTS",
+        "WINS",
+    ]);
+    let standings = session.screen();
+    assert!(
+        standings
+            .lines()
+            .any(|line| line.trim_start().starts_with("> 1")
+                && line.contains("Yash")
+                && line.contains("25")),
+        "the player leads the 3D view Career drivers' standings; screen:\n{standings}"
+    );
+    session.send(b"\x1b");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    assert!(
+        session
+            .screen()
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Career")),
+        "leaving the Career standings returns to the main menu with Career highlighted"
+    );
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+// ---------------------------------------------------------------------------
 // Release-aware held keys (fake Kitty terminal reports key releases).
 // ---------------------------------------------------------------------------
 

@@ -11,6 +11,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::car::{Compound, WeatherPreset};
 use crate::input::{ActionState, Preset, SteeringCalibration};
 
@@ -20,7 +22,8 @@ const ACTION_BYTES: usize = 4;
 const MAX_SUBSTEPS: u32 = 64;
 
 /// Circuit a log was recorded on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TrackId {
     #[default]
     TestTrack,

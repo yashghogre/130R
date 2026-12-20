@@ -16,7 +16,10 @@ its constant in `crates/engine/src/race.rs`, `crates/engine/src/ai.rs`,
 `crates/engine/src/car.rs`, `crates/engine/src/roster.rs` or
 `crates/engine/src/session.rs`.** Measured values come from the headless tests
 in `crates/engine/tests/race.rs` and the same scripted probes on Monza, seed
-130, 4 substeps (2 ms ticks), unless a row says otherwise.
+130, 4 substeps (2 ms ticks), unless a row says otherwise. Career rounds run
+this same 20-car race, Qualifying shootout, penalties and results table with
+the Career's locked settings and drawn weather preset; see
+[career.md](career.md).
 
 ## Quick Race setup
 

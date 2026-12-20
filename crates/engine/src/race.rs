@@ -13,6 +13,8 @@
 
 use std::cmp::Ordering;
 
+use serde::{Deserialize, Serialize};
+
 use crate::TICK_MS;
 pub use crate::ai::AiDifficulty;
 use crate::ai::{
@@ -196,7 +198,8 @@ struct CarPenaltyState {
 
 /// Race distance: Short (3 laps), Standard (5 laps) or Full (the circuit's
 /// official race lap count).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RaceDistance {
     #[default]
     Short,
@@ -845,6 +848,20 @@ impl RaceSession {
         self.contact_active = [[false; RACE_CAR_COUNT]; RACE_CAR_COUNT];
         self.contact_ready_tick = [[0; RACE_CAR_COUNT]; RACE_CAR_COUNT];
         self.last_notice = None;
+    }
+
+    /// Diagnostic/test helper: shortens the five-second pre-start window, the
+    /// red-light sequence and the hold to nothing, so the next tick is lights
+    /// out. AI reaction delays still apply from that tick. Used by debug-build
+    /// terminal test hooks; production play never calls it.
+    pub fn skip_start_sequence(&mut self) {
+        let old_lights_out = self.lights_out_at;
+        self.lights_on_at = [0; 5];
+        self.lights_out_at = 0;
+        for car in &mut self.ai {
+            car.launch_at_tick = car.launch_at_tick.saturating_sub(old_lights_out);
+        }
+        self.tick = 0;
     }
 
     /// Scenario setup helper for tests and diagnostic hooks: places the

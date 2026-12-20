@@ -8,6 +8,7 @@
 
 pub mod ai;
 pub mod car;
+pub mod career;
 pub mod eval;
 pub mod input;
 pub mod log;
@@ -27,6 +28,12 @@ pub use ai::{AI_CAR_COUNT, AiDifficulty, RACE_CAR_COUNT, RaceRng};
 pub use car::{
     AeroDamage, AeroMode, Assists, Car, CarControls, CarParams, CarState, Compound, DiffPhase,
     EngineMap, HIGH_WEAR_THRESHOLD, ImpactSeverity, WeatherPreset, wear_grip_factor,
+};
+pub use career::{
+    CAREER_CALENDAR, CAREER_POINTS, CAREER_ROUND_COUNT, CAREER_SCHEMA_VERSION, Career, CareerError,
+    DRY_WEATHER_SHARE, DriverId, DriverStanding, HEAVY_RAIN_WEATHER_SHARE,
+    LIGHT_RAIN_WEATHER_SHARE, RoundEntry, RoundResult, Standings, TeamStanding, draw_round_weather,
+    points_for_position, round_seed,
 };
 pub use input::{ActionState, Preset, SteeringCalibration};
 pub use log::{InputLog, TrackId};

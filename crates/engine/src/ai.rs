@@ -11,6 +11,8 @@ use crate::car::{
     AeroMode, Assists, Car, CarControls, Compound, GEAR_RATIOS, HIGH_WEAR_THRESHOLD, REV_LIMIT_RPM,
     SPEC_WHEELBASE_M, WHEEL_RL, WHEEL_RR, WeatherPreset,
 };
+use serde::{Deserialize, Serialize};
+
 use crate::input::{InputParams, Preset, SteeringCalibration, steering_lock_angle};
 use crate::track::{Corner, TrackGeometry};
 
@@ -72,7 +74,8 @@ pub fn ai_driver_rng(seed: u64, index: usize) -> RaceRng {
 /// AI difficulty presets: each scales base pace (share of the track speed
 /// profile), lap-to-lap consistency (form spread), small-mistake chance and
 /// launch reaction delay. Tuned game balance; measured in `docs/race.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AiDifficulty {
     Rookie,
     #[default]

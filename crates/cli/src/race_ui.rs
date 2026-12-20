@@ -14,6 +14,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::queue;
 use crossterm::terminal::{Clear, ClearType};
 use engine::RACE_CAR_COUNT;
+use engine::career::CAREER_ROUND_COUNT;
 use engine::input::{Action, ActionState, Bindings, Layout};
 use engine::log::TrackId;
 use engine::profile::Settings;
@@ -68,6 +69,7 @@ pub fn run(
         bindings,
         settings,
         player_name,
+        "Quick Race",
         path,
         &capability,
         hold_mode,
@@ -148,6 +150,7 @@ fn grand_prix_flow(
         bindings,
         settings,
         player_name,
+        "Grand Prix Qualifying",
         path,
         capability,
         hold_mode,
@@ -161,6 +164,7 @@ fn grand_prix_flow(
         &config,
         track,
         player_name,
+        "Grand Prix - Qualifying classification",
         "Press Enter to start the race.",
     );
     match show_lines(&lines)? {
@@ -176,6 +180,7 @@ fn grand_prix_flow(
         bindings,
         settings,
         player_name,
+        "Grand Prix",
         path,
         capability,
         hold_mode,
@@ -202,6 +207,7 @@ fn grand_prix_flow(
         &config,
         track,
         player_name,
+        "Grand Prix - Qualifying classification",
         "Press Enter to return to the main menu.",
     );
     match show_lines(&lines)? {
@@ -211,10 +217,148 @@ fn grand_prix_flow(
     Ok(SessionOutcome::QuitToMenu)
 }
 
-/// Runs the Qualifying session of a Grand Prix in the 3D view or Textmode.
+/// How a Career round ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CareerRoundOutcome {
+    /// The race finished and the results screen was left with Enter.
+    Completed,
+    /// Returned to the main menu (mid-round quit, or Esc/Q on the results).
+    QuitToMenu,
+    /// Ctrl-C quit the app.
+    QuitApp,
+}
+
+/// Runs one Career round on `track_id`: Qualifying, the Qualifying
+/// classification, the race from that grid and the race results, in the 3D
+/// view or Textmode. `round` is the zero-based Career round index. `record`
+/// is called once at the flag, before the results screen, so the caller can
+/// lock and auto-save the round; quitting before the flag calls nothing.
 #[allow(
     clippy::too_many_arguments,
-    reason = "Qualifying needs the track, config, controls, settings, player name, display path, capability and hold mode"
+    reason = "a Career round needs the track, config, round index, controls, settings, player name and the record callback"
+)]
+pub fn run_career_round(
+    track_id: TrackId,
+    config: RaceConfig,
+    round: usize,
+    bindings: &Bindings,
+    settings: &Settings,
+    player_name: &str,
+    record: &mut dyn FnMut(&RaceSnapshot) -> Result<(), String>,
+) -> Result<CareerRoundOutcome, String> {
+    let track = load_track(track_id)?;
+    let hints = EnvHints::from_env();
+    let active_probe = settings.display_override != engine::profile::DisplayOverride::Textmode;
+    let capability = caps::detect(&hints, active_probe);
+    let hold_mode = HoldMode::from_release_reporting(capability.reports_key_release());
+    let path = caps::chosen_display(&capability, settings.display_override);
+    let keyboard = KeyboardEnhancement::enable();
+    let outcome = career_round_flow(
+        &track,
+        config,
+        round,
+        bindings,
+        settings,
+        player_name,
+        path,
+        &capability,
+        hold_mode,
+        record,
+    );
+    drop(keyboard);
+    outcome
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the Career round flow needs the track, config, round index, controls, settings, player name, display path, capability, hold mode and record callback"
+)]
+fn career_round_flow(
+    track: &TrackGeometry,
+    config: RaceConfig,
+    round: usize,
+    bindings: &Bindings,
+    settings: &Settings,
+    player_name: &str,
+    path: DisplayPath,
+    capability: &Capability,
+    hold_mode: HoldMode,
+    record: &mut dyn FnMut(&RaceSnapshot) -> Result<(), String>,
+) -> Result<CareerRoundOutcome, String> {
+    let layout = layout_for(config.preset);
+    let round_label = format!("Round {}/{}", round + 1, CAREER_ROUND_COUNT);
+    // 1. Qualifying: one out-lap and one timed flying lap.
+    let qualifying = match qualifying_phase(
+        track,
+        config,
+        bindings,
+        settings,
+        player_name,
+        "Career Qualifying",
+        path,
+        capability,
+        hold_mode,
+    )? {
+        PhaseEnd::Quit(SessionOutcome::QuitToMenu) => return Ok(CareerRoundOutcome::QuitToMenu),
+        PhaseEnd::Quit(SessionOutcome::QuitApp) => return Ok(CareerRoundOutcome::QuitApp),
+        PhaseEnd::Finished(snapshot) => snapshot,
+    };
+    // 2. Qualifying classification; Enter starts the race.
+    let lines = qualifying_lines(
+        &qualifying.result,
+        &config,
+        track,
+        player_name,
+        &format!("Career - {round_label} - Qualifying classification"),
+        "Press Enter to start the race.",
+    );
+    match show_lines(&lines)? {
+        ScreenExit::Next => {}
+        ScreenExit::QuitToMenu => return Ok(CareerRoundOutcome::QuitToMenu),
+        ScreenExit::QuitApp => return Ok(CareerRoundOutcome::QuitApp),
+    }
+    // 3. The race from the Qualifying grid with the same Weather preset,
+    // Compounds and locked Career settings.
+    let race_snapshot = match race_phase(
+        track,
+        Some(&qualifying.result),
+        config,
+        bindings,
+        settings,
+        player_name,
+        "Career",
+        path,
+        capability,
+        hold_mode,
+        layout,
+    )? {
+        PhaseEnd::Quit(SessionOutcome::QuitToMenu) => return Ok(CareerRoundOutcome::QuitToMenu),
+        PhaseEnd::Quit(SessionOutcome::QuitApp) => return Ok(CareerRoundOutcome::QuitApp),
+        PhaseEnd::Finished(snapshot) => snapshot,
+    };
+    // 4. Lock and auto-save the completed round before showing the results.
+    record(&race_snapshot)?;
+    // 5. Race results; Enter moves on to the standings screen.
+    let lines = results_lines(
+        &race_snapshot,
+        track,
+        player_name,
+        &format!("Career - {round_label} - Results"),
+        "Press Enter for the standings.",
+    );
+    match show_lines(&lines)? {
+        ScreenExit::Next => Ok(CareerRoundOutcome::Completed),
+        ScreenExit::QuitToMenu => Ok(CareerRoundOutcome::QuitToMenu),
+        ScreenExit::QuitApp => Ok(CareerRoundOutcome::QuitApp),
+    }
+}
+
+/// Runs the Qualifying session of a Grand Prix or Career round in the 3D
+/// view or Textmode. `mode_title` is the HUD mode label ("Grand Prix
+/// Qualifying" or "Career Qualifying").
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Qualifying needs the track, config, controls, settings, player name, HUD title, display path, capability and hold mode"
 )]
 fn qualifying_phase(
     track: &TrackGeometry,
@@ -222,14 +366,22 @@ fn qualifying_phase(
     bindings: &Bindings,
     settings: &Settings,
     player_name: &str,
+    mode_title: &str,
     path: DisplayPath,
     capability: &Capability,
     hold_mode: HoldMode,
 ) -> Result<PhaseEnd<QualifyingSnapshot>, String> {
     match path {
         DisplayPath::ThreeDView => {
-            match view3d::run_qualifying(track, config, bindings, capability, settings, player_name)
-            {
+            match view3d::run_qualifying(
+                track,
+                config,
+                mode_title,
+                bindings,
+                capability,
+                settings,
+                player_name,
+            ) {
                 View3dOutcome::QualifyingFinished(_, Some(snapshot)) => {
                     Ok(PhaseEnd::Finished(*snapshot))
                 }
@@ -241,6 +393,7 @@ fn qualifying_phase(
                     settings,
                     layout_for(config.preset),
                     player_name,
+                    mode_title,
                     hold_mode,
                 ),
                 _ => Err("the 3D view returned an unexpected outcome for Qualifying".to_string()),
@@ -253,16 +406,17 @@ fn qualifying_phase(
             settings,
             layout_for(config.preset),
             player_name,
+            mode_title,
             hold_mode,
         ),
     }
 }
 
 /// Runs a race (Quick Race when `qualifying` is `None`, otherwise the Grand
-/// Prix race from the Qualifying grid) in the 3D view or Textmode.
+/// Prix or Career race from the Qualifying grid) in the 3D view or Textmode.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the race phase needs the track, optional Qualifying grid, config, controls, settings, player name, display path, capability, hold mode and layout"
+    reason = "the race phase needs the track, optional Qualifying grid, config, controls, settings, player name, HUD title, display path, capability, hold mode and layout"
 )]
 fn race_phase(
     track: &TrackGeometry,
@@ -271,6 +425,7 @@ fn race_phase(
     bindings: &Bindings,
     settings: &Settings,
     player_name: &str,
+    mode_title: &str,
     path: DisplayPath,
     capability: &Capability,
     hold_mode: HoldMode,
@@ -282,6 +437,7 @@ fn race_phase(
                 track,
                 config,
                 qualifying,
+                mode_title,
                 bindings,
                 capability,
                 settings,
@@ -297,6 +453,7 @@ fn race_phase(
                     settings,
                     layout,
                     player_name,
+                    mode_title,
                     hold_mode,
                 ),
                 _ => Err("the 3D view returned an unexpected outcome for the race".to_string()),
@@ -310,6 +467,7 @@ fn race_phase(
             settings,
             layout,
             player_name,
+            mode_title,
             hold_mode,
         ),
     }
@@ -318,11 +476,13 @@ fn race_phase(
 /// Debug-build terminal test hooks for Qualifying (compiled out of release
 /// builds): `130R_QUALIFY_SHORT=1` places the player 70 m before the line for
 /// the out-lap and again when the flying lap starts, so a full Grand Prix runs
-/// in a few seconds; with `130R_QUALIFY_INVALID=1` the flying-lap start is
-/// 9.5 m right of the Monza main straight, off the track, so Track limits
-/// invalidate the lap.
+/// in a few seconds; `130R_QUALIFY_SPRINT=1` does the same 15 m before the
+/// line for the Career season test; with `130R_QUALIFY_INVALID=1` the
+/// flying-lap start is 9.5 m right of the Monza main straight, off the track,
+/// so Track limits invalidate the lap.
 pub(crate) struct QualifyingTestHook {
     short: bool,
+    sprint: bool,
     invalid: bool,
     flying_placed: bool,
 }
@@ -331,8 +491,10 @@ impl QualifyingTestHook {
     pub(crate) fn from_env() -> Self {
         #[cfg(debug_assertions)]
         {
+            let sprint = std::env::var_os("130R_QUALIFY_SPRINT").is_some();
             Self {
-                short: std::env::var_os("130R_QUALIFY_SHORT").is_some(),
+                short: sprint || std::env::var_os("130R_QUALIFY_SHORT").is_some(),
+                sprint,
                 invalid: std::env::var_os("130R_QUALIFY_INVALID").is_some(),
                 flying_placed: false,
             }
@@ -341,16 +503,22 @@ impl QualifyingTestHook {
         {
             Self {
                 short: false,
+                sprint: false,
                 invalid: false,
                 flying_placed: false,
             }
         }
     }
 
+    fn start_distance_m(&self) -> f64 {
+        if self.sprint { 15.0 } else { 70.0 }
+    }
+
     /// Places the player near the line for the out-lap when the hook is on.
     pub(crate) fn start(&mut self, qualifying: &mut QualifyingSession) {
         if self.short {
-            place_before_line(qualifying, 70.0, 0.0);
+            let distance = self.start_distance_m();
+            place_before_line(qualifying, distance, 0.0);
         }
     }
 
@@ -360,7 +528,8 @@ impl QualifyingTestHook {
         if self.short && !self.flying_placed && qualifying.phase() == QualifyingPhase::FlyingLap {
             self.flying_placed = true;
             let d_m = if self.invalid { -9.5 } else { 0.0 };
-            place_before_line(qualifying, 70.0, d_m);
+            let distance = self.start_distance_m();
+            place_before_line(qualifying, distance, d_m);
         }
     }
 }
@@ -374,17 +543,27 @@ fn place_before_line(qualifying: &mut QualifyingSession, distance_m: f64, d_m: f
 
 /// Debug-build diagnostic hooks for the terminal tests: `130R_RACE_FINAL_LAP`
 /// starts the race on its final lap so the results screen appears shortly
-/// after lights out.
+/// after lights out. `130R_RACE_FAST_START=1` also shortens the start sequence
+/// to nothing and places the player on the final lap 20 m before the line at
+/// 30 m/s, so a Career round finishes in under a second.
 pub(crate) fn apply_test_start(race: &mut RaceSession) {
     #[cfg(debug_assertions)]
     if std::env::var_os("130R_RACE_FINAL_LAP").is_some() {
         race.start_on_final_lap();
     }
+    #[cfg(debug_assertions)]
+    if std::env::var_os("130R_RACE_FAST_START").is_some() {
+        race.start_on_final_lap();
+        race.skip_start_sequence();
+        let line_s = race.track().length_m() - 20.0;
+        race.place_player(line_s, 0.0, 0.0, 30.0, 4);
+    }
     #[cfg(not(debug_assertions))]
     let _ = race;
 }
 
-/// Title of the shared race HUD for `mode_title` ("Quick Race" or "Grand Prix").
+/// Title of the shared race HUD for `mode_title` ("Quick Race", "Grand Prix"
+/// or "Career").
 fn race_title(
     track: &TrackGeometry,
     config: &RaceConfig,
@@ -409,7 +588,7 @@ enum TextmodeEnd {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "the Textmode race runner needs the track, Qualifying grid, config, controls, settings, layout, player name and hold mode"
+    reason = "the Textmode race runner needs the track, Qualifying grid, config, controls, settings, layout, player name, HUD title and hold mode"
 )]
 fn run_race_textmode(
     track: &TrackGeometry,
@@ -419,6 +598,7 @@ fn run_race_textmode(
     settings: &Settings,
     layout: Layout,
     player_name: &str,
+    mode_title: &str,
     hold_mode: HoldMode,
 ) -> Result<PhaseEnd<RaceSnapshot>, String> {
     let mut race = match qualifying {
@@ -426,11 +606,6 @@ fn run_race_textmode(
         None => RaceSession::new(track.clone(), config),
     };
     apply_test_start(&mut race);
-    let mode_title = if qualifying.is_some() {
-        "Grand Prix"
-    } else {
-        "Quick Race"
-    };
     match run_text_loop(
         track,
         &config,
@@ -567,7 +742,7 @@ fn run_text_loop(
 /// or the player quits.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the Textmode Qualifying runner needs the track, config, controls, settings, layout, player name and hold mode"
+    reason = "the Textmode Qualifying runner needs the track, config, controls, settings, layout, player name, HUD title and hold mode"
 )]
 fn run_qualifying_textmode(
     track: &TrackGeometry,
@@ -576,6 +751,7 @@ fn run_qualifying_textmode(
     settings: &Settings,
     layout: Layout,
     player_name: &str,
+    mode_title: &str,
     hold_mode: HoldMode,
 ) -> Result<PhaseEnd<QualifyingSnapshot>, String> {
     let mut qualifying = QualifyingSession::new(track.clone(), config);
@@ -591,8 +767,9 @@ fn run_qualifying_textmode(
         config.weather,
     );
     view.set_title(format!(
-        "130R | {} | Grand Prix Qualifying | {} | {} | {} ({})",
+        "130R | {} | {} | {} | {} | {} ({})",
         circuit_title(track),
+        mode_title,
         config.preset.name(),
         config.difficulty.label(),
         player_name,
@@ -908,12 +1085,15 @@ pub(crate) fn results_lines(
 
 /// Lines of the Qualifying classification screen: grid order, driver, team
 /// and flying-lap time (`NO TIME` when the player's flying lap was
-/// invalidated). 24 lines at most, like the race results.
+/// invalidated). `title` is "Grand Prix - Qualifying classification" or
+/// "Career - Round 1/5 - Qualifying classification". 24 lines at most, like
+/// the race results.
 fn qualifying_lines(
     result: &QualifyingResult,
     config: &RaceConfig,
     track: &TrackGeometry,
     player_name: &str,
+    title: &str,
     footer_hint: &str,
 ) -> Vec<String> {
     let player_team = selected_team(config.team).name;
@@ -921,9 +1101,7 @@ fn qualifying_lines(
         .distance
         .laps(official_lap_count(&track.pack().circuit));
     let mut lines = vec![
-        format!(
-            "  130R - Grand Prix - Qualifying classification   Player: {player_name}   Team: {player_team}"
-        ),
+        format!("  130R - {title}   Player: {player_name}   Team: {player_team}"),
         format!(
             "  Circuit: {}   Race distance: {} ({total_laps} laps)   AI difficulty: {}   Weather: {}",
             circuit_title(track),
