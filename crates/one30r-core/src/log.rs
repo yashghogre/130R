@@ -1,0 +1,128 @@
+//! Canonical per-tick input log: the record a Ghost or replay reuses.
+//!
+//! Prototype format: a fixed header plus two bytes per tick (one `ActionState`
+//! bitmask). Production will compress it (see spec: binary zlib-compressed
+//! replay logs); the replay semantics stay the same.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use crate::input::{ActionState, Preset, SteeringCalibration};
+
+const MAGIC: &[u8; 8] = b"130RLOG1";
+const HEADER_LEN: usize = 8 + 1 + 1 + 4 + 8 + 4;
+const MAX_SUBSTEPS: u32 = 64;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputLog {
+    pub preset: Preset,
+    pub calibration: SteeringCalibration,
+    pub substeps: u32,
+    pub seed: u64,
+    pub actions: Vec<ActionState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogError {
+    BadMagic,
+    Truncated,
+    BadPreset(u8),
+    BadCalibration(u8),
+    BadSubsteps(u32),
+    LengthMismatch { declared: u32, actual: usize },
+    Io(String),
+}
+
+impl fmt::Display for LogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LogError::BadMagic => write!(f, "not a 130R input log"),
+            LogError::Truncated => write!(f, "input log is truncated"),
+            LogError::BadPreset(v) => write!(f, "unknown preset id {v}"),
+            LogError::BadCalibration(v) => write!(f, "unknown steering calibration id {v}"),
+            LogError::BadSubsteps(v) => write!(f, "invalid substep count {v}"),
+            LogError::LengthMismatch { declared, actual } => {
+                write!(f, "log declares {declared} ticks but holds {actual}")
+            }
+            LogError::Io(message) => write!(f, "log I/O error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for LogError {}
+
+impl InputLog {
+    pub fn tick_count(&self) -> usize {
+        self.actions.len()
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(HEADER_LEN + self.actions.len() * 2);
+        bytes.extend_from_slice(MAGIC);
+        bytes.push(self.preset.as_u8());
+        bytes.push(self.calibration.as_u8());
+        bytes.extend_from_slice(&self.substeps.to_le_bytes());
+        bytes.extend_from_slice(&self.seed.to_le_bytes());
+        let len = u32::try_from(self.actions.len()).unwrap_or(u32::MAX);
+        bytes.extend_from_slice(&len.to_le_bytes());
+        for action in &self.actions {
+            bytes.extend_from_slice(&action.bits().to_le_bytes());
+        }
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LogError> {
+        if bytes.len() < HEADER_LEN {
+            return Err(if bytes.len() >= 8 && &bytes[..8] != MAGIC {
+                LogError::BadMagic
+            } else {
+                LogError::Truncated
+            });
+        }
+        if &bytes[..8] != MAGIC {
+            return Err(LogError::BadMagic);
+        }
+        let preset = Preset::from_u8(bytes[8]).ok_or(LogError::BadPreset(bytes[8]))?;
+        let calibration =
+            SteeringCalibration::from_u8(bytes[9]).ok_or(LogError::BadCalibration(bytes[9]))?;
+        let substeps = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
+        if substeps == 0 || substeps > MAX_SUBSTEPS {
+            return Err(LogError::BadSubsteps(substeps));
+        }
+        let seed = u64::from_le_bytes([
+            bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21],
+        ]);
+        let declared = u32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+        let body = &bytes[HEADER_LEN..];
+        if !body.len().is_multiple_of(2) {
+            return Err(LogError::Truncated);
+        }
+        let actual = body.len() / 2;
+        if actual != declared as usize {
+            return Err(LogError::LengthMismatch { declared, actual });
+        }
+        let (pairs, _) = body.as_chunks::<2>();
+        let actions = pairs
+            .iter()
+            .map(|pair| ActionState::from_bits(u16::from_le_bytes(*pair)))
+            .collect();
+        Ok(Self {
+            preset,
+            calibration,
+            substeps,
+            seed,
+            actions,
+        })
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        fs::write(path, self.to_bytes())
+    }
+
+    pub fn load(path: &Path) -> Result<Self, LogError> {
+        let bytes = fs::read(path).map_err(|err| LogError::Io(err.to_string()))?;
+        Self::from_bytes(&bytes)
+    }
+}

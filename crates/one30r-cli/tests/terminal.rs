@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -86,6 +87,17 @@ struct TerminalSession {
 impl TerminalSession {
     fn spawn(extra_env: &[(&str, &str)]) -> Self {
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_130r"));
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        Self::spawn_command(command)
+    }
+
+    fn spawn_args(args: &[&str], extra_env: &[(&str, &str)]) -> Self {
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_130r"));
+        for arg in args {
+            command.arg(arg);
+        }
         for (key, value) in extra_env {
             command.env(key, value);
         }
@@ -623,4 +635,82 @@ fn a_newer_schema_profile_refuses_to_start_and_is_left_untouched() {
     session.drain_output();
     assert!(!session.parser.screen().alternate_screen());
     assert_eq!(fs::read_to_string(&path).unwrap(), future);
+}
+
+#[test]
+fn drive_shows_the_car_feel_hud_and_esc_quits_with_the_terminal_restored() {
+    let mut session = TerminalSession::spawn_args(&["drive", "--preset", "beginner"], &[]);
+
+    session.wait_for_screen(&[
+        "130R car-feel prototype",
+        "steering profile X",
+        "Speed",
+        "Lap 1",
+        "Flags:",
+    ]);
+    assert!(
+        session.parser.screen().alternate_screen(),
+        "the drive view should use the alternate screen"
+    );
+    assert!(
+        session.parser.screen().hide_cursor(),
+        "the drive view should hide the cursor"
+    );
+
+    session.send(&[0x1b]); // Esc quits the prototype view
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn drive_records_a_log_that_replays_headlessly() {
+    let path = std::env::temp_dir().join(format!("130r-pty-log-{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let path_text = path.to_str().expect("temp path is valid UTF-8");
+    let mut session = TerminalSession::spawn_args(
+        &[
+            "drive", "--preset", "advanced", "--steer", "y", "--log", path_text,
+        ],
+        &[],
+    );
+
+    session.wait_for_screen(&["130R car-feel prototype", "steering profile Y", "Flags:"]);
+    session.send(b"w"); // throttle press; release is inferred by timeout
+    // Wait for the session clock to pass 0.1 s, which proves ticks have run.
+    session.wait_for_screen(&["Current 0.1"]);
+    session.send(b"e"); // upshift pulse
+    session.send(&[0x03]); // Ctrl-C quits and saves the log
+
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+    assert!(path.exists(), "drive --log should write the input log");
+    let saved = one30r_core::InputLog::load(&path).expect("load the recorded log");
+    assert!(
+        saved.actions.iter().any(|action| action.throttle()),
+        "the held throttle key should be recorded in the log"
+    );
+
+    let replay = Command::new(env!("CARGO_BIN_EXE_130r"))
+        .args(["replay", path_text])
+        .output()
+        .expect("run 130r replay");
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        replay.status.success(),
+        "replay failed: {}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let stdout = String::from_utf8(replay.stdout).expect("utf-8 replay output");
+    let ticks: u64 = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("ticks: "))
+        .and_then(|value| value.parse().ok())
+        .expect("replay prints a tick count");
+    assert!(ticks > 0, "recorded log should contain ticks");
+    assert!(stdout.contains("history_hash: 0x"), "stdout: {stdout}");
 }
