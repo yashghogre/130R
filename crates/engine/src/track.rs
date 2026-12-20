@@ -732,6 +732,45 @@ pub trait TrackModel {
         let _ = (x, z);
         false
     }
+    /// Left and right half-widths of the tarmac at `s_m`, metres, or `None`
+    /// for a track without a width profile (track limits then use the centre).
+    fn tarmac_width(&self, s_m: f64) -> Option<(f64, f64)> {
+        let _ = s_m;
+        None
+    }
+    /// True when any part of the car body touches the track inside the
+    /// track-limit boundary. The body is the three contact circles used for
+    /// car-to-car contact (radius 1.0 m, centres 1.8 m ahead, at and 1.8 m
+    /// behind the car centre), so a car counts as out of track only when no
+    /// part of it touches the boundary or the tarmac inside it.
+    fn car_touches_track(&self, x: f64, z: f64, yaw: f64, near_s: Option<f64>) -> bool {
+        let (sin_yaw, cos_yaw) = yaw.sin_cos();
+        for offset in [-TRACK_LIMIT_CAR_OFFSET_M, 0.0, TRACK_LIMIT_CAR_OFFSET_M] {
+            let cx = x + cos_yaw * offset;
+            let cz = z + sin_yaw * offset;
+            let point = match near_s {
+                Some(s) => self.project_near(cx, cz, s),
+                None => self.project(cx, cz),
+            };
+            let Some((left, right)) = self.tarmac_width(point.s) else {
+                if self.is_on_track(point.s, point.d) {
+                    return true;
+                }
+                continue;
+            };
+            let gap = if point.d > left {
+                point.d - left
+            } else if point.d < -right {
+                -right - point.d
+            } else {
+                0.0
+            };
+            if gap <= TRACK_LIMIT_CAR_RADIUS_M + 1e-9 {
+                return true;
+            }
+        }
+        false
+    }
     /// Left and right barrier offsets from the centreline at `s_m`, metres,
     /// or `None` for a track without barriers.
     fn barrier_offsets(&self, s_m: f64) -> Option<(f64, f64)> {
@@ -739,6 +778,12 @@ pub trait TrackModel {
         None
     }
 }
+
+/// Radius of each car-body circle used for track-limit contact, metres
+/// (matches the car-to-car contact circles: a 2.0 m wide Spec car).
+pub const TRACK_LIMIT_CAR_RADIUS_M: f64 = 1.0;
+/// Offset of the front and rear car-body circle centres from the car centre, m.
+pub const TRACK_LIMIT_CAR_OFFSET_M: f64 = 1.8;
 
 /// A validated track pack with precomputed centreline frames and the queries
 /// the simulation needs: projection, on-track test, Straight Mode zones and
@@ -1177,6 +1222,10 @@ impl TrackModel for TrackGeometry {
 
     fn is_on_track(&self, s_m: f64, d_m: f64) -> bool {
         TrackGeometry::is_on_track(self, s_m, d_m)
+    }
+
+    fn tarmac_width(&self, s_m: f64) -> Option<(f64, f64)> {
+        Some(TrackGeometry::width_at(self, s_m))
     }
 
     fn in_straight_zone(&self, s_m: f64) -> bool {

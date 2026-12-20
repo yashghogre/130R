@@ -1157,6 +1157,12 @@ fn ai_tyre_wear_passes_the_threshold_then_pits_for_fresh_soft_compounds() {
         );
         assert_eq!(car.contacts, 0, "{} collided in the pit lane", car.name);
         assert_eq!(car.off_track_ticks, 0, "{} left the track", car.name);
+        assert_eq!(
+            car.penalty_ms, 0,
+            "{} should not be penalised for speeding in the pit lane: clean stops stay under the limit",
+            car.name
+        );
+        assert_eq!(car.track_limit_strikes, 0);
         assert_eq!(car.aero_damage, AeroDamage::default());
     }
 }

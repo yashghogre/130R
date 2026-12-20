@@ -204,6 +204,12 @@ pub struct SessionSnapshot {
     pub best_sector_times: [Option<u64>; SECTOR_COUNT],
     /// Live delta against the best lap at the current station, milliseconds.
     pub delta_ms: Option<f64>,
+    /// True when the current lap has been invalidated by leaving the track
+    /// (timed sessions only; races use track-limit strikes instead).
+    pub lap_invalid: bool,
+    /// True when the last completed lap was invalid and did not set a best lap
+    /// or a sector record.
+    pub last_lap_invalid: bool,
     pub resets: u32,
     pub paused: bool,
     pub preset: Preset,
@@ -324,6 +330,24 @@ impl Session {
         self.grid_start_tick = self.sim.lap_start_tick;
     }
 
+    /// Enables or disables lap invalidation when the car leaves the track.
+    /// Timed sessions (Time Trial, Qualifying) keep it on; a race turns it off
+    /// and applies track-limit strikes and time penalties instead.
+    pub fn set_lap_invalidation(&mut self, enabled: bool) {
+        self.sim.invalidate_laps = enabled;
+        if !enabled {
+            self.sim.lap_invalid = false;
+            self.sim.last_lap_invalid = false;
+        }
+    }
+
+    /// Sets the time a manual reset adds to the current lap, ms. Time Trial
+    /// uses `RESET_PENALTY_MS`; a race sets 0 because race control serves the
+    /// reset as a race-time penalty instead.
+    pub fn set_reset_penalty_ms(&mut self, penalty_ms: u64) {
+        self.sim.reset_penalty_ms = penalty_ms;
+    }
+
     /// Sets the scripted gap in seconds to the car ahead as measured when the
     /// car crosses the Overtake Mode detection point. `None` means the player
     /// leads (no car ahead). Race sessions and headless tests feed the gap here
@@ -401,6 +425,8 @@ impl Session {
         self.grid_start_tick = self.sim.tick;
         self.sim.last_lap_ms = None;
         self.sim.best_lap_ms = None;
+        self.sim.lap_invalid = false;
+        self.sim.last_lap_invalid = false;
         self.sector_times = [None; SECTOR_COUNT];
         self.sector_start_ms = 0;
     }
@@ -416,6 +442,8 @@ impl Session {
         self.grid_roll_off_done = !self.grid_start;
         self.sim.last_lap_ms = None;
         self.sim.best_lap_ms = None;
+        self.sim.lap_invalid = false;
+        self.sim.last_lap_invalid = false;
         self.sim.penalty_ms = 0;
         self.sector_times = [None; SECTOR_COUNT];
         self.sector_start_ms = 0;
@@ -443,6 +471,8 @@ impl Session {
         self.sim.off_track_recovery_ticks = 0;
         self.sim.lap_start_tick = self.sim.tick;
         self.sim.penalty_ms = 0;
+        self.sim.lap_invalid = false;
+        self.sim.last_lap_invalid = false;
         self.sector_times = [None; SECTOR_COUNT];
         self.sector_start_ms = 0;
         self.lap_trace.clear();
@@ -752,11 +782,14 @@ impl Session {
             self.sector_times[1].unwrap_or(0),
             final_sector,
         ];
-        for k in 0..SECTOR_COUNT {
-            self.best_sector_times[k] = Some(match self.best_sector_times[k] {
-                Some(best) => best.min(lap_sectors[k]),
-                None => lap_sectors[k],
-            });
+        let lap_valid = !self.sim.last_lap_invalid;
+        if lap_valid {
+            for k in 0..SECTOR_COUNT {
+                self.best_sector_times[k] = Some(match self.best_sector_times[k] {
+                    Some(best) => best.min(lap_sectors[k]),
+                    None => lap_sectors[k],
+                });
+            }
         }
         self.last_sector_times = Some(lap_sectors);
 
@@ -1021,6 +1054,8 @@ impl Session {
             last_sector_times: self.last_sector_times,
             best_sector_times: self.best_sector_times,
             delta_ms: self.live_delta_ms(),
+            lap_invalid: self.sim.lap_invalid,
+            last_lap_invalid: self.sim.last_lap_invalid,
             resets: base.resets,
             paused: self.paused,
             preset: base.preset,

@@ -17,7 +17,7 @@ use engine::input::{Action, ActionState, Bindings, Key, Layout, Preset, Steering
 use engine::log::{InputLog, TrackId};
 use engine::mfd::MfdPage;
 use engine::profile::{Camera, Settings};
-use engine::race::{RacePhase, RaceSnapshot};
+use engine::race::{PenaltyKind, RacePhase, RaceSnapshot};
 use engine::session::{PitPhase, Session, SessionConfig, SessionSnapshot, interpolate_pose};
 use engine::sim::{DEFAULT_SUBSTEPS, TickAccumulator};
 use engine::track::{TrackGeometry, TrackPack};
@@ -826,9 +826,29 @@ impl View {
         };
         let _ = grid.put_str(col + 1, 3, scratch, delta_ink, true);
 
-        // Row 4: flags and race notices.
+        // Row 4: flags and race notices. A fresh penalty or warning notice
+        // from race control is shown first so it stays visible on a full row.
         let mut col = put_fmt(grid, scratch, 1, 4, INK_LABEL, false, format_args!("FLAGS"));
         let mut any = false;
+        if let Some(notice) = race.current_notice() {
+            scratch.clear();
+            let _ = write!(scratch, " ");
+            if notice.time_ms > 0 {
+                let _ = write!(scratch, "+{}s ", notice.time_ms / 1000);
+            }
+            let car = race.cars[usize::from(notice.car)];
+            if !car.is_player {
+                let _ = write!(scratch, "{} ", car.name);
+            }
+            let _ = write!(scratch, "{} ", notice.kind.label());
+            let ink = if notice.kind == PenaltyKind::TrackLimitsWarning {
+                INK_WARN
+            } else {
+                INK_BAD
+            };
+            col = grid.put_str(col + 1, 4, scratch, ink, true);
+            any = true;
+        }
         if player.off_track {
             col = grid.put_str(col + 1, 4, " OFF TRACK ", INK_BAD, true);
             any = true;
@@ -988,13 +1008,23 @@ impl View {
             false,
             format_args!("{}", self.start_guidance),
         );
-        let _ = grid.put_str(
-            1,
-            4,
-            " Stay still after the third red light: moving before lights out is a jump start.",
-            INK_WARN,
-            false,
-        );
+        if race.jump_start {
+            let _ = grid.put_str(
+                1,
+                4,
+                " JUMP START - +5s penalty at lights out.",
+                INK_BAD,
+                true,
+            );
+        } else {
+            let _ = grid.put_str(
+                1,
+                4,
+                " Stay still after the third red light: moving before lights out is a jump start.",
+                INK_WARN,
+                false,
+            );
+        }
         let _ = col;
     }
 
@@ -1265,7 +1295,12 @@ impl View {
         );
         scratch.clear();
         write_lap_ms(scratch, s.last_lap_ms);
-        col = grid.put_str(col + 1, 2, scratch, INK_VALUE, true);
+        let last_ink = if s.last_lap_invalid {
+            INK_BAD
+        } else {
+            INK_VALUE
+        };
+        col = grid.put_str(col + 1, 2, scratch, last_ink, s.last_lap_invalid);
         col = put_fmt(
             grid,
             scratch,
@@ -1460,6 +1495,13 @@ impl View {
         let mut any = false;
         if s.off_track {
             col = grid.put_str(col + 1, 4, " OFF TRACK ", INK_BAD, true);
+            any = true;
+        }
+        if s.lap_invalid {
+            col = grid.put_str(col + 1, 4, " LAP INVALID ", INK_BAD, true);
+            any = true;
+        } else if s.last_lap_invalid {
+            col = grid.put_str(col + 1, 4, " LAST LAP INVALID ", INK_WARN, true);
             any = true;
         }
         if s.wheelspin {
@@ -2200,6 +2242,9 @@ mod tests {
     use engine::TrackId;
     use engine::car::{AeroDamage, Compound, WeatherPreset};
     use engine::input::{Bindings, Preset};
+    use engine::race::{
+        PenaltyKind, PenaltyNotice, RaceConfig, RacePhase, RaceSession, RaceSnapshot,
+    };
     use engine::session::{PitPhase, Session, SessionConfig};
 
     fn base_snapshot() -> SessionSnapshot {
@@ -2229,6 +2274,21 @@ mod tests {
         view.draw_hud(snapshot);
         let mut ansi = String::new();
         view.grid.render(ColourMode::TrueColor, &mut ansi);
+        strip_ansi(&ansi)
+    }
+
+    fn render_race_hud(race: &RaceSnapshot) -> String {
+        let track = load_track(TrackId::Monza).expect("Monza pack loads");
+        let bindings = Bindings::default();
+        let mut view = View::new(&track, 120, 30, &bindings, race.player.preset, race.weather);
+        view.set_title("130R | Monza | Quick Race | Advanced | Pro".to_string());
+        view.draw_race_hud(race);
+        let mut ansi = String::new();
+        view.grid.render(ColourMode::TrueColor, &mut ansi);
+        strip_ansi(&ansi)
+    }
+
+    fn strip_ansi(ansi: &str) -> String {
         let mut plain = String::with_capacity(ansi.len());
         let mut chars = ansi.chars();
         while let Some(ch) = chars.next() {
@@ -2320,5 +2380,127 @@ mod tests {
             "limiter prompt missing:\n{hud}"
         );
         assert!(!hud.contains("PIT ASSIST"));
+    }
+
+    #[test]
+    fn hud_shows_invalid_lap_state_and_race_penalty_notices() {
+        // Timed session HUD: invalid current lap and invalid last lap flags.
+        let mut snap = base_snapshot();
+        assert!(!snap.lap_invalid && !snap.last_lap_invalid);
+        assert!(!render_hud(&snap).contains("LAP INVALID"));
+        snap.lap_invalid = true;
+        let hud = render_hud(&snap);
+        assert!(hud.contains("LAP INVALID"), "invalid current lap:\n{hud}");
+        snap.lap_invalid = false;
+        snap.last_lap_invalid = true;
+        let hud = render_hud(&snap);
+        assert!(hud.contains("LAST LAP INVALID"), "invalid last lap:\n{hud}");
+
+        // Race HUD: each penalty kind shows its notice with the time added,
+        // and an AI penalty names the driver.
+        let track = load_track(TrackId::Monza).expect("Monza pack loads");
+        let mut race = RaceSession::new(track, RaceConfig::default()).snapshot();
+        assert!(race.current_notice().is_none());
+        assert!(!render_race_hud(&race).contains("+5s"));
+        let notices: [(PenaltyNotice, &str); 7] = [
+            (
+                PenaltyNotice {
+                    kind: PenaltyKind::TrackLimitsWarning,
+                    car: 0,
+                    time_ms: 0,
+                    tick: 100,
+                },
+                "TRACK LIMITS WARNING",
+            ),
+            (
+                PenaltyNotice {
+                    kind: PenaltyKind::TrackLimits,
+                    car: 0,
+                    time_ms: 5_000,
+                    tick: 100,
+                },
+                "+5s TRACK LIMITS",
+            ),
+            (
+                PenaltyNotice {
+                    kind: PenaltyKind::PitSpeeding,
+                    car: 0,
+                    time_ms: 5_000,
+                    tick: 100,
+                },
+                "+5s PIT SPEEDING",
+            ),
+            (
+                PenaltyNotice {
+                    kind: PenaltyKind::JumpStart,
+                    car: 0,
+                    time_ms: 5_000,
+                    tick: 100,
+                },
+                "+5s JUMP START",
+            ),
+            (
+                PenaltyNotice {
+                    kind: PenaltyKind::Collision,
+                    car: 0,
+                    time_ms: 5_000,
+                    tick: 100,
+                },
+                "+5s COLLISION",
+            ),
+            (
+                PenaltyNotice {
+                    kind: PenaltyKind::HeavyCollision,
+                    car: 0,
+                    time_ms: 10_000,
+                    tick: 100,
+                },
+                "+10s HEAVY COLLISION",
+            ),
+            (
+                PenaltyNotice {
+                    kind: PenaltyKind::ResetToTrack,
+                    car: 0,
+                    time_ms: 5_000,
+                    tick: 100,
+                },
+                "+5s RESET TO TRACK",
+            ),
+        ];
+        race.phase = RacePhase::Racing;
+        race.tick = 200;
+        for (notice, expected) in notices {
+            race.last_notice = Some(notice);
+            let hud = render_race_hud(&race);
+            assert!(
+                hud.contains(expected),
+                "notice {expected:?} missing from race HUD:\n{hud}"
+            );
+        }
+        race.last_notice = Some(PenaltyNotice {
+            kind: PenaltyKind::PitSpeeding,
+            car: 1,
+            time_ms: 5_000,
+            tick: 200,
+        });
+        let hud = render_race_hud(&race);
+        assert!(
+            hud.contains("+5s K. Vale PIT SPEEDING"),
+            "AI penalty names the driver:\n{hud}"
+        );
+        // The notice expires after PENALTY_NOTICE_MS ticks.
+        race.last_notice = Some(PenaltyNotice {
+            kind: PenaltyKind::ResetToTrack,
+            car: 0,
+            time_ms: 5_000,
+            tick: 0,
+        });
+        race.tick = 2_500;
+        assert!(race.current_notice().is_none());
+        let hud = render_race_hud(&race);
+        assert!(
+            !hud.contains("+5s RESET TO TRACK"),
+            "expired notice:\n{hud}"
+        );
     }
 }

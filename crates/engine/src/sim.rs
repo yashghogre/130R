@@ -184,8 +184,19 @@ pub struct DriveSim<T: TrackModel = TestTrack> {
     pub lap_start_tick: u64,
     pub last_lap_ms: Option<u64>,
     pub best_lap_ms: Option<u64>,
+    /// Time added to the current lap by manual resets, ms.
     pub penalty_ms: u64,
     pub resets: u32,
+    /// True when the current lap was invalidated by leaving the track.
+    pub lap_invalid: bool,
+    /// True when the last completed lap was invalid (never becomes a best lap).
+    pub last_lap_invalid: bool,
+    /// Timed sessions invalidate a lap on any out-of-track tick; races turn
+    /// this off and use track-limit strikes instead.
+    pub invalidate_laps: bool,
+    /// Time added to the current lap by one manual reset, ms (`RESET_PENALTY_MS`
+    /// in Time Trial; 0 in races, where reset is a race-time penalty).
+    pub reset_penalty_ms: u64,
     pub aero_requested: bool,
     pub boost_active: bool,
     /// Active pit limiter speed limit, km/h; `None` when the limiter is off.
@@ -231,6 +242,10 @@ impl<T: TrackModel> DriveSim<T> {
             best_lap_ms: None,
             penalty_ms: 0,
             resets: 0,
+            lap_invalid: false,
+            last_lap_invalid: false,
+            invalidate_laps: true,
+            reset_penalty_ms: RESET_PENALTY_MS,
             aero_requested: false,
             boost_active: false,
             limiter_kmh: None,
@@ -272,7 +287,7 @@ impl<T: TrackModel> DriveSim<T> {
             self.car.state.brake_bias = self.car.params.default_brake_bias;
             self.car.grip_scale = 1.0;
             self.driver = DriverInput::new();
-            self.penalty_ms += RESET_PENALTY_MS;
+            self.penalty_ms += self.reset_penalty_ms;
             self.resets += 1;
             self.aero_requested = false;
             self.prev_s = pt.s;
@@ -371,30 +386,45 @@ impl<T: TrackModel> DriveSim<T> {
         let mut after = self
             .track
             .project_near(self.car.state.x, self.car.state.y, self.prev_s);
-        if !self
+        let in_pit = self
             .track
-            .in_pit_corridor(self.car.state.x, self.car.state.y)
-        {
+            .in_pit_corridor(self.car.state.x, self.car.state.y);
+        if !in_pit {
             after = self.resolve_wall_collision(after);
         }
         self.tick += 1;
 
-        if !reset_this_tick
+        let (car_x, car_z, car_yaw) = {
+            let state = &self.car.state;
+            (state.x, state.y, state.yaw)
+        };
+        let touches_track = self
+            .track
+            .car_touches_track(car_x, car_z, car_yaw, Some(self.prev_s));
+        self.off_track = !touches_track && !in_pit;
+        let invalidates = self.off_track && self.invalidate_laps;
+
+        let crossed_line = !reset_this_tick
             && self.prev_s > LAP_LINE_BEHIND_FRACTION * self.track.length_m()
-            && after.s < LAP_LINE_AHEAD_FRACTION * self.track.length_m()
-        {
+            && after.s < LAP_LINE_AHEAD_FRACTION * self.track.length_m();
+        if crossed_line {
             let lap_ms = (self.tick - self.lap_start_tick) * TICK_MS + self.penalty_ms;
+            let lap_invalid = self.lap_invalid || invalidates;
+            self.last_lap_invalid = lap_invalid;
             self.laps_completed += 1;
             self.last_lap_ms = Some(lap_ms);
-            self.best_lap_ms = Some(self.best_lap_ms.map_or(lap_ms, |best| best.min(lap_ms)));
+            if !lap_invalid {
+                self.best_lap_ms = Some(self.best_lap_ms.map_or(lap_ms, |best| best.min(lap_ms)));
+            }
             self.lap_start_tick = self.tick;
             self.penalty_ms = 0;
+            // A car still outside the track at the line starts the new lap
+            // invalid too; a valid new lap starts clean.
+            self.lap_invalid = invalidates;
+        } else if invalidates {
+            self.lap_invalid = true;
         }
 
-        self.off_track = !self.track.is_on_track(after.s, after.d)
-            && !self
-                .track
-                .in_pit_corridor(self.car.state.x, self.car.state.y);
         if self.off_track {
             self.off_track_ticks += 1;
             self.off_track_recovery_ticks += 1;
@@ -640,6 +670,10 @@ impl<T: TrackModel> DriveSim<T> {
         fnv.write_u64(self.best_lap_ms.unwrap_or(u64::MAX));
         fnv.write_u64(self.penalty_ms);
         fnv.write_u64(u64::from(self.resets));
+        fnv.write_u64(u64::from(self.lap_invalid));
+        fnv.write_u64(u64::from(self.last_lap_invalid));
+        fnv.write_u64(u64::from(self.invalidate_laps));
+        fnv.write_u64(self.reset_penalty_ms);
         fnv.write_f64(self.car.tyre_wear);
         fnv.write_u64(u64::from(self.car.compound.as_u8()));
         fnv.write_u64(u64::from(self.car.weather.as_u8()));

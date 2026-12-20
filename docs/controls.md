@@ -40,7 +40,7 @@ their definition in `crates/engine/src/car.rs`, `crates/engine/src/input.rs` or
 | `Tab` | MFD next page | Cycles Brakes → Differential → Energy → Info → Pit → Brakes. |
 | `;` / `'` | MFD select up / down | Moves the selected row on the current page. |
 | `,` / `.` | MFD adjust down / up | Changes the selected value. |
-| `R` | Reset to track | Returns to the centreline and adds 5 s to the current lap. |
+| `R` | Reset to track | Returns to the centreline. Time Trial adds 5 s to the current lap; a Quick Race adds a +5 s race-time penalty (`+5s RESET TO TRACK`) served at the end. |
 | `H` | HUD detail | Canonical action (display detail toggle arrives with the HUD detail pass). |
 | `T` | Radio | Canonical action reserved for team radio messages. |
 | `\` | Pit limiter | Advanced: toggles the limiter on/off; caps throttle at the circuit's pit speed limit (80 km/h). Beginner: ignored (Pit Assist engages it automatically in the pit lane). |
@@ -77,8 +77,8 @@ Aero damage and releases the car back onto the circuit.
 | Full racing line | research §7.1; track pack `racing_line` | Textmode draws a coloured `•` along the racing line over the road (red braking, amber coast/steady, green full throttle); the 3D view adds a 0.7 m ribbon along the racing line offset, 0.05 m above the road, in the same three colours; the HUD flags row shows `RACING LINE ON`. Hidden in Advanced | Textmode PTY test sees `•` only for Beginner; fake-Kitty 3D view PTY test sees `RACING LINE ON` and reduced hints only for Beginner |
 | Automatic Active Aero | spec Beginner preset | Straight Mode on full throttle inside a Straight Mode zone; closes on braking (including automatic braking), lifting or zone end | Lap spends 14,978 ticks in Straight Mode with no toggle key; Advanced stays in Corner Mode without `X` |
 | Automatic Overtake Mode and energy | spec 2026 energy rules | Overtake Mode switches on for any lap unlocked at the detection point and ignores the manual toggle; deployment and harvesting stay automatic; Boost still deploys only while its hold key is held | With a 0.9 s gap, lap 2 starts with `overtake_available` and `overtake_active` true and a 4.5 MJ capacity, no manual key; Advanced lap 2 stays inactive until `Z`. Holding `Space` with throttle adds 150 kW (750 → 900 kW) and drains about 30 kJ more in 0.2 s |
-| Off-track recovery | research §7.1 (auto-reset with time loss) | After 1.0 s continuously off the track, the car is placed on the centreline at its current station, facing forward and at rest. No lap-time penalty is added; losing speed is the time loss. Counts as a reset on the HUD | Recovery fires 998 ms after the first off-track tick, `d = 0`, speed 0, clock unchanged except elapsed ticks; Advanced stays off track with 0 resets |
-| Pit Assist | research §5.3, §7.1; tuned in `session.rs` | In the pit lane, ignores player pedals/steering: follows the lane path (0.45 s lookahead, 7–24 m), engages the limiter for the whole visit, brakes to the limit and to `sqrt(2 × 9.0 × distance_to_box)`, holds the brake for the 2 s stop, fits the chosen Compound, repairs Aero damage, releases at the limit and hands back on rejoining the track | Beginner Monza stop: 2.000 s stationary, lane tarmac max 79.2 km/h against the 80 km/h limit, wear 17.31% before the stop and 0.00% at release, heavy damage repaired, chosen Hard Compound fitted; clean two-lap pit loss 24.418 s (246.560 s vs 222.142 s staying out) |
+| Off-track recovery | research §7.1 (auto-reset with time loss) | After 1.0 s continuously off the track, the car is placed on the centreline at its current station, facing forward and at rest. No lap-time penalty is added; losing speed is the time loss, and in timed sessions the excursion invalidates the lap. Counts as a reset on the HUD. Off track means no part of the car touches the track-limit boundary or tarmac inside it | Recovery fires about one second after the first off-track tick, `d = 0`, speed 0, clock unchanged except elapsed ticks; Advanced stays off track with 0 resets |
+| Pit Assist | research §5.3, §7.1; tuned in `session.rs` | In the pit lane, ignores player pedals/steering: follows the lane path (0.45 s lookahead, 7–24 m), engages the limiter for the whole visit, brakes to the limit and to `sqrt(2 × 9.0 × distance_to_box)`, holds the brake for the 2 s stop, fits the chosen Compound, repairs Aero damage, releases at the limit and hands back on rejoining the track. Exempt from the race pit-speeding penalty because it owns the throttle and brakes automatically | Beginner Monza stop: 2.000 s stationary, clean lane speed at most 80.6 km/h off the track ribbon against the 80 km/h limit (+1.0 km/h tolerance), wear 17.31% before the stop and 0.00% at release, heavy damage repaired, chosen Hard Compound fitted; clean two-lap pit loss 24.418 s (246.560 s vs 222.142 s staying out) |
 
 **Measured clean Beginner lap (headless Monza, Dry, Soft, scripted driver
 using only `W` throttle, `A`/`D` steering and the automatic aids):** lap 1
@@ -111,13 +111,23 @@ glyphs) with the scheme's guidance and the live launch revs.
 
 - **Jump start**: releasing the clutch (Advanced) so the car moves after the
   third red light and before lights out is recorded in the race snapshot
-  (`jump_start`, `jump_start_tick`); the HUD shows `JUMP START`. Moving before
-  the third light is not flagged until the third light comes on. Race control
-  adds the time penalty in ticket 15; this version only records the offence and
-  resets the lap clock at lights out.
+  (`jump_start`, `jump_start_tick`); the start HUD shows `JUMP START - +5s
+  penalty at lights out.` Moving before the third light is not flagged until
+  the third light comes on. Race control serves the **+5 s** penalty at lights
+  out (`+5s JUMP START` notice) and resets the lap clock at lights out.
 - **Lap timing**: the first crossing of the start line from the grid is the
   roll-off and is not a lap; lap 1 is timed from lights out to the first full
   lap crossing.
+- **Track limits and penalties** in Quick Race: leaving the track is out when
+  no part of the car touches the track-limit boundary or track inside it. The
+  first excursion is a warning, the third strike and every strike after adds
+  +5 s; pit-lane speeding +5 s (dedicated lane tarmac above 80 + 1 km/h, not
+  Pit Assist); jump start +5 s; causing a collision +5 s or +10 s for a heavy
+  hit; reset to track +5 s. Every penalty shows a HUD notice and is added to
+  the final race time for player and AI (shown in the results `PEN` column).
+  In timed sessions (Time Trial, Qualifying) an out-of-track lap is
+  invalidated instead: `lap_invalid` / `last_lap_invalid` on the snapshot and
+  `LAP INVALID` / `LAST LAP INVALID` on the Time Trial HUD.
 - Full numbers and the measured launch table are in [race.md](race.md).
 
 ## Active Aero
@@ -321,6 +331,9 @@ The session HUD (Textmode and the 3D view's five top text rows) shows:
   the pit lane to switch it on.
 - `PIT ASSIST`, `STOP IN PIT BOX`, `PIT STOP 1.2s` (countdown while stationary)
   and `PIT RELEASE` — pit visit prompts in the flags row.
+- `LAP INVALID` — the current Time Trial lap has left the track and will not
+  become a record or Ghost; `LAST LAP INVALID` — the last completed lap was
+  invalid and its time is shown in red on the `LAST` row.
 
 In **Quick Race** the same five HUD rows carry race information instead of the
 Time Trial lap, sector and delta rows:
@@ -337,11 +350,17 @@ Time Trial lap, sector and delta rows:
 - Flags row additions: `LIGHTS OUT` (first 2 s of the race), `FINAL LAP`,
   `JUMP START`, `BOGGED DOWN`, `OVER-REV SPIN`, plus the usual off-track,
   wheelspin, lock-up, high Tyre wear, Aero damage and pit prompts.
+- Penalty notices come first in the flags row for 4.0 s after issue:
+  `TRACK LIMITS WARNING` (first strike), `+5s TRACK LIMITS` (third strike and
+  later), `+5s PIT SPEEDING`, `+5s JUMP START`, `+5s COLLISION`,
+  `+10s HEAVY COLLISION`, `+5s RESET TO TRACK`; an AI penalty includes the
+  driver name (for example `+5s K. Vale PIT SPEEDING`).
 - Textmode draws AI cars as heading arrows in their team colours (blue,
   orange, green, purple, teal) around the player's yellow arrow; the 3D view
   renders all six cars (the player's car has the yellow driver marker) and the
   same top HUD rows. The results screen replaces the race view when the player
-  crosses the line on the final lap (see [race.md](race.md)).
+  crosses the line on the final lap (see [race.md](race.md)); its `PEN` column
+  shows each car's total time penalty.
 
 ## Tests
 
@@ -358,14 +377,16 @@ Time Trial lap, sector and delta rows:
   impacts, Aero damage loads and repair, the MFD Pit page, log replay through a
   stop, and the pit entry trigger on every circuit; see
   [pit-damage.md](pit-damage.md)). Quick Race, launch, jump start and AI
-  behaviour are covered by 15 tests in `crates/engine/tests/race.rs`; see
-  [race.md](race.md).
+  behaviour are covered by 15 tests in `crates/engine/tests/race.rs`, and
+  out-of-track detection, lap invalidation and every race penalty by 9 tests
+  in `crates/engine/tests/penalties.rs`; see [race.md](race.md).
 - Terminal boundary: `crates/cli/tests/terminal.rs`
   (`monza_hud_shows_2026_controls_and_mfd_adjusts_without_pausing`,
   `textmode_shows_pit_lane_box_stop_and_release_states_and_damage_repair`,
   `settings_rebinds_overtake_mode_and_persists_the_new_key`,
   `setup_light_and_heavy_rain_force_compounds_and_show_wet_textmode_state`,
-  `dry_setup_defaults_to_medium_and_player_can_pick_soft`) and
+  `dry_setup_defaults_to_medium_and_player_can_pick_soft`,
+  `quick_race_advanced_reset_shows_penalty_notice_and_results_penalty`) and
   `crates/cli/tests/view3d.rs`
   (`three_d_view_hud_shows_2026_controls_and_mfd_rows`,
   `three_d_view_shows_pit_box_stop_release_hud_and_damage_repair`,
@@ -375,4 +396,6 @@ Time Trial lap, sector and delta rows:
   plus the existing flap-mesh test and the unit tests in `src/view3d.rs`,
   `src/textmode.rs` and `src/session_ui.rs`; Textmode Quick Race terminal tests
   `quick_race_setup_lists_and_changes_every_option` and
-  `quick_race_beginner_textmode_shows_lights_race_hud_and_results`).
+  `quick_race_beginner_textmode_shows_lights_race_hud_and_results`). The unit
+  test `hud_shows_invalid_lap_state_and_race_penalty_notices` in
+  `src/session_ui.rs` covers the invalid-lap flags and every HUD notice text.

@@ -119,6 +119,25 @@ hash.
     follows the lane back onto the circuit.
   A clean Beginner entry slows to the lane limit on the approach before the
   entry line; Pit Assist also brakes for the box if the car arrives faster.
+- **Pit speeding (race control, Quick Race only):** a race adds **+5 s**
+  (`+5s PIT SPEEDING`, `PIT_SPEEDING_PENALTY_MS`) once per speeding episode
+  when the car is in the pit lane, its centre is off the track ribbon on the
+  dedicated lane tarmac inside the pit corridor (past the entry overlap, i.e.
+  after the pit entry limiter line), and its speed is above the circuit's
+  `pit_lane.speed_limit_kmh` (80 km/h) plus
+  `PIT_SPEEDING_TOLERANCE_KMH = 1.0` km/h, so above 81.0 km/h. Measuring only
+  on dedicated lane tarmac excludes the entry overlap where the car may still
+  be braking from racing speed. Beginner's Pit Assist is exempt because it
+  owns the throttle and brakes automatically in the lane; Advanced drivers
+  and AI cars are penalised. The flag clears below the threshold or when the
+  car leaves the lane, so a second speeding episode costs another +5 s. The
+  penalty and notice rules are in [race.md](race.md).
+  - Measured (headless Monza tests, 200 m from the lane entry): Advanced at
+    110 km/h gets +5 s once (still 5,000 ms five ticks later); Advanced at 70 km/h gets nothing; Beginner Pit Assist entering at
+    110 km/h gets nothing (exempt); an AI car at 110 km/h gets +5 s once. A
+    clean Beginner Pit Assist stop peaks at or below 80.6 km/h off the track
+    ribbon (inside the 81.0 km/h threshold), and clean five-lap Pro AI pit
+    stops end with 0 penalties and 0 track-limit strikes.
 - **Advanced manual stop:** the driver presses `\` to switch the limiter on
   before the entry line (the HUD shows `PIT LIMITER OFF` as a prompt while in
   the lane without it), steers along the lane, brakes for the box, waits for
@@ -278,4 +297,5 @@ laps and last lap time.
   covers the HUD damage state, `TYRE WEAR HIGH` and pit prompts.
 - `docs/controls.md` lists the limiter key, MFD Pit page and updated HUD
   signals; `docs/tyres-weather.md` notes that a pit stop fits the fresh
-  Compound.
+  Compound. Pit-speeding penalties and their measured cases are covered by
+  `crates/engine/tests/penalties.rs` (see [race.md](race.md)).
