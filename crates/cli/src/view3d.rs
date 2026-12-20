@@ -29,7 +29,7 @@ use crate::render::car::{
     CarMesh, CarVisual, INSTANCES_PER_CAR, WHEEL_RADIUS_M, push_car_instances, team_palette,
 };
 use crate::render::math::Vec3;
-use crate::render::scenery::{build_monza, elevation_at};
+use crate::render::scenery::{build_scene, elevation_at};
 use crate::render::{FrameParams, Instance, Renderer};
 use crate::session_ui::{self, PauseState, SessionOutcome, View};
 use crate::textmode::{INK_ACCENT, INK_DIM};
@@ -188,7 +188,7 @@ fn run_inner(
     }
 
     crate::debug_log::log("3D view: building scenery mesh");
-    let world = build_monza(track);
+    let world = build_scene(track);
     let car_mesh = CarMesh::build();
     crate::debug_log::log("3D view: scenery built; creating renderer");
     let initial_dims = tier::dims(settings.resolution_tier);
@@ -626,7 +626,7 @@ fn run_loop(
         calibration: config.calibration,
         substeps: config.substeps,
         seed: config.seed,
-        track: TrackId::Monza,
+        track: TrackId::for_circuit(&track.pack().circuit).unwrap_or_default(),
         actions: actions_log,
     };
     Ok(Some((outcome, log)))

@@ -1,5 +1,5 @@
 //! Textmode cell-grid presenter: a reused cell grid, a palette that renders in
-//! 24-bit colour or 256-colour fallback, and the static Monza map layer.
+//! 24-bit colour or 256-colour fallback, and the static track map layer.
 
 use std::env;
 use std::f64::consts::PI;
@@ -271,8 +271,9 @@ enum MapOrientation {
     Rotated,
 }
 
-/// Static Monza map rasterised once per terminal size, plus the transform from
-/// world metres to cells for drawing the car.
+/// Static track map rasterised once per terminal size from any track pack's
+/// centreline, plus the transform from world metres to cells for drawing the
+/// car. Bridges (the Suzuka overpass) are marked with a `╬` glyph.
 pub struct TrackMap {
     cols: usize,
     map_rows: usize,
@@ -345,6 +346,13 @@ impl TrackMap {
         for (index, sector) in pack.sectors.iter().enumerate().take(2) {
             let marker = char::from_digit(index as u32 + 1, 10).unwrap_or('|');
             map.cross_line(track, sector.end_s_m, INK_SECTOR, marker);
+        }
+        // Mark each bridge at the middle of its span so the figure of eight
+        // reads as an overpass on the map.
+        for bridge in &pack.features.bridges {
+            let frame = track.frame(0.5 * (bridge.start_s_m + bridge.end_s_m));
+            let (col, row) = map.cell_of(frame.x, frame.z);
+            map.put_base(col, row, '╬', INK_WARN, true);
         }
         map
     }

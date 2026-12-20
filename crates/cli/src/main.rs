@@ -135,7 +135,7 @@ fn run_game() -> ExitCode {
             }
         };
         let settings = engine::profile::Settings::default();
-        return match session_ui::run(&settings.bindings, &settings) {
+        return match session_ui::run("monza", &settings.bindings, &settings) {
             Ok(_) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("130r: {err}");
@@ -175,6 +175,9 @@ enum Screen {
     MainMenu {
         selected: usize,
         message: Option<String>,
+    },
+    CircuitPicker {
+        selected: usize,
     },
     Settings {
         selected: usize,
@@ -267,19 +270,32 @@ impl App {
             return Ok(Flow::Quit);
         }
 
-        // Time Trial is the first playable session: Monza in Textmode.
-        if key.code == KeyCode::Enter && matches!(self.screen, Screen::MainMenu { selected: 0, .. })
-        {
-            let settings = self.profile().settings.clone();
-            let outcome = session_ui::run(&settings.bindings, &settings)?;
-            self.screen = Screen::MainMenu {
-                selected: 0,
-                message: None,
-            };
-            return Ok(match outcome {
-                session_ui::SessionOutcome::QuitToMenu => Flow::Continue,
-                session_ui::SessionOutcome::QuitApp => Flow::Quit,
-            });
+        if let Screen::CircuitPicker { selected } = &mut self.screen {
+            match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => *selected = (*selected + 1).min(session_ui::CIRCUITS.len() - 1),
+                KeyCode::Esc => {
+                    self.screen = Screen::MainMenu {
+                        selected: 0,
+                        message: None,
+                    };
+                }
+                KeyCode::Enter => {
+                    let circuit = session_ui::CIRCUITS[*selected].0;
+                    let settings = self.profile().settings.clone();
+                    let outcome = session_ui::run(circuit, &settings.bindings, &settings)?;
+                    self.screen = Screen::MainMenu {
+                        selected: 0,
+                        message: None,
+                    };
+                    return Ok(match outcome {
+                        session_ui::SessionOutcome::QuitToMenu => Flow::Continue,
+                        session_ui::SessionOutcome::QuitApp => Flow::Quit,
+                    });
+                }
+                _ => {}
+            }
+            return Ok(Flow::Continue);
         }
 
         match &mut self.screen {
@@ -311,6 +327,9 @@ impl App {
                 KeyCode::Up => *selected = selected.saturating_sub(1),
                 KeyCode::Down => *selected = (*selected + 1).min(MAIN_ITEMS.len() - 1),
                 KeyCode::Enter => match *selected {
+                    0 => {
+                        self.screen = Screen::CircuitPicker { selected: 0 };
+                    }
                     4 => {
                         self.screen = Screen::Settings {
                             selected: 0,
@@ -500,6 +519,8 @@ impl App {
                     }
                 }
             }
+            // Handled above before the session starts.
+            Screen::CircuitPicker { .. } => {}
         }
         Ok(Flow::Continue)
     }
@@ -510,6 +531,7 @@ impl App {
             Screen::MainMenu { selected, message } => {
                 self.main_menu_lines(*selected, message.as_deref())
             }
+            Screen::CircuitPicker { selected } => self.circuit_picker_lines(*selected),
             Screen::Settings { selected, message } => {
                 self.settings_lines(*selected, message.as_deref())
             }
@@ -561,6 +583,17 @@ impl App {
             lines.push(String::new());
             lines.push(format!("  {message}"));
         }
+        lines
+    }
+
+    fn circuit_picker_lines(&self, selected: usize) -> Vec<String> {
+        let mut lines = vec!["  130R - Time Trial - Circuit".to_string(), String::new()];
+        for (index, (circuit, _)) in session_ui::CIRCUITS.iter().enumerate() {
+            let marker = if index == selected { ">" } else { " " };
+            lines.push(format!("  {marker} {}", session_ui::circuit_label(circuit)));
+        }
+        lines.push(String::new());
+        lines.push("  Up/Down select   Enter start   Esc back".to_string());
         lines
     }
 
@@ -838,8 +871,8 @@ fn run_replay(args: &[String]) -> ExitCode {
             };
             let result = match log.track {
                 TrackId::TestTrack => engine::sim::replay_log(&log),
-                TrackId::Monza => {
-                    let track = match session_ui::load_monza() {
+                TrackId::Monza | TrackId::Suzuka => {
+                    let track = match session_ui::load_track(log.track.label()) {
                         Ok(track) => track,
                         Err(err) => {
                             eprintln!("130r: {err}");

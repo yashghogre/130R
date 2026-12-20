@@ -359,6 +359,9 @@ fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
 fn enter_time_trial(session: &mut PtyTerminal) {
     session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
     session.send(b"\r");
+    // Time Trial opens the circuit picker; Monza is the first entry.
+    session.wait_for_screen(&["130R - Time Trial - Circuit", "Monza", "Suzuka"]);
+    session.send(b"\r");
 }
 
 #[test]

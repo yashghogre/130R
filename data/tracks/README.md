@@ -32,23 +32,24 @@ cargo run -p track-import
 
 ## Production packs
 
-`*.json` directly in this folder (currently `monza.json`) are shipped track
-packs (`130r.track-pack/1`). They are loaded and validated through the public
-library API (`engine::track::TrackPack::load`), and the CI test
-`every_shipped_track_pack_passes_validation` in
+`*.json` directly in this folder (currently `monza.json` and `suzuka.json`)
+are shipped track packs (`130r.track-pack/1`). They are loaded and validated
+through the public library API (`engine::track::TrackPack::load`), and the CI
+test `every_shipped_track_pack_passes_validation` in
 `crates/engine/tests/track.rs` validates every shipped pack.
 
-`monza.json` is generated from the reviewed draft plus curated Monza metadata
+Each pack is generated from the reviewed draft plus curated circuit metadata
 by the developer-only authoring tool. The tool validates the pack with the
 public validator before writing it:
 
 ```sh
-cargo run -p track-author
+cargo run -p track-author                       # Monza (default)
+cargo run -p track-author -- --circuit suzuka   # Suzuka
 ```
 
-The command reads `data/tracks/drafts/monza.json` and overwrites
-`data/tracks/monza.json`; pass `--draft <path>` / `--out <path>` to use other
-paths. The committed file is the reviewed output and is tracked data.
+The command reads `data/tracks/drafts/<circuit>.json` and overwrites
+`data/tracks/<circuit>.json`; pass `--draft <path>` / `--out <path>` to use
+other paths. The committed files are the reviewed output and are tracked data.
 
 ### Schema (`130r.track-pack/1`)
 
@@ -57,7 +58,8 @@ seconds. Top-level fields:
 
 - `format`: `"130r.track-pack/1"`.
 - `circuit`, `name`, `official_length_m`: circuit id, display name and the
-  official lap length the validator measures against (Monza 5793.0 m).
+  official lap length the validator measures against (Monza 5793.0 m, Suzuka
+  5807.0 m).
 - `provenance`: source, source URL, query, OSM snapshot timestamp, `license`
   (ODbL 1.0) and `attribution`, flags
   `official_f1_fia_maps_or_satellite_imagery_used` (must be false) and
@@ -115,7 +117,8 @@ seconds. Top-level fields:
 - `scenery_anchors`: 3D-view anchors (`kind`, `label`, `s_m`, `lateral_m`,
   `x`, `z`); all kinds except `start_gantry` sit off the track surface.
 - `features`: `bridges` and `tunnels` spans (`name`, `start_s_m`, `end_s_m`,
-  `clearance_m`); both empty for Monza.
+  `clearance_m`); both empty for Monza, one bridge (`crossover_overpass`,
+  4966–5022 m, 5.0 m clearance) for Suzuka.
 
 ### Geometry and direction conventions
 
@@ -139,6 +142,9 @@ them joined together. It rejects:
 
 - unclosed centrelines (`closed: false`, a closing segment outside 2–5 m, or
   a spacing jump between consecutive points);
+- self-intersecting centrelines unless a bridge or tunnel span covers one of
+  the two crossing roads (the Suzuka figure-of-eight overpass; Monza has no
+  crossings);
 - lap lengths outside ±1 % of `official_length_m` (0.5 % is the tighter
   design target; Monza is +0.068 %) and a stored `length_m` that does not
   match the points;
@@ -179,3 +185,40 @@ Sourced values are marked `sourced` or `OpenStreetMap` in
   the line curvature with assumed 35 m/s² lateral, 30 m/s² braking and
   11 m/s² acceleration limits, 340 km/h top speed). The model is a baseline
   for the AI, not measured telemetry.
+
+### Suzuka pack: sourced versus estimated
+
+Sourced values are marked `sourced` or `OpenStreetMap` in
+`provenance.field_sources`; everything hand-authored or computed is marked
+`estimated`:
+
+- **Sourced**: main-course centreline geometry (40 OSM ways via Overpass,
+  snapshot `2026-12-17T08:44:27Z`, ODbL 1.0, © OpenStreetMap contributors);
+  the start/finish node 311839292 (middle node of main-straight way
+  183391665), confirmed against the 2026 FIA sector lengths below; the three
+  sector lengths from 2026 FIA Japanese Grand Prix circuit data (sector 1
+  2.184 km ending about 110 m before Turn 8, sector 2 2.526 km ending about
+  270 m before Turn 15, sector 3 1.097 km); the two 2026 Straight Mode zones
+  (start/finish straight from 100 m after Turn 18, and the T14–T15 back
+  straight from 70 m after Turn 14 to 130R); the Overtake Mode placement
+  (detection at Turn 17 exit, activation at the Turn 18 apex); the overpass
+  location (OSM way 175231434, `bridge=yes`, `layer=1`, where the back
+  straight at about 4994.5 m crosses the Degner–hairpin section at about
+  2614.5 m); the right-hand pit lane layout from OSM way 120917578; the
+  80 km/h pit-lane limit from the 2026 pit-lane rule.
+- **Estimated (hand-authored in `crates/track-author/src/suzuka.rs`)**:
+  track widths (10–15 m total), elevation anchors (spanning the published
+  ~40.4 m change, lowest between Turns 1 and 2 at 780 m and highest just out
+  of Spoon at 4190 m; the back straight sits about 7.5 m above the lower road
+  at the overpass), sector boundary stations, corner entry/apex/exit stations,
+  20 grid slots, pit entry/exit stations, lane offsets and 20 boxes, kerb and
+  run-off placement and widths, barrier offsets and kinds, scenery anchors,
+  bridge deck boundaries and clearance, and the station boundaries of the
+  zones and Overtake points.
+- **Estimated (computed)**: track-limit boundary, racing line and speed
+  profile, with the same model as Monza (estimated lap about 89.4 s).
+- **Figure of eight**: the centreline crosses itself once. The validator
+  accepts a crossing only when a bridge or tunnel span covers one of the two
+  roads; the 3D view draws the deck, girders, parapets and piers, and
+  simulation projection (`TrackGeometry::project_near`) keeps a car on its
+  own layer through the crossing.

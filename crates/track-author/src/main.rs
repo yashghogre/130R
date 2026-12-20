@@ -1,12 +1,15 @@
 //! Developer-only authoring tool for production track packs.
 //!
-//! It reads the reviewed OpenStreetMap draft (`data/tracks/drafts/monza.json`)
-//! and writes `data/tracks/monza.json` from the draft centreline plus the
-//! curated Monza metadata in `monza.rs`. The generated pack is validated with
-//! the public library validator before it is written.
+//! It reads a reviewed OpenStreetMap draft (`data/tracks/drafts/<circuit>.json`)
+//! and writes the production pack (`data/tracks/<circuit>.json`) from the draft
+//! centreline plus the curated metadata in `monza.rs` or `suzuka.rs`. The
+//! generated pack is validated with the public library validator before it is
+//! written.
 
 mod monza;
+mod pack;
 mod racing_line;
+mod suzuka;
 
 use std::fs;
 use std::path::Path;
@@ -15,8 +18,8 @@ use std::process::ExitCode;
 
 use serde::Deserialize;
 
-const DEFAULT_DRAFT: &str = "data/tracks/drafts/monza.json";
-const DEFAULT_OUT: &str = "data/tracks/monza.json";
+const DEFAULT_CIRCUIT: &str = "monza";
+const USAGE: &str = "usage: track-author [--circuit monza|suzuka] [--draft <path>] [--out <path>]";
 
 #[derive(Debug, Deserialize)]
 pub struct Draft {
@@ -76,35 +79,51 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<String, String> {
-    let mut draft_path = PathBuf::from(DEFAULT_DRAFT);
-    let mut out_path = PathBuf::from(DEFAULT_OUT);
+    let mut circuit = DEFAULT_CIRCUIT.to_string();
+    let mut draft_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--circuit" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--circuit needs monza or suzuka".to_string())?;
+                match value.as_str() {
+                    "monza" | "suzuka" => circuit = value,
+                    other => {
+                        return Err(format!("unknown circuit `{other}`; {USAGE}"));
+                    }
+                }
+            }
             "--draft" => {
                 let value = args
                     .next()
                     .ok_or_else(|| "--draft needs a path".to_string())?;
-                draft_path = PathBuf::from(value);
+                draft_path = Some(PathBuf::from(value));
             }
             "--out" => {
                 let value = args
                     .next()
                     .ok_or_else(|| "--out needs a path".to_string())?;
-                out_path = PathBuf::from(value);
+                out_path = Some(PathBuf::from(value));
             }
             other => {
-                return Err(format!(
-                    "unknown argument `{other}`; usage: track-author [--draft <path>] [--out <path>]"
-                ));
+                return Err(format!("unknown argument `{other}`; {USAGE}"));
             }
         }
     }
+    let draft_path =
+        draft_path.unwrap_or_else(|| PathBuf::from(format!("data/tracks/drafts/{circuit}.json")));
+    let out_path = out_path.unwrap_or_else(|| PathBuf::from(format!("data/tracks/{circuit}.json")));
     let draft_text = fs::read_to_string(&draft_path)
         .map_err(|err| format!("could not read {}: {err}", draft_path.display()))?;
     let draft: Draft = serde_json::from_str(&draft_text)
         .map_err(|err| format!("could not parse {}: {err}", draft_path.display()))?;
-    let pack = monza::build(&draft);
+    let pack = match circuit.as_str() {
+        "suzuka" => suzuka::build(&draft),
+        _ => monza::build(&draft),
+    };
     pack.validate().map_err(|problems| {
         format!(
             "generated pack failed validation:\n  {}",

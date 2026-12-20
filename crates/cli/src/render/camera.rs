@@ -72,12 +72,22 @@ pub struct CameraPose {
 impl CameraPose {
     pub fn look_at(eye: Vec3, target: Vec3, fov_y_rad: f32, aspect: f32) -> Self {
         let forward = (target - eye).normalized();
-        let right = forward.cross(Vec3::UP).normalized();
-        let up = right.cross(forward);
+        // Track data uses x east, z north, y up: with y up that is a
+        // left-handed frame in which left of travel is (-tangent_z, tangent_x).
+        // Screen right is therefore up × forward; the ordinary right-handed
+        // forward × up would show every circuit mirrored left to right.
+        let right = Vec3::UP.cross(forward).normalized();
+        let up = forward.cross(right);
         let tan_half_y = (fov_y_rad * 0.5).tan();
         let tan_half_x = tan_half_y * aspect;
         let proj = Mat4::perspective(fov_y_rad, aspect, NEAR_M, FAR_M);
-        let view = Mat4::look_at(eye, target, Vec3::UP);
+        // Same layout as `Mat4::look_at`, with right = up × forward.
+        let view = Mat4::from_cols(
+            [right.x, up.x, -forward.x, 0.0],
+            [right.y, up.y, -forward.y, 0.0],
+            [right.z, up.z, -forward.z, 0.0],
+            [-right.dot(eye), -up.dot(eye), forward.dot(eye), 1.0],
+        );
         Self {
             eye,
             target,
@@ -283,6 +293,27 @@ mod tests {
         );
         // The car pose is read-only: camera math never mutates it.
         assert_eq!(turned.yaw, 1.0);
+    }
+
+    #[test]
+    fn a_point_on_the_tracks_right_projects_to_the_right_of_the_screen() {
+        // Heading +x: the track's left normal (-tangent_z, tangent_x) is +z,
+        // so the track's right is -z and must land on the right of the screen.
+        let rig = CameraRig::new(Camera::Chase);
+        let view = rig.pose_now(&pose(), 0.0, 16.0 / 9.0);
+        let right_point = view.view_proj.transform_vec4([10.0, 4.5, -21.0, 1.0]);
+        let left_point = view.view_proj.transform_vec4([10.0, 4.5, -19.0, 1.0]);
+        let right_ndc_x = right_point[0] / right_point[3];
+        let left_ndc_x = left_point[0] / left_point[3];
+        assert!(
+            right_ndc_x > 0.0,
+            "a point on the track's right projected to ndc x {right_ndc_x}"
+        );
+        assert!(
+            left_ndc_x < 0.0,
+            "a point on the track's left projected to ndc x {left_ndc_x}"
+        );
+        assert!(view.right.z < -0.9, "camera right vector {:?}", view.right);
     }
 
     #[test]

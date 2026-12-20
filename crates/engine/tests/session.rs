@@ -693,3 +693,43 @@ fn advanced_session_shifts_eight_gears_and_reverses_with_throttle() {
     session.tick(up);
     assert_eq!(session.snapshot().gear, 1, "second upshift selects first");
 }
+
+#[test]
+fn input_log_round_trips_the_suzuka_track_id() {
+    assert_eq!(
+        engine::log::TrackId::for_circuit("monza"),
+        Some(TrackId::Monza)
+    );
+    assert_eq!(
+        engine::log::TrackId::for_circuit("suzuka"),
+        Some(TrackId::Suzuka)
+    );
+    assert_eq!(engine::log::TrackId::for_circuit("cota"), None);
+
+    let log = InputLog {
+        preset: Preset::Advanced,
+        calibration: SteeringCalibration::X,
+        substeps: engine::DEFAULT_SUBSTEPS,
+        seed: 130,
+        track: TrackId::Suzuka,
+        actions: vec![
+            engine::ActionState::default().with(engine::ActionState::THROTTLE, true);
+            120
+        ],
+    };
+    let decoded = InputLog::from_bytes(&log.to_bytes()).expect("Suzuka log decodes");
+    assert_eq!(decoded, log);
+    assert_eq!(decoded.track.label(), "suzuka");
+    assert_eq!(TrackId::Suzuka.as_u8(), 2);
+    assert_eq!(TrackId::from_u8(2), Some(TrackId::Suzuka));
+
+    // A Suzuka log replays deterministically on the shipped Suzuka pack.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/tracks/suzuka.json");
+    let pack = engine::track::TrackPack::load(&path).expect("Suzuka pack loads");
+    let track = engine::track::TrackGeometry::new(pack);
+    let first = engine::session::replay_log(&track, &log);
+    let second = engine::session::replay_log(&track, &log);
+    assert_eq!(first, second);
+    assert_eq!(first.ticks, 120);
+    assert_eq!(first.off_track_ticks, 0);
+}

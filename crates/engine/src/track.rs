@@ -50,6 +50,12 @@ pub const GRID_EDGE_MARGIN_M: f64 = 0.5;
 pub const PIT_LANE_EDGE_MARGIN_M: f64 = 1.0;
 /// Minimum clearance between a barrier and the track edge, in metres.
 pub const BARRIER_EDGE_MARGIN_M: f64 = 0.25;
+/// Largest station step between consecutive simulation ticks when matching a
+/// projection to the layer the car is already on, in metres.
+const LAYER_CONTINUITY_MAX_STEP_M: f64 = 30.0;
+/// How much farther than the nearest track point a same-layer projection may
+/// be and still be preferred at a bridge or tunnel crossing, in metres.
+const LAYER_CONTINUITY_MARGIN_M: f64 = 25.0;
 
 impl fmt::Display for Side {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -471,6 +477,14 @@ pub trait TrackModel {
     fn centerline(&self, s_m: f64) -> (f64, f64, f64);
     /// Closest point on the centreline to world `(x, z)`.
     fn project(&self, x: f64, z: f64) -> TrackPoint;
+    /// Closest point on the centreline to world `(x, z)`, preferring the
+    /// layer the car is already on (`near_s`) where two parts of the circuit
+    /// cross at a bridge or tunnel. Tracks without crossings can use the
+    /// nearest point directly.
+    fn project_near(&self, x: f64, z: f64, near_s: f64) -> TrackPoint {
+        let _ = near_s;
+        self.project(x, z)
+    }
     /// True when lateral offset `d` is on the tarmac at `s`.
     fn is_on_track(&self, s_m: f64, d_m: f64) -> bool;
     /// True when `s` is inside a Straight Mode zone.
@@ -513,9 +527,23 @@ impl TrackGeometry {
         self.pack.width_profile.sample(s_m, self.samples.length_m())
     }
 
-    /// Projects world `(x, z)` onto the centreline: nearest vertex finds the
-    /// candidate segments, then an exact segment projection gives `s` and `d`.
+    /// Projects world `(x, z)` onto the centreline: every segment is projected
+    /// exactly and the nearest one gives `s` and `d`. At a figure-of-eight
+    /// crossing the nearest segment is the road the point sits on; use
+    /// [`TrackGeometry::project_near`] to keep a car on its layer.
     pub fn project(&self, x: f64, z: f64) -> TrackPoint {
+        self.project_with_hint(x, z, None)
+    }
+
+    /// Projects world `(x, z)` onto the centreline, preferring the layer that
+    /// contains `near_s` when two parts of the circuit cross at a bridge or
+    /// tunnel. A car on the upper road of an overpass therefore keeps the
+    /// upper station and a car on the lower road keeps the lower station.
+    pub fn project_near(&self, x: f64, z: f64, near_s: f64) -> TrackPoint {
+        self.project_with_hint(x, z, Some(near_s))
+    }
+
+    fn project_with_hint(&self, x: f64, z: f64, near_s: Option<f64>) -> TrackPoint {
         let frames = self.samples.frames();
         let count = frames.len();
         if count == 0 {
@@ -528,28 +556,12 @@ impl TrackGeometry {
                 d: (x - f.x) * f.left_x + (z - f.z) * f.left_z,
             };
         }
-        let mut best_index = 0usize;
-        let mut best_dist = f64::INFINITY;
-        for (index, f) in frames.iter().enumerate() {
-            let dx = x - f.x;
-            let dz = z - f.z;
-            let dist = dx * dx + dz * dz;
-            if dist < best_dist {
-                best_dist = dist;
-                best_index = index;
-            }
-        }
         let length = self.samples.length_m();
-        let mut best_seg_dist = f64::INFINITY;
-        let mut result = TrackPoint {
-            s: frames[best_index].s_m,
-            d: 0.0,
-        };
-        for offset in [count - 1, 0] {
-            let i = (best_index + offset) % count;
-            let j = (i + 1) % count;
-            let a = frames[i];
-            let b = frames[j];
+        let mut best_any: Option<(f64, TrackPoint)> = None;
+        let mut best_near: Option<(f64, TrackPoint)> = None;
+        for index in 0..count {
+            let a = frames[index];
+            let b = frames[(index + 1) % count];
             let seg_x = b.x - a.x;
             let seg_z = b.z - a.z;
             let len2 = seg_x * seg_x + seg_z * seg_z;
@@ -563,26 +575,48 @@ impl TrackGeometry {
             let dx = x - px;
             let dz = z - pz;
             let dist2 = dx * dx + dz * dz;
-            if dist2 < best_seg_dist {
-                best_seg_dist = dist2;
-                let left_x = -seg_z / len;
-                let left_z = seg_x / len;
-                let mut s = a.s_m + len * t;
-                if length > 0.0 {
-                    s = s.rem_euclid(length);
-                    // Micro-drift at rest around the closing segment must land
-                    // on s = 0, not just behind the line, or it looks like a lap.
-                    if s > length - 1e-3 {
-                        s = 0.0;
-                    }
+            let left_x = -seg_z / len;
+            let left_z = seg_x / len;
+            let mut s = a.s_m + len * t;
+            if length > 0.0 {
+                s = s.rem_euclid(length);
+                // Micro-drift at rest around the closing segment must land
+                // on s = 0, not just behind the line, or it looks like a lap.
+                if s > length - 1e-3 {
+                    s = 0.0;
                 }
-                result = TrackPoint {
-                    s,
-                    d: dx * left_x + dz * left_z,
-                };
+            }
+            let candidate = TrackPoint {
+                s,
+                d: dx * left_x + dz * left_z,
+            };
+            if best_any.is_none_or(|(best, _)| dist2 < best) {
+                best_any = Some((dist2, candidate));
+            }
+            if let Some(prev_s) = near_s {
+                let mut delta = (s - prev_s).abs();
+                if length > 0.0 {
+                    delta = delta.min(length - delta);
+                }
+                if delta <= LAYER_CONTINUITY_MAX_STEP_M
+                    && best_near.is_none_or(|(best, _)| dist2 < best)
+                {
+                    best_near = Some((dist2, candidate));
+                }
             }
         }
-        result
+        let Some((any_dist2, any_point)) = best_any else {
+            return TrackPoint {
+                s: frames[0].s_m,
+                d: 0.0,
+            };
+        };
+        if let Some((near_dist2, near_point)) = best_near
+            && near_dist2 <= any_dist2 + LAYER_CONTINUITY_MARGIN_M * LAYER_CONTINUITY_MARGIN_M
+        {
+            return near_point;
+        }
+        any_point
     }
 
     pub fn is_on_track(&self, s_m: f64, d_m: f64) -> bool {
@@ -633,6 +667,10 @@ impl TrackModel for TrackGeometry {
 
     fn project(&self, x: f64, z: f64) -> TrackPoint {
         TrackGeometry::project(self, x, z)
+    }
+
+    fn project_near(&self, x: f64, z: f64, near_s: f64) -> TrackPoint {
+        TrackGeometry::project_near(self, x, z, near_s)
     }
 
     fn is_on_track(&self, s_m: f64, d_m: f64) -> bool {
@@ -1108,7 +1146,88 @@ impl TrackPack {
                 self.geometry.signed_area_m2
             ));
         }
+        self.validate_centerline_crossings(length_m, problems);
         Some(samples)
+    }
+
+    /// A closed centreline must not cross itself except where a bridge or
+    /// tunnel span carries one of the crossing roads (a figure of eight such
+    /// as Suzuka).
+    fn validate_centerline_crossings(&self, length_m: f64, problems: &mut Vec<String>) {
+        let points = &self.centerline.points;
+        let count = points.len();
+        if count < 4 {
+            return;
+        }
+        let mut cumulative = Vec::with_capacity(count);
+        let mut total = 0.0;
+        for (index, a) in points.iter().enumerate() {
+            cumulative.push(total);
+            let b = points[(index + 1) % count];
+            total += (b[0] - a[0]).hypot(b[1] - a[1]);
+        }
+        let covered_by_feature = |s_m: f64| {
+            self.features
+                .bridges
+                .iter()
+                .chain(self.features.tunnels.iter())
+                .any(|span| s_m >= span.start_s_m - 0.05 && s_m <= span.end_s_m + 0.05)
+        };
+        let mut reported = 0usize;
+        for i in 0..count {
+            let a = points[i];
+            let b = points[(i + 1) % count];
+            let (a_min_x, a_max_x) = (a[0].min(b[0]), a[0].max(b[0]));
+            let (a_min_z, a_max_z) = (a[1].min(b[1]), a[1].max(b[1]));
+            let r_x = b[0] - a[0];
+            let r_z = b[1] - a[1];
+            let len_a = r_x.hypot(r_z);
+            for j in (i + 2)..count {
+                if i == 0 && j == count - 1 {
+                    continue;
+                }
+                let c = points[j];
+                let d = points[(j + 1) % count];
+                if c[0].max(d[0]) < a_min_x
+                    || c[0].min(d[0]) > a_max_x
+                    || c[1].max(d[1]) < a_min_z
+                    || c[1].min(d[1]) > a_max_z
+                {
+                    continue;
+                }
+                let s_x = d[0] - c[0];
+                let s_z = d[1] - c[1];
+                let denominator = r_x * s_z - r_z * s_x;
+                if denominator.abs() < 1e-12 {
+                    continue;
+                }
+                let q_x = c[0] - a[0];
+                let q_z = c[1] - a[1];
+                let t = (q_x * s_z - q_z * s_x) / denominator;
+                let u = (q_x * r_z - q_z * r_x) / denominator;
+                if !(1e-6..=1.0 - 1e-6).contains(&t) || !(1e-6..=1.0 - 1e-6).contains(&u) {
+                    continue;
+                }
+                let station_i = (cumulative[i] + t * len_a).rem_euclid(length_m);
+                let station_j = (cumulative[j] + u * s_x.hypot(s_z)).rem_euclid(length_m);
+                if covered_by_feature(station_i) || covered_by_feature(station_j) {
+                    continue;
+                }
+                reported += 1;
+                if reported <= 5 {
+                    let x = a[0] + r_x * t;
+                    let z = a[1] + r_z * t;
+                    problems.push(format!(
+                        "centerline self-intersects at ({x:.2}, {z:.2}) m between s = {station_i:.1} m and s = {station_j:.1} m, where no bridge or tunnel span covers either road"
+                    ));
+                }
+            }
+        }
+        if reported > 5 {
+            problems.push(format!(
+                "centerline has {reported} self-intersections without a covering bridge or tunnel"
+            ));
+        }
     }
 
     fn validate_width_profile(&self, length_m: f64, problems: &mut Vec<String>) {

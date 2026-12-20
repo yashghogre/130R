@@ -1,6 +1,7 @@
 //! Screenshot gallery: renders scripted 3D scenes offscreen to PNG files with
 //! no terminal and no GPU window, so the player and the agent can review the
-//! real 3D graphics and catch visual regressions.
+//! real 3D graphics and catch visual regressions. Every shipped circuit has its
+//! own scene list: each camera, signature corners and the Suzuka overpass.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,9 +13,9 @@ use crate::render::camera::{CameraPose, CameraRig, CarPose};
 use crate::render::car::{CarMesh, CarVisual, INSTANCES_PER_CAR, push_car_instances, team_palette};
 use crate::render::math::Vec3;
 use crate::render::png::encode_png;
-use crate::render::scenery::{build_monza, elevation_at};
+use crate::render::scenery::{build_scene, elevation_at};
 use crate::render::{FrameParams, Instance, Renderer};
-use crate::session_ui::load_monza;
+use crate::session_ui::load_track;
 
 /// Default gallery frame size: the default 3D view resolution tier.
 pub const DEFAULT_WIDTH: u32 = 960;
@@ -44,7 +45,7 @@ struct Scene<'a> {
     grid_player: Option<usize>,
 }
 
-fn scenes() -> Vec<Scene<'static>> {
+fn monza_scenes() -> Vec<Scene<'static>> {
     vec![
         Scene {
             file: "01-monza-main-straight-chase.png",
@@ -149,6 +150,151 @@ fn scenes() -> Vec<Scene<'static>> {
     ]
 }
 
+fn suzuka_scenes() -> Vec<Scene<'static>> {
+    vec![
+        Scene {
+            file: "11-suzuka-main-straight-chase.png",
+            s_m: 250.0,
+            lateral_m: -1.6,
+            camera: Camera::Chase,
+            straight_mode: true,
+            wet: false,
+            speed_kmh: 300.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "12-suzuka-main-straight-tcam.png",
+            s_m: 250.0,
+            lateral_m: -1.6,
+            camera: Camera::Tcam,
+            straight_mode: true,
+            wet: false,
+            speed_kmh: 300.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "13-suzuka-main-straight-cockpit.png",
+            s_m: 250.0,
+            lateral_m: -1.6,
+            camera: Camera::Cockpit,
+            straight_mode: true,
+            wet: false,
+            speed_kmh: 300.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "14-suzuka-s-curves-chase.png",
+            s_m: 1395.0,
+            lateral_m: 0.5,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 160.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "15-suzuka-degner-chase.png",
+            s_m: 2335.0,
+            lateral_m: 1.2,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 95.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "16-suzuka-hairpin-chase.png",
+            s_m: 2950.0,
+            lateral_m: -0.8,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 85.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "17-suzuka-spoon-chase.png",
+            s_m: 4005.0,
+            lateral_m: -1.2,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 115.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "18-suzuka-back-straight-chase.png",
+            s_m: 4560.0,
+            lateral_m: -1.2,
+            camera: Camera::Chase,
+            straight_mode: true,
+            wet: false,
+            speed_kmh: 310.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "19-suzuka-overpass-upper-chase.png",
+            s_m: 4976.0,
+            lateral_m: -1.2,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 250.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "20-suzuka-overpass-under-chase.png",
+            s_m: 2565.0,
+            lateral_m: 0.0,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 110.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "21-suzuka-130r-chase.png",
+            s_m: 5002.0,
+            lateral_m: -1.0,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 255.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "22-suzuka-chicane-chase.png",
+            s_m: 5425.0,
+            lateral_m: 0.3,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 90.0,
+            grid_player: None,
+        },
+        Scene {
+            file: "23-suzuka-grid-pack-chase.png",
+            s_m: 0.0,
+            lateral_m: 0.0,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: false,
+            speed_kmh: 0.0,
+            grid_player: Some(11),
+        },
+        Scene {
+            file: "24-suzuka-heavy-rain-chase.png",
+            s_m: 250.0,
+            lateral_m: -1.6,
+            camera: Camera::Chase,
+            straight_mode: false,
+            wet: true,
+            speed_kmh: 210.0,
+            grid_player: None,
+        },
+    ]
+}
+
 /// Car pose on the track at station `s_m` and lateral offset `lateral_m`.
 pub fn pose_on_track(track: &TrackGeometry, s_m: f64, lateral_m: f64) -> CarPose {
     let frame = track.frame(s_m);
@@ -219,23 +365,47 @@ fn close_up_camera(pose: &CarPose, aspect: f32) -> CameraPose {
     CameraPose::look_at(eye, target, 36.0f32.to_radians(), aspect)
 }
 
-/// Renders every gallery scene into `out_dir` at `width`×`height`.
+/// Renders every gallery scene for every shipped circuit into `out_dir` at
+/// `width`×`height`.
 pub fn render_gallery(out_dir: &Path, width: u32, height: u32) -> Result<Vec<PathBuf>, String> {
-    let track = load_monza()?;
-    let world = build_monza(&track);
-    let car_mesh = CarMesh::build();
-    let mut renderer = Renderer::new(width, height, &world, &car_mesh)?;
     fs::create_dir_all(out_dir).map_err(|err| {
         format!(
             "could not create gallery directory {}: {err}",
             out_dir.display()
         )
     })?;
-
-    let aspect = width as f32 / height as f32;
+    let car_mesh = CarMesh::build();
     let mut written = Vec::new();
     let mut pixels: Vec<u8> = Vec::new();
-    for (index, scene) in scenes().into_iter().enumerate() {
+    for (circuit, scenes) in [("monza", monza_scenes()), ("suzuka", suzuka_scenes())] {
+        written.extend(render_circuit_gallery(
+            out_dir,
+            circuit,
+            scenes,
+            width,
+            height,
+            &car_mesh,
+            &mut pixels,
+        )?);
+    }
+    Ok(written)
+}
+
+fn render_circuit_gallery(
+    out_dir: &Path,
+    circuit: &str,
+    scenes: Vec<Scene<'static>>,
+    width: u32,
+    height: u32,
+    car_mesh: &CarMesh,
+    pixels: &mut Vec<u8>,
+) -> Result<Vec<PathBuf>, String> {
+    let track = load_track(circuit)?;
+    let world = build_scene(&track);
+    let mut renderer = Renderer::new(width, height, &world, car_mesh)?;
+    let aspect = width as f32 / height as f32;
+    let mut written = Vec::new();
+    for (index, scene) in scenes.into_iter().enumerate() {
         let (instances, camera, focus) = match scene.grid_player {
             Some(player_slot) => {
                 let pack = grid_pack(&track, player_slot);
@@ -244,7 +414,7 @@ pub fn render_gallery(out_dir: &Path, width: u32, height: u32) -> Result<Vec<Pat
                 let camera = rig.pose_now(&pose, 0.0, aspect);
                 let mut instances = vec![Instance::default()];
                 for (_, visual, _) in &pack {
-                    push_car_instances(&mut instances, &car_mesh, visual);
+                    push_car_instances(&mut instances, car_mesh, visual);
                 }
                 debug_assert_eq!(instances.len(), 1 + pack.len() * INSTANCES_PER_CAR);
                 (instances, camera, pose.position)
@@ -254,7 +424,7 @@ pub fn render_gallery(out_dir: &Path, width: u32, height: u32) -> Result<Vec<Pat
                 let palette = team_palette(0, true);
                 let visual = visual_from_pose(&pose, palette, scene.straight_mode, 1.15);
                 let mut instances = vec![Instance::default()];
-                push_car_instances(&mut instances, &car_mesh, &visual);
+                push_car_instances(&mut instances, car_mesh, &visual);
                 let speed_mps = (scene.speed_kmh / 3.6) as f32;
                 let camera = if scene.file.contains("close-up") {
                     close_up_camera(&pose, aspect)
@@ -273,8 +443,8 @@ pub fn render_gallery(out_dir: &Path, width: u32, height: u32) -> Result<Vec<Pat
             scene.wet,
             index as f32 * 0.5,
         );
-        renderer.render_sync(&params, &mut pixels)?;
-        let png = encode_png(width, height, &pixels)?;
+        renderer.render_sync(&params, pixels)?;
+        let png = encode_png(width, height, pixels)?;
         let path = out_dir.join(scene.file);
         fs::write(&path, png)
             .map_err(|err| format!("could not write {}: {err}", path.display()))?;
@@ -289,8 +459,8 @@ fn pack_player_pose(track: &TrackGeometry, player_slot: usize) -> CarPose {
     pose_on_track(track, slot.s_m, slot.lateral_m)
 }
 
-/// Places all 20 cars on the Monza grid; the player's car uses team 0 and the
-/// bright marker colour, the other 19 use the other fictional team liveries.
+/// Places all 20 cars on the track's grid; the player's car uses team 0 and
+/// the bright marker colour, the other 19 use the other fictional team liveries.
 fn grid_pack(track: &TrackGeometry, player_slot: usize) -> Vec<(CarPose, CarVisual, usize)> {
     let pack = track.pack();
     pack.grid_slots
@@ -355,5 +525,64 @@ mod tests {
         // Compile-time guard: the function exists and returns a Result.
         let _ = render_gallery
             as fn(&std::path::Path, u32, u32) -> Result<Vec<std::path::PathBuf>, String>;
+    }
+
+    #[test]
+    fn gallery_scenes_cover_every_circuit_each_camera_and_signature_views() {
+        use super::{monza_scenes, suzuka_scenes};
+
+        let monza = monza_scenes();
+        assert_eq!(monza.len(), 10);
+        for camera in [Camera::Chase, Camera::Tcam, Camera::Cockpit] {
+            assert!(monza.iter().any(|scene| scene.camera == camera));
+        }
+
+        let suzuka = suzuka_scenes();
+        assert!(suzuka.len() >= 10);
+        for camera in [Camera::Chase, Camera::Tcam, Camera::Cockpit] {
+            assert!(
+                suzuka.iter().any(|scene| scene.camera == camera),
+                "Suzuka gallery is missing a {camera:?} scene"
+            );
+        }
+        for needle in [
+            "s-curves",
+            "degner",
+            "hairpin",
+            "spoon",
+            "overpass-upper",
+            "overpass-under",
+            "130r",
+            "chicane",
+            "grid",
+            "heavy-rain",
+        ] {
+            assert!(
+                suzuka.iter().any(|scene| scene.file.contains(needle)),
+                "Suzuka gallery is missing a {needle} scene"
+            );
+        }
+        assert!(
+            suzuka
+                .iter()
+                .all(|scene| scene.file.contains("suzuka") && scene.file.ends_with(".png")),
+            "Suzuka scene files should be named suzuka-*.png"
+        );
+
+        // The Suzuka poses used by the signature scenes sit on the track.
+        let track = crate::session_ui::load_track("suzuka").expect("Suzuka pack");
+        for scene in &suzuka {
+            let pose = pose_on_track(&track, scene.s_m, scene.lateral_m);
+            let frame = track.frame(scene.s_m);
+            let x = frame.x + frame.left_x * scene.lateral_m;
+            let z = frame.z + frame.left_z * scene.lateral_m;
+            assert!((pose.position.x - x as f32).abs() < 1e-2);
+            assert!((pose.position.z - z as f32).abs() < 1e-2);
+            assert!(
+                pose.position.y > 10.0,
+                "{} sits below the terrain",
+                scene.file
+            );
+        }
     }
 }

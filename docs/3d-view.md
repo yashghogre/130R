@@ -1,10 +1,12 @@
-# 3D view: renderer, Kitty presenter, Monza scene, cameras and doctor
+# 3D view: renderer, Kitty presenter, circuit scenes, cameras and doctor
 
-The 3D view streams GPU-rendered frames of Monza into Ghostty 1.4+ or kitty.
-The same code runs everywhere else in **Textmode**. Both paths drive the same
-fixed 500 Hz simulation and produce the same session input log. Decision
-record: [ADR 0001](adr/0001-kitty-graphics-3d-primary.md); transport and
-resolution evidence: [Spike 1](spikes/spike-01-frame-pipeline.md).
+The 3D view streams GPU-rendered frames of the selected circuit into Ghostty
+1.4+ or kitty. The main menu's Time Trial entry opens a circuit picker listing
+**Monza** and **Suzuka**; both drive the 3D view or **Textmode** depending on
+the terminal. Both paths drive the same fixed 500 Hz simulation and produce the
+same session input log. Decision record:
+[ADR 0001](adr/0001-kitty-graphics-3d-primary.md); transport and resolution
+evidence: [Spike 1](spikes/spike-01-frame-pipeline.md).
 
 ## Display selection
 
@@ -78,16 +80,28 @@ session starts (inside the menu's raw-mode terminal guard):
   marker colour. Flap angle eases between Corner Mode and Straight Mode.
   Roughly 2.5k triangles per car. Team liveries come from 10 fictional colour
   sets; the player's car carries a bright yellow marker.
-- **Monza scenery from the track pack** (`scenery.rs`): road ribbon with
+- **Circuit scenery from the track pack** (`scenery.rs`): the same generic
+  scene builder draws every shipped pack from its own data — road ribbon with
   elevation, white edge lines, checkered start/finish band, sector lines,
   grid marks, red/white kerbs, run-off (asphalt, gravel, grass), pit wall,
   concrete walls, guardrails and tyre barriers with sponsor bands, pit lane
   ribbon with edge lines and 20 painted pit boxes, start gantry with five red
-  lamps, 8 grandstands (stepped tiers, spectator blocks, cantilever roof),
-  pit building with 20 garage bays facing the pit lane, tree clusters, park
-  trees scattered away from the circuit, marshal posts with flags, two big
-  screens, fictional trackside boards and a 96×96-cell terrain skirt with
-  rolling hills and distant ridges.
+  lamps, bridges (a raised deck with girders, concrete parapets, a coloured
+  accent band, an underside slab and piers reaching the ground below — the
+  Suzuka figure-of-eight overpass where the back straight crosses about 7.5 m
+  above the Degner–hairpin section), grandstands (stepped tiers, spectator
+  blocks, cantilever roof), pit building with 20 garage bays facing the pit
+  lane, tree clusters, park trees scattered away from the circuit, marshal
+  posts with flags, two big screens, fictional trackside boards and a
+  96×96-cell terrain skirt with rolling hills and distant ridges. Around a
+  bridge the terrain follows the road passing underneath and drops beside the
+  approach embankment so the underpass stays clear.
+- **Scene orientation**: track data uses x east, z north, y up, which with y
+  up is a left-handed compass frame (left of travel is `(-tangent_z,
+  tangent_x)`). The game camera builds its screen right as `up × forward` so
+  circuits appear in their true orientation (a right-hand corner turns right
+  on screen); the shadow-map light view keeps the ordinary right-handed
+  `Mat4::look_at`.
 - **Shading** (`render/mod.rs` WGSL): sky gradient with sun glow and cloud
   bands, directional sunlight + hemispheric ambient, 3×3 PCF shadow map,
   a specular/fresnel highlight on car paint, distance fog, and wet mode
@@ -127,10 +141,15 @@ cargo run --release -p cli -- gallery --out docs/screenshots/3d-view
 # optional: --width 960 --height 540 (default 960×540)
 ```
 
-Writes 10 scripted 960×540 PNG frames with no terminal: Monza main straight
-(Chase, T-cam, Cockpit), Variante del Rettifilo, Curva Grande in Straight Mode,
-Parabolica, car close-up in Corner and Straight Mode, a 20-car grid pack with
-the player's car marked, and a Heavy rain variant. Committed samples live in
+Writes 24 scripted 960×540 PNG frames with no terminal, one set per shipped
+circuit. **Monza** (01–10): main straight (Chase, T-cam, Cockpit), Variante
+del Rettifilo, Curva Grande in Straight Mode, Parabolica, car close-up in
+Corner and Straight Mode, a 20-car grid pack with the player's car marked,
+and a Heavy rain variant. **Suzuka** (11–24): main straight (Chase, T-cam,
+Cockpit), S Curves, Degner, Hairpin, Spoon, the back straight in Straight
+Mode, the overpass from the upper deck and from the lower road underneath,
+130R, the Casio Triangle chicane, a 20-car grid pack and a Heavy rain
+variant. Committed samples live in
 [`docs/screenshots/3d-view/`](screenshots/3d-view/). They are visual review
 aids, not pass/fail tests.
 
@@ -190,9 +209,9 @@ is frames presented ÷ wall seconds.
   end to end; only the framing has unit tests. They are best effort.
 - Linux/Vulkan and Windows were not run. Windows starts on Textmode because
   local-media and probe code paths are Unix-gated.
-- Heavy rain, the 20-car pack in motion, and the other four circuits are
-  represented only in the gallery/offscreen renders; the live session is the
-  Monza Dry Time Trial.
+- Heavy rain and the 20-car pack in motion are represented only in the
+  gallery/offscreen renders; the live session is a Dry Time Trial on Monza or
+  Suzuka, and the other three circuits have no production pack yet.
 
 ## Diagnostic environment variables
 

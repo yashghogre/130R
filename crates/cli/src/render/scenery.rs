@@ -1,11 +1,14 @@
-//! Procedural Monza scenery generated from the track pack.
+//! Procedural circuit scenery generated from any shipped track pack.
 //!
 //! Everything here is static geometry built once per session from the track
 //! pack data: road ribbon with elevation, edge lines, kerbs, run-off, barriers,
-//! pit lane and boxes, start gantry with five lamps, grandstands, pit building,
-//! trees, marshal posts, big screens, trackside boards and the terrain skirt.
+//! pit lane and boxes, start gantry with five lamps, bridges (the Suzuka
+//! overpass), grandstands, pit building, trees, marshal posts, big screens,
+//! trackside boards and the terrain skirt.
 
-use engine::track::{BarrierKind, RunOffSurface, SceneryKind, Side, TrackGeometry, TrackPack};
+use engine::track::{
+    BarrierKind, FeatureSpan, RunOffSurface, SceneryKind, Side, TrackGeometry, TrackPack,
+};
 
 use super::math::{Mat4, Vec3};
 use super::mesh::{LoftRing, Mesh, SLOT_STATIC};
@@ -121,8 +124,8 @@ fn edge_widths(track: &TrackGeometry, s_m: f64) -> (f64, f64) {
     track.width_at(s_m)
 }
 
-/// Builds the complete static Monza scenery mesh.
-pub fn build_monza(track: &TrackGeometry) -> Mesh {
+/// Builds the complete static scenery mesh for any track pack.
+pub fn build_scene(track: &TrackGeometry) -> Mesh {
     let mut mesh = Mesh::new();
     let pack = track.pack();
     let length = track.length_m();
@@ -133,11 +136,150 @@ pub fn build_monza(track: &TrackGeometry) -> Mesh {
     push_barriers(&mut mesh, track, pack, length);
     push_pit_lane(&mut mesh, track, pack);
     push_start_gantry(&mut mesh, track, pack);
+    push_bridges(&mut mesh, track, pack, length);
     push_anchors(&mut mesh, track, pack);
     push_trees(&mut mesh, track);
     push_boards(&mut mesh, track, pack, length);
     push_terrain(&mut mesh, track);
     mesh
+}
+
+/// Raises a road deck with parapets and piers for each bridge span (the
+/// Suzuka figure-of-eight overpass). The deck top is the ordinary road ribbon
+/// at the span's elevation; the girders, underside slab, railings and piers
+/// are added around it.
+fn push_bridges(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack, length: f64) {
+    let concrete = rgb(0.66, 0.67, 0.70);
+    let girder = rgb(0.50, 0.53, 0.58);
+    let accent = rgb(0.10, 0.32, 0.62);
+    let underside = rgb(0.24, 0.25, 0.28);
+    let down = Vec3::new(0.0, -1.0, 0.0);
+    /// Deck slab and girder depth below the road surface, in metres.
+    const GIRDER_BOTTOM: f32 = -1.25;
+    /// Top of the girder, where the parapet begins, in metres.
+    const GIRDER_TOP: f32 = 0.25;
+    /// Top of the concrete parapet above the deck, in metres.
+    const PARAPET_TOP: f32 = 1.25;
+    /// Width of the girder and parapet outside the road edge, in metres.
+    const EDGE_WIDTH: f64 = 0.65;
+
+    for bridge in &pack.features.bridges {
+        let stations = station_list(bridge.start_s_m, bridge.end_s_m, 3.0, length);
+        for pair in stations.windows(2) {
+            let (sa, sb) = (pair[0], pair[1]);
+            if sb <= sa {
+                continue;
+            }
+            let (lwa, rwa) = edge_widths(track, sa);
+            let (lwb, rwb) = edge_widths(track, sb);
+            let frame = track.frame(0.5 * (sa + sb));
+            let left = Vec3::new(frame.left_x as f32, 0.0, frame.left_z as f32);
+            for (sign, edge_a, edge_b) in [(1.0_f64, lwa, lwb), (-1.0_f64, -rwa, -rwb)] {
+                let outward = left * (sign as f32);
+                let inner_a = edge_a;
+                let inner_b = edge_b;
+                let outer_a = edge_a + sign * EDGE_WIDTH;
+                let outer_b = edge_b + sign * EDGE_WIDTH;
+                // Outer face of the box girder.
+                mesh.push_quad_facing(
+                    surface_point(track, sa, outer_a, GIRDER_BOTTOM),
+                    surface_point(track, sb, outer_b, GIRDER_BOTTOM),
+                    surface_point(track, sb, outer_b, GIRDER_TOP),
+                    surface_point(track, sa, outer_a, GIRDER_TOP),
+                    outward,
+                    girder,
+                    S,
+                );
+                // Inner face of the girder, facing the road below the deck edge.
+                mesh.push_quad_facing(
+                    surface_point(track, sa, inner_a, GIRDER_BOTTOM),
+                    surface_point(track, sb, inner_b, GIRDER_BOTTOM),
+                    surface_point(track, sb, inner_b, GIRDER_TOP),
+                    surface_point(track, sa, inner_a, GIRDER_TOP),
+                    outward * -1.0,
+                    girder,
+                    S,
+                );
+                // Concrete parapet on top of the girder.
+                mesh.push_quad_facing(
+                    surface_point(track, sa, outer_a, GIRDER_TOP),
+                    surface_point(track, sb, outer_b, GIRDER_TOP),
+                    surface_point(track, sb, outer_b, PARAPET_TOP),
+                    surface_point(track, sa, outer_a, PARAPET_TOP),
+                    outward,
+                    concrete,
+                    S,
+                );
+                let parapet_inner_a = edge_a + sign * (EDGE_WIDTH - 0.10);
+                let parapet_inner_b = edge_b + sign * (EDGE_WIDTH - 0.10);
+                mesh.push_quad_facing(
+                    surface_point(track, sa, parapet_inner_a, GIRDER_TOP),
+                    surface_point(track, sb, parapet_inner_b, GIRDER_TOP),
+                    surface_point(track, sb, parapet_inner_b, PARAPET_TOP),
+                    surface_point(track, sa, parapet_inner_a, PARAPET_TOP),
+                    outward * -1.0,
+                    concrete,
+                    S,
+                );
+                mesh.push_quad_facing(
+                    surface_point(track, sa, outer_a, PARAPET_TOP),
+                    surface_point(track, sb, outer_b, PARAPET_TOP),
+                    surface_point(track, sb, parapet_inner_b, PARAPET_TOP),
+                    surface_point(track, sa, parapet_inner_a, PARAPET_TOP),
+                    UP_ONLY,
+                    concrete,
+                    S,
+                );
+                // Coloured accent band along the outer girder face.
+                mesh.push_quad_facing(
+                    surface_point(track, sa, outer_a + sign * 0.02, 0.30),
+                    surface_point(track, sb, outer_b + sign * 0.02, 0.30),
+                    surface_point(track, sb, outer_b + sign * 0.02, 0.66),
+                    surface_point(track, sa, outer_a + sign * 0.02, 0.66),
+                    outward,
+                    accent,
+                    S,
+                );
+            }
+            // Underside slab between the two girders, seen from the road below.
+            mesh.push_quad_facing(
+                surface_point(track, sa, lwa, GIRDER_BOTTOM),
+                surface_point(track, sb, lwb, GIRDER_BOTTOM),
+                surface_point(track, sb, -rwb, GIRDER_BOTTOM),
+                surface_point(track, sa, -rwa, GIRDER_BOTTOM),
+                down,
+                underside,
+                S,
+            );
+        }
+        // Piers: two rows set in from the span ends, just outside both deck
+        // edges, reaching from the deck underside down into the ground below.
+        for inset in [7.0, 13.0] {
+            for station in [bridge.start_s_m + inset, bridge.end_s_m - inset] {
+                if station <= bridge.start_s_m || station >= bridge.end_s_m {
+                    continue;
+                }
+                let (left_width, right_width) = edge_widths(track, station);
+                for lateral in [left_width + 1.1, -(right_width + 1.1)] {
+                    let top = surface_point(track, station, lateral, GIRDER_BOTTOM);
+                    let projected = track.project(top.x as f64, top.z as f64);
+                    let ground =
+                        terrain_height(track, top.x as f64, top.z as f64, projected.s, projected.d)
+                            .min(top.y - 0.5);
+                    let height = (top.y - ground).max(0.5);
+                    let centre = Vec3::new(top.x, ground + height * 0.5, top.z);
+                    mesh.push_box(centre, Vec3::new(0.7, height * 0.5, 0.7), concrete, S);
+                    // Pier cap under the girder.
+                    mesh.push_box(
+                        Vec3::new(top.x, top.y - 0.15, top.z),
+                        Vec3::new(1.2, 0.28, 1.2),
+                        girder,
+                        S,
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn push_road(mesh: &mut Mesh, track: &TrackGeometry) {
@@ -445,9 +587,11 @@ fn push_pit_lane(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
             left,
         ));
     }
-    for i in 0..centers.len() {
+    // The pit lane is an open path from entry to exit; never close it back to
+    // the start or the ribbon would cut across the infield.
+    for i in 0..centers.len().saturating_sub(1) {
         let (a, left_a) = centers[i];
-        let (b, left_b) = centers[(i + 1) % centers.len()];
+        let (b, left_b) = centers[i + 1];
         mesh.push_quad_facing(
             a + left_a * half_width,
             b + left_b * half_width,
@@ -958,8 +1102,62 @@ fn push_boards(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack, length:
     }
 }
 
+/// Station of the midpoint of a bridge span and the elevation of the road
+/// that passes under it at the crossing, if the span crosses another part of
+/// the circuit.
+fn bridge_lower_crossing(track: &TrackGeometry, span: &FeatureSpan) -> Option<(f64, f64)> {
+    let mid_s = 0.5 * (span.start_s_m + span.end_s_m);
+    let mid = track.frame(mid_s);
+    let mut best: Option<(f64, f64)> = None;
+    for frame in track.samples().frames() {
+        if frame.s_m >= span.start_s_m - 25.0 && frame.s_m <= span.end_s_m + 25.0 {
+            continue;
+        }
+        let dist = (frame.x - mid.x).hypot(frame.z - mid.z);
+        if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+            best = Some((dist, frame.s_m));
+        }
+    }
+    best.filter(|(dist, _)| *dist < 15.0)
+        .map(|(_, s_m)| (mid_s, elevation_at(track, s_m) as f64))
+}
+
+/// Stations along the upper road before the ground beside the bridge approach
+/// starts blending back to the normal terrain, in metres from the crossing.
+const BRIDGE_EMBANKMENT_START_M: f64 = 60.0;
+/// Stations where the embankment blend reaches the normal terrain, in metres.
+const BRIDGE_EMBANKMENT_END_M: f64 = 180.0;
+/// Lateral distances from the upper road over which the embankment shoulder
+/// drops from road level to the ground below, in metres.
+const BRIDGE_SHOULDER_INNER_M: f64 = 6.0;
+const BRIDGE_SHOULDER_OUTER_M: f64 = 16.0;
+
 fn terrain_height(track: &TrackGeometry, x: f64, z: f64, s: f64, d: f64) -> f32 {
-    let base = elevation_at(track, s) as f64;
+    let mut base = elevation_at(track, s) as f64;
+    // Around a bridge: the ground under the span belongs to the road passing
+    // below it, and beside the approach the embankment drops to that level so
+    // the lower road stays clear.
+    let length = track.length_m();
+    for span in &track.pack().features.bridges {
+        let Some((mid_s, lower_y)) = bridge_lower_crossing(track, span) else {
+            continue;
+        };
+        if s >= span.start_s_m && s <= span.end_s_m {
+            base = base.min(lower_y);
+            continue;
+        }
+        let mut along = (s - mid_s).abs();
+        if length > 0.0 {
+            along = along.min(length - along);
+        }
+        let reach = 1.0 - smoothstep(BRIDGE_EMBANKMENT_START_M, BRIDGE_EMBANKMENT_END_M, along);
+        if reach > 0.0 {
+            let shoulder =
+                1.0 - smoothstep(BRIDGE_SHOULDER_INNER_M, BRIDGE_SHOULDER_OUTER_M, d.abs());
+            let embankment = lower_y + (base - lower_y).max(0.0) * shoulder;
+            base += (embankment - base) * reach;
+        }
+    }
     let dist = d.abs();
     let rolling = ((x * 0.0041).sin() * 0.6
         + (z * 0.0037).cos() * 0.5
@@ -1057,23 +1255,29 @@ fn push_trees(mesh: &mut Mesh, track: &TrackGeometry) {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_monza, elevation_at, hash01, station_list};
+    use super::{build_scene, elevation_at, hash01, station_list};
     use engine::track::{TrackGeometry, TrackPack};
 
-    fn monza() -> TrackGeometry {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/tracks/monza.json");
-        let pack = TrackPack::load(std::path::Path::new(path)).expect("Monza pack loads");
+    fn shipped(circuit: &str) -> TrackGeometry {
+        let path = format!(
+            "{}/../../data/tracks/{circuit}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let pack = TrackPack::load(std::path::Path::new(&path)).expect("shipped pack loads");
         TrackGeometry::new(pack)
     }
 
-    #[test]
-    fn monza_scenery_builds_within_the_triangle_budget() {
-        let track = monza();
-        let mesh = build_monza(&track);
+    fn monza() -> TrackGeometry {
+        shipped("monza")
+    }
+
+    fn assert_scene_builds_within_budget(track: &TrackGeometry) {
+        let mesh = build_scene(track);
         let triangles = mesh.triangle_count();
         assert!(
             triangles > 20_000 && triangles < 140_000,
-            "unexpected scenery triangle count {triangles}"
+            "unexpected scenery triangle count {triangles} for {}",
+            track.pack().circuit
         );
         assert!(
             mesh.vertices
@@ -1084,6 +1288,43 @@ mod tests {
             mesh.vertices
                 .iter()
                 .all(|v| v.normal.iter().all(|c| c.is_finite()))
+        );
+    }
+
+    #[test]
+    fn monza_scenery_builds_within_the_triangle_budget() {
+        assert_scene_builds_within_budget(&monza());
+    }
+
+    #[test]
+    fn suzuka_scenery_with_the_overpass_builds_within_the_triangle_budget() {
+        let track = shipped("suzuka");
+        assert_scene_builds_within_budget(&track);
+        // The bridge adds geometry compared with the same track without it.
+        let mut without_bridge = track.clone();
+        let mut pack = without_bridge.pack().clone();
+        pack.features.bridges.clear();
+        without_bridge = TrackGeometry::new(pack);
+        let with = build_scene(&track).triangle_count();
+        let without = build_scene(&without_bridge).triangle_count();
+        assert!(
+            with > without + 100,
+            "the overpass bridge should add geometry (with {with}, without {without})"
+        );
+    }
+
+    #[test]
+    fn suzuka_scenery_follows_the_pack_elevation() {
+        let track = shipped("suzuka");
+        let low = elevation_at(&track, 780.0);
+        let high = elevation_at(&track, 4190.0);
+        assert!((low - 18.0).abs() < 0.05, "low point {low}");
+        assert!((high - 58.4).abs() < 0.05, "high point {high}");
+        let upper = elevation_at(&track, 4994.5);
+        let lower = elevation_at(&track, 2614.5);
+        assert!(
+            upper - lower > 5.0,
+            "overpass deck {upper:.2} m should clear the lower road {lower:.2} m"
         );
     }
 

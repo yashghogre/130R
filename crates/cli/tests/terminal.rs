@@ -768,11 +768,17 @@ fn contains_heading_arrow(screen: &str) -> bool {
     screen.chars().any(|ch| "→↗↑↖←↙↓↘".contains(ch))
 }
 
-fn enter_monza_session(session: &mut TerminalSession) {
+fn enter_circuit_session(session: &mut TerminalSession, circuit_label: &str) {
     session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
     session.send(b"\r");
+    session.wait_for_screen(&["130R - Time Trial - Circuit", "Monza", "Suzuka"]);
+    if circuit_label == "Suzuka" {
+        session.send(DOWN);
+    }
+    session.send(b"\r");
+    let title = format!("130R | {circuit_label} | Time Trial | Advanced");
     session.wait_for_screen(&[
-        "130R | Monza | Time Trial | Advanced",
+        title.as_str(),
         "SPEED",
         "GEAR",
         "LAP 1",
@@ -786,6 +792,10 @@ fn enter_monza_session(session: &mut TerminalSession) {
         "Esc pause",
         "R reset to track",
     ]);
+}
+
+fn enter_monza_session(session: &mut TerminalSession) {
+    enter_circuit_session(session, "Monza");
 }
 
 #[test]
@@ -1005,6 +1015,104 @@ fn a_menu_session_records_a_log_that_replays_headlessly_on_monza() {
     );
     let stdout = String::from_utf8(first.stdout).expect("utf-8 replay output");
     assert!(stdout.contains("track: monza"), "stdout: {stdout}");
+    assert!(
+        stdout.contains(&format!("ticks: {}", saved.tick_count())),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("history_hash: 0x"), "stdout: {stdout}");
+}
+
+#[test]
+fn circuit_picker_offers_monza_and_suzuka_and_esc_goes_back() {
+    let dir = TempDir::new("circuit-picker");
+    seed_profile(dir.path(), "Yash");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Time Trial - Circuit",
+        "> Monza",
+        "Suzuka",
+        "Up/Down select   Enter start   Esc back",
+    ]);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Suzuka"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn menu_time_trial_drives_suzuka_in_textmode_and_records_a_replayable_log() {
+    let dir = TempDir::new("suzuka-drive");
+    seed_profile(dir.path(), "Yash");
+    let log_path = std::env::temp_dir().join(format!("130r-suzuka-pty-{}.bin", std::process::id()));
+    let _ = fs::remove_file(&log_path);
+    let log_text = log_path.to_str().expect("temp path is UTF-8").to_string();
+    let config_dir = dir.path().to_str().expect("utf-8 temp config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config_dir),
+        ("130R_SESSION_LOG", &log_text),
+    ]);
+    enter_circuit_session(&mut session, "Suzuka");
+
+    let screen = session.parser.screen().contents();
+    assert!(
+        screen.contains("130R | Suzuka | Time Trial | Advanced"),
+        "screen:\n{screen}"
+    );
+    assert!(
+        screen.contains('█') && screen.contains('╬'),
+        "the Textmode map should draw the Suzuka circuit and its overpass marker; screen:\n{screen}"
+    );
+    assert!(
+        contains_heading_arrow(&screen),
+        "the Textmode map should show the car heading arrow; screen:\n{screen}"
+    );
+    assert_eq!(hud_speed_kmh(&screen), Some(0.0));
+    assert_eq!(hud_gear(&screen).as_deref(), Some("1"));
+
+    session.send(&[b'w'; 12]);
+    session.wait_until("speed above zero on Suzuka", |screen| {
+        hud_speed_kmh(screen).is_some_and(|speed| speed > 0.0)
+    });
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    assert!(
+        log_path.exists(),
+        "the Suzuka session should save its input log"
+    );
+    let saved = engine::InputLog::load(&log_path).expect("load the Suzuka session log");
+    assert_eq!(saved.track, engine::TrackId::Suzuka);
+    assert!(saved.tick_count() > 0);
+    assert!(
+        saved.actions.iter().any(|action| action.throttle()),
+        "the throttle key should be logged as a canonical action"
+    );
+    let replay = Command::new(env!("CARGO_BIN_EXE_130r"))
+        .args(["replay", &log_text])
+        .output()
+        .expect("run 130r replay on the Suzuka log");
+    let _ = fs::remove_file(&log_path);
+    assert!(
+        replay.status.success(),
+        "Suzuka replay failed: {}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let stdout = String::from_utf8(replay.stdout).expect("utf-8 replay output");
+    assert!(stdout.contains("track: suzuka"), "stdout: {stdout}");
     assert!(
         stdout.contains(&format!("ticks: {}", saved.tick_count())),
         "stdout: {stdout}"

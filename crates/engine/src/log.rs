@@ -21,6 +21,7 @@ pub enum TrackId {
     #[default]
     TestTrack,
     Monza,
+    Suzuka,
 }
 
 impl TrackId {
@@ -28,6 +29,7 @@ impl TrackId {
         match self {
             TrackId::TestTrack => "test track",
             TrackId::Monza => "monza",
+            TrackId::Suzuka => "suzuka",
         }
     }
 
@@ -35,6 +37,7 @@ impl TrackId {
         match self {
             TrackId::TestTrack => 0,
             TrackId::Monza => 1,
+            TrackId::Suzuka => 2,
         }
     }
 
@@ -42,6 +45,16 @@ impl TrackId {
         match value {
             0 => Some(TrackId::TestTrack),
             1 => Some(TrackId::Monza),
+            2 => Some(TrackId::Suzuka),
+            _ => None,
+        }
+    }
+
+    /// Track id for a shipped track pack's `circuit` field.
+    pub fn for_circuit(circuit: &str) -> Option<Self> {
+        match circuit {
+            "monza" => Some(TrackId::Monza),
+            "suzuka" => Some(TrackId::Suzuka),
             _ => None,
         }
     }
