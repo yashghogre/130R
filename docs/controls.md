@@ -2,12 +2,17 @@
 
 This page documents the Advanced scheme's 2026 driver controls, the Multi-Function
 Display (MFD), the HUD signals that show them, and the Beginner scheme with its
-automatic aids and racing line. Time Trial setup asks for the circuit and then
-the scheme (Beginner or Advanced); the choice fixes the key layout, the assist
-flags and what the 3D view and Textmode draw for that session. Every default key
-is rebindable in **Settings → Key bindings**; the Arrow layout keeps the same
-non-driving keys. The simulation stays deterministic: all of these controls are
-canonical `ActionState` bits logged per tick (`130RLOG3`, four bytes per tick).
+automatic aids and racing line. Time Trial setup asks for the circuit, the
+scheme (Beginner or Advanced), the Weather preset (Dry, Light rain or Heavy
+rain) and, in Dry only, the starting Compound (Soft, Medium or Hard; default
+Medium). The choices fix the key layout, the assist flags, the tyres and what
+the 3D view and Textmode draw for that session. Every default key is rebindable
+in **Settings → Key bindings**; the Arrow layout keeps the same non-driving
+keys. The simulation stays deterministic: all of these controls are canonical
+`ActionState` bits logged per tick (`130RLOG4`, four bytes per tick, plus the
+Weather preset and starting Compound in the header). Compounds, Tyre wear and
+Weather presets are documented with their numbers in
+[tyres-weather.md](tyres-weather.md).
 
 Sources for the rules: the 2026 regulations summary in the design research report
 (`.devlocal/research/terminal-f1-game-design.md`, §1.1, §1.2, §3.2, §5.7 and
@@ -57,19 +62,28 @@ Pit Assist with pit stops.
 | Automatic gearbox | spec Beginner preset | Upshifts at 12,500 rpm, downshifts below 7,000 rpm one gear at a time, ignores manual shift actions; throttle in reverse or neutral walks back to first | Climbs 1→8 under full throttle; braking from 8th steps down one gear at a time; Advanced stays in first until `E` is pressed |
 | Full traction control | research §7.1; tune in `car.rs` | Cuts rear drive torque from 0.10 rear slip to zero over the next 0.06 | 1.5 s full-throttle launch: 0 wheelspin ticks and peak rear slip 0.122, 50.3 km/h; Advanced 390 wheelspin ticks, slip clamped at 4.0, 40.6 km/h |
 | ABS | research §7.1; tune in `car.rs` | Reduces brake torque from 0.10 lock-up slip to a 5% floor | Full brake from 200 km/h in 6th: 0 locked-wheel ticks, stops in 1,277 ticks; Advanced locks the fronts 1,272 and rears 1,254 ticks, stops in 1,359 |
-| Braking assist | research §7.1 (auto-brake at braking zones); tuned | Target speed is 0.76 × the track pack racing-line speed profile at the current station. Brake pedal rises from 0 to full over 6 km/h above target; while it brakes, throttle is cut and Active Aero counts as braking | Scripted throttle-and-steer lap brakes on 24,118 ticks, 74 of them above half brake at over 120 km/h; Advanced never brakes automatically (0 ticks) |
+| Braking assist | research §7.1 (auto-brake at braking zones); tuned | Target speed is 0.76 × the track pack racing-line speed profile at the current station, multiplied by the current tyre grip (Compound, Weather preset and Tyre wear relative to dry soft). Brake pedal rises from 0 to full over 4 km/h above target; while it brakes, throttle is cut and Active Aero counts as braking | Scripted throttle-and-steer lap brakes on 25,577 ticks, 81 of them above half brake at over 120 km/h; Advanced never brakes automatically (0 ticks); wet Beginner laps stay on track on intermediates and wets |
 | Full racing line | research §7.1; track pack `racing_line` | Textmode draws a coloured `•` along the racing line over the road (red braking, amber coast/steady, green full throttle); the 3D view adds a 0.7 m ribbon along the racing line offset, 0.05 m above the road, in the same three colours; the HUD flags row shows `RACING LINE ON`. Hidden in Advanced | Textmode PTY test sees `•` only for Beginner; fake-Kitty 3D view PTY test sees `RACING LINE ON` and reduced hints only for Beginner |
-| Automatic Active Aero | spec Beginner preset | Straight Mode on full throttle inside a Straight Mode zone; closes on braking (including automatic braking), lifting or zone end | Lap spends 15,481 ticks in Straight Mode with no toggle key; Advanced stays in Corner Mode without `X` |
+| Automatic Active Aero | spec Beginner preset | Straight Mode on full throttle inside a Straight Mode zone; closes on braking (including automatic braking), lifting or zone end | Lap spends 14,978 ticks in Straight Mode with no toggle key; Advanced stays in Corner Mode without `X` |
 | Automatic Overtake Mode and energy | spec 2026 energy rules | Overtake Mode switches on for any lap unlocked at the detection point and ignores the manual toggle; deployment and harvesting stay automatic; Boost still deploys only while its hold key is held | With a 0.9 s gap, lap 2 starts with `overtake_available` and `overtake_active` true and a 4.5 MJ capacity, no manual key; Advanced lap 2 stays inactive until `Z`. Holding `Space` with throttle adds 150 kW (750 → 900 kW) and drains about 30 kJ more in 0.2 s |
 | Off-track recovery | research §7.1 (auto-reset with time loss) | After 1.0 s continuously off the track, the car is placed on the centreline at its current station, facing forward and at rest. No lap-time penalty is added; losing speed is the time loss. Counts as a reset on the HUD | Recovery fires 998 ms after the first off-track tick, `d = 0`, speed 0, clock unchanged except elapsed ticks; Advanced stays off track with 0 resets |
 
-**Measured clean Beginner lap (headless Monza, scripted driver using only
-`W` throttle, `A`/`D` steering and the automatic aids):** lap 1 completes in
-109,932 ms with 0 off-track ticks and 0 resets; braking assist, pedal help,
-automatic gearbox (up to 8th), automatic Active Aero and automatic energy
-deployment/harvest all run during the lap. The same scripted driver in Advanced
-uses manual shifts and `X` toggles, never brakes or trims pedals automatically,
-and leaves Overtake Mode off on lap 2 until `Z` is pressed.
+**Measured clean Beginner lap (headless Monza, Dry, Soft, scripted driver
+using only `W` throttle, `A`/`D` steering and the automatic aids):** lap 1
+completes in 111,224 ms with 0 off-track ticks and 0 resets; braking assist,
+pedal help, automatic gearbox (up to 8th), automatic Active Aero and automatic
+energy deployment/harvest all run during the lap. With the setup default (Dry,
+Medium) the same lap takes 113.778 s. In Light rain (Intermediate) and Heavy
+rain (Wet) the lap still completes cleanly (150.742 s and 182.374 s). The same
+scripted driver in Advanced uses manual shifts and `X` toggles, never brakes or
+trims pedals automatically, and leaves Overtake Mode off on lap 2 until `Z` is
+pressed.
+
+Compounds, Tyre wear and Weather presets change grip and lap time: soft,
+medium and hard dry Compounds stop from 200 km/h in 69.1, 71.1 and 73.2 m and
+wear 22.6%, 14.4% and 7.6% in one Beginner Monza lap; wet presets lengthen the
+same stop to 93.6 m (Light rain, intermediates) and 112.4 m (Heavy rain, wets).
+See [tyres-weather.md](tyres-weather.md) for the full tables.
 
 ## Active Aero
 
@@ -242,7 +256,7 @@ recorded in the input log.
 | **Brakes** | Brake bias (front %), Brake migration (0–5) | Yes |
 | **Differential** | Entry, Mid, Exit lock (0–4 each) | Yes |
 | **Energy** | Engine map / fuel mode (Save/Race/Push), Fuel used (kg) | Engine map only |
-| **Info** | Active Aero, Overtake Mode state, brake bias/migration, differential levels and active phase, engine map, fuel used, battery charge/capacity, power | Read-only |
+| **Info** | Active Aero, Overtake Mode state, Compound / Tyre wear (%), Weather preset, brake bias/migration, differential levels and active phase, engine map, fuel used, battery charge/capacity, power | Read-only |
 
 In Textmode the MFD is a boxed panel over the map; in the 3D view its page
 summary and key hint replace the two bottom text rows around the image.
@@ -258,6 +272,12 @@ The session HUD (Textmode and the 3D view's five top text rows) shows:
 - `BATTERY 100%` — state of charge of the current usable capacity (4.0 MJ, or
   4.5 MJ on an Overtake-unlocked lap).
 - `BIAS 60/40` — brake bias front/rear percentage.
+- `TYRE Medium 0%` — fitted Compound and Tyre wear (amber and bold once wear
+  is high).
+- `WEATHER Dry` / `WEATHER Light rain` / `WEATHER Heavy rain` — the session's
+  fixed Weather preset (wet presets in blue).
+- `TYRE WEAR HIGH` — flags-row warning once Tyre wear reaches the high-wear
+  threshold (50%).
 
 ## Tests
 
@@ -265,11 +285,17 @@ The session HUD (Textmode and the 3D view's five top text rows) shows:
   covering Active Aero, Overtake Mode thresholds and power/energy, Boost,
   deployment taper, all four harvest paths, lift-and-coast, brake bias and
   migration, differential entry/mid/exit, engine map, MFD pages and default
-  bindings/rebinding).
+  bindings/rebinding) and `crates/engine/tests/tyres_weather.rs` (6 tests
+  covering Compound grip and wear ordering, Tyre wear raising lap time and the
+  high-wear warning, forced wet Compounds, wet braking distances, fixed
+  weather and Beginner aids in the wet; see [tyres-weather.md](tyres-weather.md)).
 - Terminal boundary: `crates/cli/tests/terminal.rs`
   (`monza_hud_shows_2026_controls_and_mfd_adjusts_without_pausing`,
-  `settings_rebinds_overtake_mode_and_persists_the_new_key`) and
+  `settings_rebinds_overtake_mode_and_persists_the_new_key`,
+  `setup_light_and_heavy_rain_force_compounds_and_show_wet_textmode_state`,
+  `dry_setup_defaults_to_medium_and_player_can_pick_soft`) and
   `crates/cli/tests/view3d.rs`
-  (`three_d_view_hud_shows_2026_controls_and_mfd_rows`, plus the existing
-  flap-mesh test and the `flap_animation_moves_visibly_between_corner_and_straight_modes`
-  unit test in `src/view3d.rs`).
+  (`three_d_view_hud_shows_2026_controls_and_mfd_rows`,
+  `three_d_view_heavy_rain_selection_shows_wet_hud_and_wet_scene_stats`,
+  `autostart_with_light_rain_selects_the_light_rain_scene_and_shows_wet_hud`,
+  plus the existing flap-mesh test and the unit tests in `src/view3d.rs`).

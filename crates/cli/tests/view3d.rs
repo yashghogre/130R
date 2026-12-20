@@ -374,9 +374,30 @@ fn enter_time_trial(session: &mut PtyTerminal) {
         "Circuit: Monza",
         "Beginner",
         "Advanced",
-        "Enter start",
+        "Enter next",
     ]);
     // Advanced is highlighted by default.
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select weather",
+        "Circuit: Monza",
+        "Scheme: Advanced",
+        "Dry",
+        "Light rain",
+        "Heavy rain",
+        "Enter next",
+    ]);
+    // Dry is highlighted by default; continue to the dry Compound picker.
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select starting Compound",
+        "Weather: Dry",
+        "Soft",
+        "Medium",
+        "Hard",
+        "Enter start",
+    ]);
+    // Medium is highlighted by default.
     session.send(b"\r");
 }
 
@@ -478,7 +499,7 @@ fn three_d_view_beginner_scheme_shows_racing_line_hud_and_reduced_keys() {
         "Circuit: Monza",
         "Beginner",
         "Advanced",
-        "Enter start",
+        "Enter next",
     ]);
     session.wait_until("Advanced highlighted by default", |session| {
         session
@@ -493,6 +514,24 @@ fn three_d_view_beginner_scheme_shows_racing_line_hud_and_reduced_keys() {
             .lines()
             .any(|line| line.trim_start().starts_with("> Beginner"))
     });
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select weather",
+        "Scheme: Beginner",
+        "Dry",
+        "Light rain",
+        "Heavy rain",
+        "Enter next",
+    ]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select starting Compound",
+        "Weather: Dry",
+        "Soft",
+        "Medium",
+        "Hard",
+        "Enter start",
+    ]);
     session.send(b"\r");
     session.wait_for_raw("first Beginner 3D view frame", |raw| {
         first_frame_header(raw).is_some()
@@ -545,6 +584,25 @@ fn buddh_is_selectable_in_the_3d_view_with_its_own_scenery_and_hud_title() {
         "Circuit: Buddh",
         "Beginner",
         "Advanced",
+        "Enter next",
+    ]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select weather",
+        "Circuit: Buddh",
+        "Scheme: Advanced",
+        "Dry",
+        "Light rain",
+        "Heavy rain",
+        "Enter next",
+    ]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select starting Compound",
+        "Weather: Dry",
+        "Soft",
+        "Medium",
+        "Hard",
         "Enter start",
     ]);
     session.send(b"\r");
@@ -980,6 +1038,8 @@ fn three_d_view_hud_shows_2026_controls_and_mfd_rows() {
         "OVERTAKE --",
         "BATTERY 100%",
         "BIAS 60/40",
+        "TYRE Medium 0%",
+        "WEATHER Dry",
     ]);
     let advanced_screen = session.screen();
     assert!(
@@ -1003,7 +1063,12 @@ fn three_d_view_hud_shows_2026_controls_and_mfd_rows() {
     session.send(b"\t");
     session.wait_for_screen(&["MFD Energy", ">Engine map Race"]);
     session.send(b"\t");
-    session.wait_for_screen(&["MFD Info", "Overtake UNAVAILABLE", "Aero Corner"]);
+    session.wait_for_screen(&[
+        "MFD Info",
+        "Overtake UNAVAILABLE",
+        "Aero Corner",
+        "Tyre Medium 0%",
+    ]);
     session.send(b"o");
     session.wait_until("MFD closed", |session| {
         !session.screen().contains("MFD Info")
@@ -1057,9 +1122,28 @@ fn monaco_can_be_selected_from_the_circuit_picker_and_renders_in_the_3d_view() {
         "Circuit: Monaco",
         "Beginner",
         "Advanced",
-        "Enter start",
+        "Enter next",
     ]);
     // Advanced is highlighted by default.
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select weather",
+        "Circuit: Monaco",
+        "Scheme: Advanced",
+        "Dry",
+        "Light rain",
+        "Heavy rain",
+        "Enter next",
+    ]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select starting Compound",
+        "Weather: Dry",
+        "Soft",
+        "Medium",
+        "Hard",
+        "Enter start",
+    ]);
     session.send(b"\r");
     session.wait_for_raw("first Monaco 3D view frame", |raw| {
         first_frame_header(raw).is_some()
@@ -1086,4 +1170,101 @@ fn monaco_can_be_selected_from_the_circuit_picker_and_renders_in_the_3d_view() {
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
     session.drain_after_exit();
     session.assert_terminal_restored();
+}
+
+#[test]
+fn three_d_view_heavy_rain_selection_shows_wet_hud_and_wet_scene_stats() {
+    let dir = TempDir::new("3d-view-heavy-rain");
+    seed_profile(dir.path(), "Yash", None);
+    let stats = dir.path().join("stats.txt");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let stats_text = stats.to_str().expect("utf-8 stats path").to_string();
+    let mut env = kitty_env(config);
+    env.push(("130R_FRAME_STATS", &stats_text));
+    env.push(("130R_BENCH_FRAMES", "30"));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "> Monza"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select scheme", "Circuit: Monza", "Enter next"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select weather",
+        "Circuit: Monza",
+        "Scheme: Advanced",
+        "Dry",
+        "Light rain",
+        "Heavy rain",
+        "Enter next",
+    ]);
+    // Down twice selects Heavy rain; Enter starts the 3D view with wets forced.
+    session.send(b"\x1b[B");
+    session.send(b"\x1b[B");
+    session.wait_for_screen(&["> Heavy rain"]);
+    session.send(b"\r");
+
+    session.wait_for_raw("first Heavy rain 3D view frame", |raw| {
+        first_frame_header(raw).is_some()
+    });
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Advanced",
+        "SPEED",
+        "WEATHER Heavy rain",
+        "TYRE Wet 0%",
+        "Chase camera",
+    ]);
+    // With 30 benchmark frames the 3D view returns to the menu and writes the
+    // frame stats: the scene look must be the Heavy rain preset (wetness 1).
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+    let text = fs::read_to_string(&stats).expect("stats file written");
+    assert!(text.contains("weather: Heavy rain"), "stats:\n{text}");
+    assert!(text.contains("wetness: 1.00"), "stats:\n{text}");
+}
+
+#[test]
+fn autostart_with_light_rain_selects_the_light_rain_scene_and_shows_wet_hud() {
+    let dir = TempDir::new("3d-view-light-rain");
+    let tmp = TempDir::new("light-rain-tmp");
+    let stats = dir.path().join("stats.txt");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let tmp_text = tmp.path().to_str().expect("utf-8 tmp dir");
+    let stats_text = stats.to_str().expect("utf-8 stats path").to_string();
+    let mut env = kitty_env(config);
+    env.extend([
+        ("130R_AUTOSTART", "1"),
+        ("130R_WEATHER", "light"),
+        ("130R_BENCH_FRAMES", "20"),
+        ("130R_FRAME_STATS", &stats_text),
+        ("130R_TRANSPORT", "tmpfile"),
+        ("TMPDIR", tmp_text),
+    ]);
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+    let text = fs::read_to_string(&stats).expect("stats file written");
+    assert!(text.contains("weather: Light rain"), "stats:\n{text}");
+    assert!(text.contains("wetness: 0.55"), "stats:\n{text}");
+    // HUD rows are coloured runs, so each value is checked as its own run.
+    let raw = session.raw_text();
+    for needle in [
+        "WEATHER",
+        "Light rain",
+        "TYRE",
+        "Intermediate",
+        "130R | Monza | Time Trial | Advanced",
+    ] {
+        assert!(
+            raw.contains(needle),
+            "HUD text {needle:?} missing from raw 3D view output"
+        );
+    }
 }

@@ -8,7 +8,7 @@
 
 use crate::TICK_MS;
 use crate::car;
-use crate::car::{AeroMode, Car, CarParams};
+use crate::car::{AeroMode, Car, CarParams, Compound, WeatherPreset};
 use crate::input;
 use crate::input::{ActionState, DriverInput, InputParams, Preset, SteeringCalibration};
 use crate::log::{InputLog, TrackId};
@@ -207,6 +207,8 @@ pub fn record_scripted_run(
         calibration,
         substeps,
         seed: EVIDENCE_SEED,
+        weather: WeatherPreset::Dry,
+        compound: Compound::Soft,
     });
     let mut driver = ScriptedDriver::standard();
     let max_ticks = (max_seconds * 1000.0 / TICK_MS as f64) as u64;
@@ -235,6 +237,8 @@ pub fn record_scripted_run(
         substeps,
         seed: EVIDENCE_SEED,
         track: TrackId::TestTrack,
+        weather: WeatherPreset::Dry,
+        compound: Compound::Soft,
         actions: actions_log,
     };
     ScriptedRun {
@@ -256,6 +260,8 @@ pub fn replay_at_frame_rate(log: &InputLog, frame_ns: u64) -> (ReplayResult, u64
         calibration: log.calibration,
         substeps: log.substeps,
         seed: log.seed,
+        weather: log.weather,
+        compound: log.compound,
     });
     let mut accumulator = TickAccumulator::new();
     let total_ticks = log.actions.len() as u64;
@@ -299,6 +305,8 @@ pub fn run_rolling_lap(
         calibration,
         substeps,
         seed: EVIDENCE_SEED,
+        weather: WeatherPreset::Dry,
+        compound: Compound::Soft,
     });
     let speed = ROLLING_START_SPEED_MS;
     let (x, y, yaw) = sim.track.centerline(0.0);
@@ -787,6 +795,8 @@ pub fn calibration_summary(preset: Preset, calibration: SteeringCalibration) -> 
         calibration,
         substeps: DEFAULT_SUBSTEPS,
         seed: 130,
+        weather: WeatherPreset::Dry,
+        compound: Compound::Soft,
     });
     let mut driver = ScriptedDriver::standard();
     let max_ticks = (140.0 * 1000.0 / TICK_MS as f64) as u64;

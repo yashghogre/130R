@@ -1,19 +1,21 @@
 //! Canonical per-tick input log: the record a Ghost or replay reuses.
 //!
-//! Format `130RLOG3`: a fixed header (preset, steering calibration, substeps,
-//! seed, track id) plus four bytes per tick (one `ActionState` bitmask, widened
-//! from two bytes for the 2026 controls and MFD bits). The spec's compressed
-//! binary form arrives later; the replay semantics stay.
+//! Format `130RLOG4`: a fixed header (preset, steering calibration, substeps,
+//! seed, track id, tick count, Weather preset, starting Compound) plus four
+//! bytes per tick (one `ActionState` bitmask, widened from two bytes for the
+//! 2026 controls and MFD bits). The spec's compressed binary form arrives
+//! later; the replay semantics stay.
 
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::Path;
 
+use crate::car::{Compound, WeatherPreset};
 use crate::input::{ActionState, Preset, SteeringCalibration};
 
-const MAGIC: &[u8; 8] = b"130RLOG3";
-const HEADER_LEN: usize = 8 + 1 + 1 + 4 + 8 + 1 + 4;
+const MAGIC: &[u8; 8] = b"130RLOG4";
+const HEADER_LEN: usize = 8 + 1 + 1 + 4 + 8 + 1 + 4 + 1 + 1;
 const ACTION_BYTES: usize = 4;
 const MAX_SUBSTEPS: u32 = 64;
 
@@ -117,6 +119,8 @@ pub struct InputLog {
     pub substeps: u32,
     pub seed: u64,
     pub track: TrackId,
+    pub weather: WeatherPreset,
+    pub compound: Compound,
     pub actions: Vec<ActionState>,
 }
 
@@ -128,6 +132,8 @@ pub enum LogError {
     BadCalibration(u8),
     BadSubsteps(u32),
     BadTrack(u8),
+    BadWeather(u8),
+    BadCompound(u8),
     LengthMismatch { declared: u32, actual: usize },
     Io(String),
 }
@@ -141,6 +147,8 @@ impl fmt::Display for LogError {
             LogError::BadCalibration(v) => write!(f, "unknown steering calibration id {v}"),
             LogError::BadSubsteps(v) => write!(f, "invalid substep count {v}"),
             LogError::BadTrack(v) => write!(f, "unknown track id {v}"),
+            LogError::BadWeather(v) => write!(f, "unknown weather preset id {v}"),
+            LogError::BadCompound(v) => write!(f, "unknown compound id {v}"),
             LogError::LengthMismatch { declared, actual } => {
                 write!(f, "log declares {declared} ticks but holds {actual}")
             }
@@ -166,6 +174,8 @@ impl InputLog {
         bytes.push(self.track.as_u8());
         let len = u32::try_from(self.actions.len()).unwrap_or(u32::MAX);
         bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.push(self.weather.as_u8());
+        bytes.push(self.compound.as_u8());
         for action in &self.actions {
             bytes.extend_from_slice(&action.bits().to_le_bytes());
         }
@@ -195,6 +205,8 @@ impl InputLog {
         ]);
         let track = TrackId::from_u8(bytes[22]).ok_or(LogError::BadTrack(bytes[22]))?;
         let declared = u32::from_le_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
+        let weather = WeatherPreset::from_u8(bytes[27]).ok_or(LogError::BadWeather(bytes[27]))?;
+        let compound = Compound::from_u8(bytes[28]).ok_or(LogError::BadCompound(bytes[28]))?;
         let body = &bytes[HEADER_LEN..];
         if !body.len().is_multiple_of(ACTION_BYTES) {
             return Err(LogError::Truncated);
@@ -214,6 +226,8 @@ impl InputLog {
             substeps,
             seed,
             track,
+            weather,
+            compound,
             actions,
         })
     }

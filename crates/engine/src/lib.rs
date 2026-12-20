@@ -15,7 +15,10 @@ pub mod sim;
 pub mod test_track;
 pub mod track;
 
-pub use car::{AeroMode, Assists, Car, CarControls, CarParams, CarState, DiffPhase, EngineMap};
+pub use car::{
+    AeroMode, Assists, Car, CarControls, CarParams, CarState, Compound, DiffPhase, EngineMap,
+    HIGH_WEAR_THRESHOLD, WeatherPreset, wear_grip_factor,
+};
 pub use input::{ActionState, Preset, SteeringCalibration};
 pub use log::{InputLog, TrackId};
 pub use mfd::{MfdPage, MfdState};

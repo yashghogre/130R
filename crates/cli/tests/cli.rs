@@ -124,6 +124,8 @@ fn replay_of_the_same_log_is_identical_across_processes() {
         substeps: engine::DEFAULT_SUBSTEPS,
         seed: 130,
         track: engine::TrackId::TestTrack,
+        weather: engine::WeatherPreset::Dry,
+        compound: engine::Compound::Soft,
         actions: vec![
             engine::ActionState::default().with(engine::ActionState::THROTTLE, true);
             400

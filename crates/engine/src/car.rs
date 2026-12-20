@@ -84,8 +84,60 @@ pub const TYRE_LONG_B: f64 = 26.0;
 pub const TYRE_LONG_C: f64 = 1.65;
 /// Longitudinal Magic Formula curvature factor (tuned; see `TYRE_LONG_B`).
 pub const TYRE_LONG_E: f64 = 0.9;
-/// Grip multiplier for a dry soft Compound baseline (spec: five Compounds scale grip later).
+/// Grip multiplier for a dry soft Compound baseline (the frozen car-feel baseline).
 pub const SPEC_GRIP_SCALE: f64 = 1.0;
+
+// ---------------------------------------------------------------------------
+// Compounds, Tyre wear and Weather presets. The research report (§3.2, §5.3)
+// gives the qualitative model (dry slick friction 1.6-2.0, wet/damp about 0.82
+// of dry, three dry Compounds with distinct pace and wear) but no per-Compound
+// table, so the values below are tuned game balance. Each Compound has its own
+// grip and wear rate; a session's Weather preset scales grip on top.
+// ---------------------------------------------------------------------------
+
+/// Grip multiplier of the soft Compound (baseline 1.0, the most grip).
+pub const SOFT_GRIP_SCALE: f64 = 1.0;
+/// Grip multiplier of the medium Compound (tuned: 3% below soft).
+pub const MEDIUM_GRIP_SCALE: f64 = 0.97;
+/// Grip multiplier of the hard Compound (tuned: 3% below medium).
+pub const HARD_GRIP_SCALE: f64 = 0.94;
+/// Grip multiplier of the intermediate Compound (tuned, wet-weather tyre).
+pub const INTERMEDIATE_GRIP_SCALE: f64 = 0.84;
+/// Grip multiplier of the wet Compound (tuned, lowest grip).
+pub const WET_GRIP_SCALE: f64 = 0.76;
+
+/// Tyre wear gained per metre at nominal wheel load for the soft Compound,
+/// fraction 0..1 per metre (tuned: about 23% per Monza lap, crossing the
+/// high-wear threshold early in lap 3).
+pub const SOFT_WEAR_PER_M: f64 = 0.000_020;
+/// Tyre wear gained per metre at nominal wheel load for the medium Compound
+/// (tuned: about 14% per Monza lap, crossing the threshold during lap 4).
+pub const MEDIUM_WEAR_PER_M: f64 = 0.000_013;
+/// Tyre wear gained per metre at nominal wheel load for the hard Compound
+/// (tuned: about 8% per Monza lap, crossing the threshold during lap 7).
+pub const HARD_WEAR_PER_M: f64 = 0.000_007;
+/// Tyre wear gained per metre at nominal wheel load for the intermediate
+/// Compound (tuned: faster than medium and wet, about 14% per Light rain lap).
+pub const INTERMEDIATE_WEAR_PER_M: f64 = 0.000_016;
+/// Tyre wear gained per metre at nominal wheel load for the wet Compound
+/// (tuned: slower than intermediate, about 9% per Heavy rain lap).
+pub const WET_WEAR_PER_M: f64 = 0.000_011;
+
+/// Fraction of grip lost when Tyre wear reaches 1.0 (fully worn); tuned game
+/// balance (12.5%) so a worn set is clearly slower but the car stays driveable.
+pub const WEAR_GRIP_LOSS: f64 = 0.125;
+/// Tyre wear fraction that raises the high-wear HUD warning and is the AI pit
+/// threshold: half worn (tuned game balance).
+pub const HIGH_WEAR_THRESHOLD: f64 = 0.50;
+
+/// Grip multiplier of the Dry Weather preset.
+pub const DRY_GRIP_SCALE: f64 = 1.0;
+/// Grip multiplier of the Light rain Weather preset, on top of the Compound
+/// (tuned: about 14% below dry; the research report's wet/damp example is 0.82).
+pub const LIGHT_RAIN_GRIP_SCALE: f64 = 0.86;
+/// Grip multiplier of the Heavy rain Weather preset, on top of the Compound
+/// (tuned: about 22% below dry).
+pub const HEAVY_RAIN_GRIP_SCALE: f64 = 0.78;
 
 /// Air density, kg/m^3 (research §3.2 reference: 1.2).
 pub const AIR_DENSITY_KGM3: f64 = 1.2;
@@ -369,6 +421,182 @@ impl EngineMap {
             _ => EngineMap::Push,
         }
     }
+}
+
+/// The five tyre Compounds (glossary: soft, medium, hard, intermediate, wet).
+/// Each has its own grip level and wear rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Compound {
+    Soft,
+    #[default]
+    Medium,
+    Hard,
+    Intermediate,
+    Wet,
+}
+
+impl Compound {
+    /// Every Compound, in glossary order.
+    pub const ALL: [Compound; 5] = [
+        Compound::Soft,
+        Compound::Medium,
+        Compound::Hard,
+        Compound::Intermediate,
+        Compound::Wet,
+    ];
+    /// The dry Compounds the player can choose from in Dry sessions.
+    pub const DRY: [Compound; 3] = [Compound::Soft, Compound::Medium, Compound::Hard];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Compound::Soft => "Soft",
+            Compound::Medium => "Medium",
+            Compound::Hard => "Hard",
+            Compound::Intermediate => "Intermediate",
+            Compound::Wet => "Wet",
+        }
+    }
+
+    /// True for the soft, medium and hard Compounds allowed in Dry.
+    pub fn is_dry(self) -> bool {
+        matches!(self, Compound::Soft | Compound::Medium | Compound::Hard)
+    }
+
+    /// Grip multiplier of this Compound against a dry soft baseline.
+    pub fn grip_scale(self) -> f64 {
+        match self {
+            Compound::Soft => SOFT_GRIP_SCALE,
+            Compound::Medium => MEDIUM_GRIP_SCALE,
+            Compound::Hard => HARD_GRIP_SCALE,
+            Compound::Intermediate => INTERMEDIATE_GRIP_SCALE,
+            Compound::Wet => WET_GRIP_SCALE,
+        }
+    }
+
+    /// Tyre wear gained per metre travelled at nominal wheel load, fraction
+    /// 0..1 per metre (scaled in the physics step by total tyre load).
+    pub fn wear_rate_per_m(self) -> f64 {
+        match self {
+            Compound::Soft => SOFT_WEAR_PER_M,
+            Compound::Medium => MEDIUM_WEAR_PER_M,
+            Compound::Hard => HARD_WEAR_PER_M,
+            Compound::Intermediate => INTERMEDIATE_WEAR_PER_M,
+            Compound::Wet => WET_WEAR_PER_M,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Compound::Soft => 0,
+            Compound::Medium => 1,
+            Compound::Hard => 2,
+            Compound::Intermediate => 3,
+            Compound::Wet => 4,
+        }
+    }
+
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Compound::Soft),
+            1 => Some(Compound::Medium),
+            2 => Some(Compound::Hard),
+            3 => Some(Compound::Intermediate),
+            4 => Some(Compound::Wet),
+            _ => None,
+        }
+    }
+}
+
+/// Weather preset fixed for a whole session (glossary: Dry, Light rain, Heavy rain).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WeatherPreset {
+    #[default]
+    Dry,
+    LightRain,
+    HeavyRain,
+}
+
+impl WeatherPreset {
+    /// Every Weather preset, in picker order.
+    pub const ALL: [WeatherPreset; 3] = [
+        WeatherPreset::Dry,
+        WeatherPreset::LightRain,
+        WeatherPreset::HeavyRain,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WeatherPreset::Dry => "Dry",
+            WeatherPreset::LightRain => "Light rain",
+            WeatherPreset::HeavyRain => "Heavy rain",
+        }
+    }
+
+    /// True for Light rain and Heavy rain.
+    pub fn is_wet(self) -> bool {
+        !matches!(self, WeatherPreset::Dry)
+    }
+
+    /// Grip multiplier of this Weather preset, applied on top of the Compound.
+    pub fn grip_scale(self) -> f64 {
+        match self {
+            WeatherPreset::Dry => DRY_GRIP_SCALE,
+            WeatherPreset::LightRain => LIGHT_RAIN_GRIP_SCALE,
+            WeatherPreset::HeavyRain => HEAVY_RAIN_GRIP_SCALE,
+        }
+    }
+
+    /// Starting Compound for this Weather preset: Light rain forces
+    /// intermediates and Heavy rain forces wets for every car; Dry keeps the
+    /// chosen dry Compound (medium when the choice is not a dry Compound).
+    pub fn starting_compound(self, chosen: Compound) -> Compound {
+        match self {
+            WeatherPreset::Dry => {
+                if chosen.is_dry() {
+                    chosen
+                } else {
+                    Compound::Medium
+                }
+            }
+            WeatherPreset::LightRain => Compound::Intermediate,
+            WeatherPreset::HeavyRain => Compound::Wet,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            WeatherPreset::Dry => 0,
+            WeatherPreset::LightRain => 1,
+            WeatherPreset::HeavyRain => 2,
+        }
+    }
+
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(WeatherPreset::Dry),
+            1 => Some(WeatherPreset::LightRain),
+            2 => Some(WeatherPreset::HeavyRain),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for WeatherPreset {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "dry" => Ok(WeatherPreset::Dry),
+            "light" | "light rain" | "light-rain" | "light_rain" => Ok(WeatherPreset::LightRain),
+            "heavy" | "heavy rain" | "heavy-rain" | "heavy_rain" => Ok(WeatherPreset::HeavyRain),
+            other => Err(format!("unknown weather preset '{other}'")),
+        }
+    }
+}
+
+/// Grip multiplier left at a Tyre wear fraction (0.0 fresh, 1.0 fully worn).
+pub fn wear_grip_factor(tyre_wear: f64) -> f64 {
+    1.0 - WEAR_GRIP_LOSS * tyre_wear.clamp(0.0, 1.0)
 }
 
 /// Corner phase that selects which differential lock setting is active.
@@ -783,6 +1011,12 @@ pub struct Car {
     pub state: CarState,
     /// Surface grip multiplier; 1.0 on track, lower on grass.
     pub grip_scale: f64,
+    /// Compound of the fitted tyres; scales grip and wear rate.
+    pub compound: Compound,
+    /// Session Weather preset; scales grip and stays fixed for the session.
+    pub weather: WeatherPreset,
+    /// Tyre wear, 0.0 fresh to 1.0 fully worn; lowers grip as it builds.
+    pub tyre_wear: f64,
 }
 
 impl Car {
@@ -792,7 +1026,27 @@ impl Car {
             params,
             state,
             grip_scale: 1.0,
+            compound: Compound::Soft,
+            weather: WeatherPreset::Dry,
+            tyre_wear: 0.0,
         }
+    }
+
+    /// Fits a fresh set of tyres: sets the Compound and resets Tyre wear to zero.
+    pub fn fit_compound(&mut self, compound: Compound) {
+        self.compound = compound;
+        self.tyre_wear = 0.0;
+    }
+
+    /// Sets the session Weather preset.
+    pub fn set_weather(&mut self, weather: WeatherPreset) {
+        self.weather = weather;
+    }
+
+    /// Combined tyre grip multiplier from Compound, Weather preset and Tyre
+    /// wear (the surface multiplier `grip_scale` is applied separately).
+    pub fn tyre_grip_scale(&self) -> f64 {
+        self.compound.grip_scale() * self.weather.grip_scale() * wear_grip_factor(self.tyre_wear)
     }
 
     /// Puts the car on a straight line at a given speed (m/s) and gear (tests and step responses).
@@ -925,6 +1179,9 @@ impl Car {
     fn substep(&mut self, controls: &CarControls, assists: &Assists, dt: f64) {
         let p = &self.params;
         let surface = self.grip_scale;
+        let tyre_grip = self.tyre_grip_scale();
+        let compound = self.compound;
+        let mut wear = self.tyre_wear;
         let s = &mut self.state;
 
         let speed = s.u.hypot(s.v);
@@ -949,6 +1206,12 @@ impl Car {
             (0.5 * rear_axle + lat_rear).max(0.0),
         ];
         s.wheel_load = loads;
+
+        // Tyre wear grows with distance travelled and the load on the tyres
+        // (static weight plus downforce), scaled by the Compound's wear rate.
+        let total_load = loads.iter().sum::<f64>();
+        let load_factor = total_load / (m * GRAVITY);
+        wear = (wear + compound.wear_rate_per_m() * speed * dt * load_factor).min(1.0);
 
         // Pedal help: cut the pedal when slip passes a threshold, recover slowly.
         if assists.pedal_help {
@@ -1158,7 +1421,7 @@ impl Car {
             let mut fx = 0.0;
             let mut fy = 0.0;
             if fz > 0.0 {
-                let d = fz * p.peak_mu(fz) * p.grip_scale * surface;
+                let d = fz * p.peak_mu(fz) * p.grip_scale * tyre_grip * surface;
                 let mut fx0 = d * magic_formula(kappa, p.b_long, p.c_long, p.e_long);
                 let mut fy0 = d * magic_formula(alpha, p.b_lat, p.c_lat, p.e_lat);
                 let combined = ((fx0 / d).powi(2) + (fy0 / d).powi(2)).sqrt();
@@ -1245,5 +1508,6 @@ impl Car {
                 s.wheels = [0.0; 4];
             }
         }
+        self.tyre_wear = wear;
     }
 }

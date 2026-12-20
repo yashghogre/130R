@@ -7,6 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use engine::car::WeatherPreset;
 use engine::log::TrackId;
 use engine::profile::Camera;
 use engine::track::TrackGeometry;
@@ -16,7 +17,7 @@ use crate::render::car::{CarMesh, CarVisual, INSTANCES_PER_CAR, push_car_instanc
 use crate::render::math::Vec3;
 use crate::render::png::encode_png;
 use crate::render::scenery::{build_scenery, elevation_at, surface_point};
-use crate::render::{FrameParams, Instance, Renderer};
+use crate::render::{FrameParams, Instance, Renderer, weather_look};
 use crate::session_ui::load_track;
 
 /// Default gallery frame size: the default 3D view resolution tier.
@@ -26,13 +27,6 @@ pub const DEFAULT_HEIGHT: u32 = 540;
 /// Direction toward the sun: warm mid-afternoon light from behind the main
 /// straight grandstands.
 const SUN_DIRECTION: Vec3 = Vec3::new(0.46, 0.72, -0.52);
-/// Sky haze colour used for distance fog in dry scenes.
-const DRY_FOG: [f32; 3] = [0.58, 0.72, 0.90];
-/// Fog density per metre in dry scenes.
-const DRY_FOG_DENSITY: f32 = 0.00085;
-/// Colder, denser haze for wet scenes.
-const WET_FOG: [f32; 3] = [0.46, 0.52, 0.58];
-const WET_FOG_DENSITY: f32 = 0.0022;
 
 /// One scripted scene in the gallery.
 struct Scene<'a> {
@@ -360,21 +354,22 @@ fn scene_params<'a>(
     wet: bool,
     time: f32,
 ) -> FrameParams<'a> {
+    let look = weather_look(if wet {
+        WeatherPreset::HeavyRain
+    } else {
+        WeatherPreset::Dry
+    });
     FrameParams {
         camera,
         instances,
         car_count,
         shadow_focus: focus,
         sun_dir: SUN_DIRECTION.normalized(),
-        fog_colour: if wet { WET_FOG } else { DRY_FOG },
-        fog_density: if wet {
-            WET_FOG_DENSITY
-        } else {
-            DRY_FOG_DENSITY
-        },
-        wetness: if wet { 1.0 } else { 0.0 },
-        ambient: if wet { 1.05 } else { 0.92 },
-        sun_intensity: if wet { 0.55 } else { 1.22 },
+        fog_colour: look.fog_colour,
+        fog_density: look.fog_density,
+        wetness: look.wetness,
+        ambient: look.ambient,
+        sun_intensity: look.sun_intensity,
         time,
     }
 }

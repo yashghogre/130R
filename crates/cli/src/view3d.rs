@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use crossterm::terminal;
 use engine::AeroMode;
+use engine::car::WeatherPreset;
 use engine::input::{ActionState, Bindings};
 use engine::log::{InputLog, TrackId};
 use engine::profile::Settings;
@@ -30,7 +31,7 @@ use crate::render::car::{
 };
 use crate::render::math::{Mat4, Vec3};
 use crate::render::scenery::{bank_rise, build_racing_line, build_scenery, elevation_at};
-use crate::render::{FrameParams, Instance, Renderer};
+use crate::render::{FrameParams, Instance, Renderer, weather_look};
 use crate::session_ui::{self, PauseState, SessionOutcome, View};
 use crate::textmode::{INK_ACCENT, INK_DIM};
 use crate::tier::{self, AdaptiveResolution};
@@ -51,10 +52,8 @@ const MAX_FRAME_GAP_MS: u64 = 100;
 /// needs 32 columns of cells for every 9 rows.
 const CELLS_WIDE: usize = 32;
 const CELLS_HIGH: usize = 9;
-/// Sun direction, sky haze and fog density for dry sessions.
+/// Sun direction shared by every Weather preset.
 const SUN_DIRECTION: Vec3 = Vec3::new(0.46, 0.72, -0.52);
-const FOG_COLOUR: [f32; 3] = [0.58, 0.72, 0.90];
-const FOG_DENSITY: f32 = 0.00085;
 /// Sleep until this close to the deadline, then spin (macOS sleep overshoots 1-3 ms).
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
 
@@ -257,7 +256,15 @@ fn run_loop(
     let mut prev = session.snapshot();
     let mut current = prev;
 
-    let mut view = View::new(track, layout.cols, layout.rows, bindings, config.preset);
+    let weather = config.weather;
+    let mut view = View::new(
+        track,
+        layout.cols,
+        layout.rows,
+        bindings,
+        config.preset,
+        weather,
+    );
     let input_layout = session_ui::layout_for(config.preset);
     let hints = view.hints.clone();
     let mut top_rows = layout.top_rows();
@@ -296,7 +303,7 @@ fn run_loop(
     while !established {
         let car = build_car(&rest_pose, &current, 0.0, 0.0, &mut instances, car_mesh);
         let _ = car;
-        let params = frame_params(&camera, &instances, focus, scene_time);
+        let params = frame_params(&camera, &instances, focus, scene_time, weather);
         renderer.submit(0, &params)?;
         renderer.readback(0, &mut pixels)?;
         let wire = presenter
@@ -534,7 +541,7 @@ fn run_loop(
         // Submit this frame into the free staging slot, then present the
         // previous one: GPU readback overlaps the encode and terminal handoff.
         let slot = pending.as_ref().map_or(0, |item| 1 - item.slot);
-        let params = frame_params(&camera, &instances, focus, scene_time);
+        let params = frame_params(&camera, &instances, focus, scene_time, weather);
         renderer.submit(slot, &params)?;
         let current_dims = renderer.size();
 
@@ -627,6 +634,7 @@ fn run_loop(
             adaptive.tier(),
             tier_changes,
             layout,
+            weather,
         );
         let _ = std::fs::write(&path, stats);
     }
@@ -637,6 +645,8 @@ fn run_loop(
         substeps: config.substeps,
         seed: config.seed,
         track: track_id,
+        weather: config.weather,
+        compound: config.weather.starting_compound(config.compound),
         actions: actions_log,
     };
     Ok(Some((outcome, log)))
@@ -653,18 +663,20 @@ fn frame_params<'a>(
     instances: &'a [Instance],
     focus: Vec3,
     time: f32,
+    weather: WeatherPreset,
 ) -> FrameParams<'a> {
+    let look = weather_look(weather);
     FrameParams {
         camera,
         instances,
         car_count: 1,
         shadow_focus: focus,
         sun_dir: SUN_DIRECTION.normalized(),
-        fog_colour: FOG_COLOUR,
-        fog_density: FOG_DENSITY,
-        wetness: 0.0,
-        ambient: 0.92,
-        sun_intensity: 1.22,
+        fog_colour: look.fog_colour,
+        fog_density: look.fog_density,
+        wetness: look.wetness,
+        ambient: look.ambient,
+        sun_intensity: look.sun_intensity,
         time,
     }
 }
@@ -830,12 +842,15 @@ fn format_stats(
     end_tier: ResolutionTier,
     tier_changes: usize,
     layout: &Layout,
+    weather: WeatherPreset,
 ) -> String {
     let start = tier::dims(start_tier);
     let end = tier::dims(end_tier);
     let mut text = String::new();
     let _ = writeln!(text, "130r 3d view frame stats");
     let _ = writeln!(text, "adapter: {adapter}");
+    let _ = writeln!(text, "weather: {}", weather.label());
+    let _ = writeln!(text, "wetness: {:.2}", weather_look(weather).wetness);
     let _ = writeln!(
         text,
         "transport: {} (refused media before it: {failed_media})",
@@ -950,6 +965,26 @@ mod tests {
         let closes = text.matches("\x1b[?2026l").count();
         assert_eq!((opens, closes), (1, 1));
         assert_eq!(kitty::SYNC_BEGIN, b"\x1b[?2026h");
+    }
+
+    #[test]
+    fn weather_presets_select_dry_light_and_heavy_rain_scenes() {
+        use crate::render::weather_look;
+        use engine::car::WeatherPreset;
+        let dry = weather_look(WeatherPreset::Dry);
+        let light = weather_look(WeatherPreset::LightRain);
+        let heavy = weather_look(WeatherPreset::HeavyRain);
+        // Dry draws no rain; Light rain is a lighter wet scene; Heavy rain is
+        // fully wet (darker asphalt and heavier rain streaks in the shader).
+        assert_eq!(dry.wetness, 0.0);
+        assert!(light.wetness > 0.0 && light.wetness < heavy.wetness);
+        assert_eq!(heavy.wetness, 1.0);
+        assert!(dry.fog_density < light.fog_density);
+        assert!(light.fog_density < heavy.fog_density);
+        assert!(dry.fog_colour[0] > light.fog_colour[0]);
+        assert!(light.fog_colour[0] > heavy.fog_colour[0]);
+        assert!(dry.sun_intensity > light.sun_intensity);
+        assert!(light.sun_intensity > heavy.sun_intensity);
     }
 
     #[test]

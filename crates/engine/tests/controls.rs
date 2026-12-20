@@ -5,9 +5,9 @@
 use std::path::Path;
 
 use engine::car::{
-    AeroMode, Assists, Car, CarControls, CarParams, DiffPhase, EngineMap, GEAR_RATIOS,
+    AeroMode, Assists, Car, CarControls, CarParams, Compound, DiffPhase, EngineMap, GEAR_RATIOS,
     OVERTAKE_EXTRA_ENERGY_J, OVERTAKE_FULL_POWER_KMH, REV_LIMIT_RPM, SPEC_WHEELBASE_M,
-    deploy_limit_w,
+    WeatherPreset, deploy_limit_w,
 };
 use engine::input::{Action, ActionState, Bindings, Key, Layout};
 use engine::mfd::MfdPage;
@@ -30,6 +30,8 @@ fn config() -> SessionConfig {
         calibration: SteeringCalibration::X,
         substeps: 4,
         seed: SEED,
+        weather: WeatherPreset::Dry,
+        compound: Compound::Soft,
     }
 }
 

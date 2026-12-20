@@ -9,7 +9,8 @@ use std::f64::consts::PI;
 
 use crate::TICK_MS;
 use crate::car::{
-    AeroMode, BRAKE_MIGRATION_MAX, DIFF_MAX_LEVEL, DiffPhase, EngineMap, OVERTAKE_EXTRA_ENERGY_J,
+    AeroMode, BRAKE_MIGRATION_MAX, Compound, DIFF_MAX_LEVEL, DiffPhase, EngineMap,
+    OVERTAKE_EXTRA_ENERGY_J, WeatherPreset,
 };
 use crate::input::steering_lock_angle;
 use crate::input::{ActionState, Preset, SteeringCalibration};
@@ -67,6 +68,15 @@ pub struct SessionSnapshot {
     pub s_m: f64,
     pub d_m: f64,
     pub aero_mode: AeroMode,
+    /// Weather preset fixed for the session (Dry, Light rain or Heavy rain).
+    pub weather: WeatherPreset,
+    /// Fitted Compound: the chosen dry Compound in Dry, intermediates in
+    /// Light rain and wets in Heavy rain.
+    pub compound: Compound,
+    /// Tyre wear fraction, 0.0 fresh to 1.0 fully worn.
+    pub tyre_wear: f64,
+    /// True once Tyre wear reaches the high-wear threshold.
+    pub high_wear_warning: bool,
     pub battery_pct: f64,
     pub battery_j: f64,
     pub battery_capacity_j: f64,
@@ -519,6 +529,10 @@ impl Session {
             s_m: base.s,
             d_m: base.d,
             aero_mode: base.aero_mode,
+            weather: base.weather,
+            compound: base.compound,
+            tyre_wear: base.tyre_wear,
+            high_wear_warning: base.high_wear_warning,
             battery_pct: base.battery_pct,
             battery_j: base.battery_j,
             battery_capacity_j: base.battery_capacity_j,
@@ -597,6 +611,8 @@ pub fn replay_log(track: &TrackGeometry, log: &InputLog) -> ReplayResult {
             calibration: log.calibration,
             substeps: log.substeps,
             seed: log.seed,
+            weather: log.weather,
+            compound: log.compound,
         },
     );
     for action in &log.actions {

@@ -14,6 +14,7 @@ use crossterm::event;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::queue;
 use crossterm::terminal::{Clear, ClearType};
+use engine::car::{Compound, WeatherPreset};
 use engine::input::ActionState;
 use engine::log::TrackId;
 use engine::sim::{DriveSim, DriveSnapshot, SimConfig, TickAccumulator};
@@ -123,6 +124,8 @@ fn drive_ui(options: &DriveOptions) -> io::Result<(InputLog, DriveSnapshot)> {
         calibration: options.calibration,
         substeps: options.substeps.max(1),
         seed: SEED,
+        weather: WeatherPreset::Dry,
+        compound: Compound::Soft,
     };
     let mut sim = DriveSim::new(config);
     let track = TestTrack::new();
@@ -186,6 +189,8 @@ fn drive_ui(options: &DriveOptions) -> io::Result<(InputLog, DriveSnapshot)> {
         substeps: options.substeps.max(1),
         seed: SEED,
         track: TrackId::TestTrack,
+        weather: WeatherPreset::Dry,
+        compound: Compound::Soft,
         actions: actions_log,
     };
     Ok((log, sim.snapshot()))

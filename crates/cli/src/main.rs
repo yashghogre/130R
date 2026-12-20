@@ -7,6 +7,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use crossterm::queue;
 use crossterm::terminal::{Clear, ClearType};
 use engine::InputLog;
+use engine::car::{Compound, WeatherPreset};
 use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
 use engine::log::TrackId;
 use engine::profile::{Profile, default_config_dir, validate_name};
@@ -83,6 +84,23 @@ const SCHEME_ITEMS: [(&str, &str); 2] = [
     ("Beginner", "aids on, full racing line, WASD plus Boost"),
     ("Advanced", "aids off, full 2026 controls"),
 ];
+/// Weather preset choices in the Time Trial setup: (name, one-line summary).
+const WEATHER_ITEMS: [(&str, &str); 3] = [
+    ("Dry", "full grip; pick a dry Compound"),
+    (
+        "Light rain",
+        "intermediates fitted; less grip, longer braking",
+    ),
+    ("Heavy rain", "wets fitted; least grip, longest braking"),
+];
+/// Dry Compound choices in the Time Trial setup (Medium is the default).
+const COMPOUND_ITEMS: [(&str, &str); 3] = [
+    ("Soft", "most grip, fastest Tyre wear"),
+    ("Medium", "balanced grip and wear (default)"),
+    ("Hard", "least dry grip, slowest Tyre wear"),
+];
+/// Index of the default dry Compound (Medium) in `COMPOUND_ITEMS`.
+const DEFAULT_COMPOUND_INDEX: usize = 1;
 
 fn main() -> ExitCode {
     let default_hook = std::panic::take_hook();
@@ -145,7 +163,18 @@ fn run_game() -> ExitCode {
             .ok()
             .and_then(|value| TrackId::for_circuit(&value.to_ascii_lowercase()))
             .unwrap_or(TrackId::Monza);
-        return match session_ui::run(track_id, Preset::Advanced, &settings.bindings, &settings) {
+        let weather = std::env::var("130R_WEATHER")
+            .ok()
+            .and_then(|value| value.parse::<WeatherPreset>().ok())
+            .unwrap_or(WeatherPreset::Dry);
+        return match session_ui::run(
+            track_id,
+            Preset::Advanced,
+            weather,
+            Compound::Medium,
+            &settings.bindings,
+            &settings,
+        ) {
             Ok(_) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("130r: {err}");
@@ -191,6 +220,16 @@ enum Screen {
     },
     SchemePicker {
         track_index: usize,
+        selected: usize,
+    },
+    WeatherPicker {
+        track_index: usize,
+        preset: Preset,
+        selected: usize,
+    },
+    CompoundPicker {
+        track_index: usize,
+        preset: Preset,
         selected: usize,
     },
     Settings {
@@ -284,6 +323,7 @@ impl App {
             return Ok(Flow::Quit);
         }
 
+        let mut start_session: Option<(usize, Preset, WeatherPreset, Compound)> = None;
         match &mut self.screen {
             Screen::FirstRun { input, error } => match key.code {
                 KeyCode::Enter => match Profile::new(input) {
@@ -362,22 +402,64 @@ impl App {
                 }
                 KeyCode::Enter => {
                     let track_index = (*track_index).min(TrackId::SHIPPED.len() - 1);
-                    let track_id = TrackId::SHIPPED[track_index];
                     let preset = if *selected == 0 {
                         Preset::Beginner
                     } else {
                         Preset::Advanced
                     };
-                    let settings = self.profile().settings.clone();
-                    let outcome = session_ui::run(track_id, preset, &settings.bindings, &settings)?;
-                    self.screen = Screen::MainMenu {
+                    self.screen = Screen::WeatherPicker {
+                        track_index,
+                        preset,
                         selected: 0,
-                        message: None,
                     };
-                    return Ok(match outcome {
-                        session_ui::SessionOutcome::QuitToMenu => Flow::Continue,
-                        session_ui::SessionOutcome::QuitApp => Flow::Quit,
-                    });
+                }
+                _ => {}
+            },
+            Screen::WeatherPicker {
+                track_index,
+                preset,
+                selected,
+            } => match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => *selected = (*selected + 1).min(WeatherPreset::ALL.len() - 1),
+                KeyCode::Esc => {
+                    self.screen = Screen::SchemePicker {
+                        track_index: *track_index,
+                        selected: if *preset == Preset::Beginner { 0 } else { 1 },
+                    };
+                }
+                KeyCode::Enter => {
+                    let weather = WeatherPreset::ALL[(*selected).min(WeatherPreset::ALL.len() - 1)];
+                    if weather == WeatherPreset::Dry {
+                        self.screen = Screen::CompoundPicker {
+                            track_index: *track_index,
+                            preset: *preset,
+                            selected: DEFAULT_COMPOUND_INDEX,
+                        };
+                    } else {
+                        // Wet presets force intermediates or wets for every car.
+                        start_session = Some((*track_index, *preset, weather, Compound::Medium));
+                    }
+                }
+                _ => {}
+            },
+            Screen::CompoundPicker {
+                track_index,
+                preset,
+                selected,
+            } => match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => *selected = (*selected + 1).min(Compound::DRY.len() - 1),
+                KeyCode::Esc => {
+                    self.screen = Screen::WeatherPicker {
+                        track_index: *track_index,
+                        preset: *preset,
+                        selected: 0,
+                    };
+                }
+                KeyCode::Enter => {
+                    let compound = Compound::DRY[(*selected).min(Compound::DRY.len() - 1)];
+                    start_session = Some((*track_index, *preset, WeatherPreset::Dry, compound));
                 }
                 _ => {}
             },
@@ -557,7 +639,40 @@ impl App {
                 }
             }
         }
+        if let Some((track_index, preset, weather, compound)) = start_session {
+            return self.start_session(track_index, preset, weather, compound);
+        }
         Ok(Flow::Continue)
+    }
+
+    /// Starts the chosen Time Trial session and returns to the main menu when
+    /// it ends (or quits the app on Ctrl-C).
+    fn start_session(
+        &mut self,
+        track_index: usize,
+        preset: Preset,
+        weather: WeatherPreset,
+        compound: Compound,
+    ) -> Result<Flow, String> {
+        let track_index = track_index.min(TrackId::SHIPPED.len() - 1);
+        let track_id = TrackId::SHIPPED[track_index];
+        let settings = self.profile().settings.clone();
+        let outcome = session_ui::run(
+            track_id,
+            preset,
+            weather,
+            compound,
+            &settings.bindings,
+            &settings,
+        )?;
+        self.screen = Screen::MainMenu {
+            selected: 0,
+            message: None,
+        };
+        Ok(match outcome {
+            session_ui::SessionOutcome::QuitToMenu => Flow::Continue,
+            session_ui::SessionOutcome::QuitApp => Flow::Quit,
+        })
     }
 
     fn draw(&self) -> io::Result<()> {
@@ -571,6 +686,16 @@ impl App {
                 track_index,
                 selected,
             } => self.scheme_picker_lines(*track_index, *selected),
+            Screen::WeatherPicker {
+                track_index,
+                preset,
+                selected,
+            } => self.weather_picker_lines(*track_index, *preset, *selected),
+            Screen::CompoundPicker {
+                track_index,
+                preset,
+                selected,
+            } => self.compound_picker_lines(*track_index, *preset, *selected),
             Screen::Settings { selected, message } => {
                 self.settings_lines(*selected, message.as_deref())
             }
@@ -648,6 +773,53 @@ impl App {
             String::new(),
         ];
         for (index, (name, detail)) in SCHEME_ITEMS.iter().enumerate() {
+            let marker = if index == selected { ">" } else { " " };
+            lines.push(format!("  {marker} {name:<8}  {detail}"));
+        }
+        lines.push(String::new());
+        lines.push("  Up/Down move   Enter next   Esc back".to_string());
+        lines
+    }
+
+    fn weather_picker_lines(
+        &self,
+        track_index: usize,
+        preset: Preset,
+        selected: usize,
+    ) -> Vec<String> {
+        let track_id = TrackId::SHIPPED[track_index.min(TrackId::SHIPPED.len() - 1)];
+        let mut lines = vec![
+            "  130R - Time Trial - Select weather".to_string(),
+            String::new(),
+            format!("  Circuit: {}", track_id.display_name()),
+            format!("  Scheme: {}", preset.name()),
+            String::new(),
+        ];
+        for (index, (name, detail)) in WEATHER_ITEMS.iter().enumerate() {
+            let marker = if index == selected { ">" } else { " " };
+            lines.push(format!("  {marker} {name:<10}  {detail}"));
+        }
+        lines.push(String::new());
+        lines.push("  Up/Down move   Enter next   Esc back".to_string());
+        lines
+    }
+
+    fn compound_picker_lines(
+        &self,
+        track_index: usize,
+        preset: Preset,
+        selected: usize,
+    ) -> Vec<String> {
+        let track_id = TrackId::SHIPPED[track_index.min(TrackId::SHIPPED.len() - 1)];
+        let mut lines = vec![
+            "  130R - Time Trial - Select starting Compound".to_string(),
+            String::new(),
+            format!("  Circuit: {}", track_id.display_name()),
+            format!("  Scheme: {}", preset.name()),
+            format!("  Weather: {}", WeatherPreset::Dry.label()),
+            String::new(),
+        ];
+        for (index, (name, detail)) in COMPOUND_ITEMS.iter().enumerate() {
             let marker = if index == selected { ">" } else { " " };
             lines.push(format!("  {marker} {name:<8}  {detail}"));
         }
