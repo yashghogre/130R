@@ -17,10 +17,13 @@ use engine::RACE_CAR_COUNT;
 use engine::car::WeatherPreset;
 use engine::input::{ActionState, Bindings};
 use engine::log::{InputLog, TrackId};
-use engine::profile::Settings;
+use engine::profile::{ResolutionTier, Settings};
 use engine::race::{RaceConfig, RaceSession, RaceSnapshot};
-use engine::session::{PitPhase, Session, SessionConfig, SessionSnapshot, interpolate_pose};
+use engine::session::{
+    PitPhase, Session, SessionConfig, SessionSnapshot, interpolate_ghost_pose, interpolate_pose,
+};
 use engine::sim::TickAccumulator;
+use engine::teams::team_name;
 use engine::track::TrackGeometry;
 
 use crate::audio_out::AudioSession;
@@ -31,15 +34,15 @@ use crate::presenter::{self, Presenter, PresenterConfig};
 use crate::race_ui;
 use crate::render::camera::{CameraPose, CameraRig, CarPose};
 use crate::render::car::{
-    CarMesh, CarVisual, INSTANCES_PER_CAR, WHEEL_RADIUS_M, push_car_instances, team_palette,
+    CarMesh, CarVisual, INSTANCES_PER_CAR, WHEEL_RADIUS_M, ghost_palette, push_car_instances,
+    team_palette,
 };
 use crate::render::math::{Mat4, Vec3};
 use crate::render::scenery::{bank_rise, build_racing_line, build_scenery, elevation_at};
 use crate::render::{FrameParams, Instance, PitHighlight, Renderer, weather_look};
-use crate::session_ui::{self, PauseState, SessionOutcome, View};
+use crate::session_ui::{self, PauseState, RecordKeeper, SessionOutcome, View};
 use crate::textmode::{INK_ACCENT, INK_DIM};
 use crate::tier::{self, AdaptiveResolution};
-use engine::profile::ResolutionTier;
 
 /// HUD text rows reserved above the image.
 pub const TOP_ROWS: usize = 5;
@@ -237,16 +240,24 @@ pub fn presenter_config(capability: &Capability) -> PresenterConfig {
 
 /// Runs the 3D view session. Any setup failure or refused transport becomes
 /// `FallbackToTextmode`; terminal I/O errors surface through Textmode.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a Time Trial 3D run needs the setup choices, terminal capability, settings and record keeper"
+)]
 pub fn run(
     track: &TrackGeometry,
     track_id: TrackId,
     config: SessionConfig,
+    team: u8,
     bindings: &Bindings,
     capability: &Capability,
     settings: &Settings,
+    record: &mut Option<RecordKeeper<'_>>,
 ) -> View3dOutcome {
     let mode = ViewMode::Solo { track_id, config };
-    match run_inner(track, mode, bindings, capability, settings, "") {
+    match run_inner(
+        track, mode, team, bindings, capability, settings, "", record,
+    ) {
         Ok(Some(run)) => View3dOutcome::Finished(
             run.outcome,
             run.log.expect("a Time Trial run produces an input log"),
@@ -266,19 +277,35 @@ pub fn run_race(
     player_name: &str,
 ) -> View3dOutcome {
     let mode = ViewMode::Race { config };
-    match run_inner(track, mode, bindings, capability, settings, player_name) {
+    let mut no_record = None;
+    match run_inner(
+        track,
+        mode,
+        0,
+        bindings,
+        capability,
+        settings,
+        player_name,
+        &mut no_record,
+    ) {
         Ok(Some(run)) => View3dOutcome::RaceFinished(run.outcome, run.race_snapshot.map(Box::new)),
         Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the 3D run needs setup choices, terminal capability, settings, player name and record keeper"
+)]
 fn run_inner(
     track: &TrackGeometry,
     mode: ViewMode,
+    team: u8,
     bindings: &Bindings,
     capability: &Capability,
     settings: &Settings,
     player_name: &str,
+    record: &mut Option<RecordKeeper<'_>>,
 ) -> Result<Option<ViewRun>, String> {
     // A freshly opened terminal window can report a zero size for a few
     // milliseconds; wait briefly for a usable size before giving up.
@@ -313,6 +340,7 @@ fn run_inner(
     let result = run_loop(
         track,
         mode,
+        team,
         bindings,
         settings,
         player_name,
@@ -321,6 +349,7 @@ fn run_inner(
         &mut renderer,
         &mut presenter,
         &mut layout,
+        record,
     );
     drop(keyboard);
     result
@@ -343,11 +372,12 @@ fn wait_for_layout(timeout: Duration) -> Option<Layout> {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "the session loop needs the track, mode, bindings, view and terminal state together"
+    reason = "the session loop needs the track, mode, team, bindings, view, terminal state and record keeper"
 )]
 fn run_loop(
     track: &TrackGeometry,
     mode: ViewMode,
+    team: u8,
     bindings: &Bindings,
     settings: &Settings,
     player_name: &str,
@@ -356,11 +386,15 @@ fn run_loop(
     renderer: &mut Renderer,
     presenter: &mut Presenter,
     layout: &mut Layout,
+    record: &mut Option<RecordKeeper<'_>>,
 ) -> Result<Option<ViewRun>, String> {
     let mut drive = match mode {
-        ViewMode::Solo { config, .. } => {
-            let mut session = Box::new(Session::new(track.clone(), config));
-            session_ui::apply_test_start(&mut session);
+        ViewMode::Solo {
+            track_id, config, ..
+        } => {
+            let session = Box::new(session_ui::new_time_trial_session(
+                track, track_id, config, record,
+            )?);
             Drive::Solo(session)
         }
         ViewMode::Race { config } => {
@@ -370,16 +404,24 @@ fn run_loop(
         }
     };
     let is_race = matches!(mode, ViewMode::Race { .. });
-    let car_count = if is_race { RACE_CAR_COUNT } else { 1 };
     let mut state = PauseState::Running;
     let mut held = HeldKeys::new(hold_mode);
     let mut actions_pending = ActionState::default();
     let mut actions_log: Vec<ActionState> = Vec::with_capacity(120_000);
     let mut accumulator = TickAccumulator::new();
     let mut prev = drive.player_snapshot();
+    let mut seen_best = prev.best_lap_ms;
     let mut current = prev;
     let mut current_race = drive.race_snapshot();
     let mut prev_race = current_race;
+    let has_ghost = current.ghost.is_some();
+    let car_count = if is_race {
+        RACE_CAR_COUNT
+    } else if has_ghost {
+        2
+    } else {
+        1
+    };
     let audio = AudioSession::start(settings);
     audio.publish(current);
 
@@ -392,15 +434,25 @@ fn run_loop(
         mode.preset(),
         weather,
     );
-    if let ViewMode::Race { config } = mode {
-        view.set_title(format!(
-            "130R | {} | Quick Race | {} | {} | {} ({})",
-            session_ui::circuit_title(track),
-            config.preset.name(),
-            config.difficulty.label(),
-            player_name,
-            engine::roster::selected_team(config.team).name
-        ));
+    match mode {
+        ViewMode::Race { config } => {
+            view.set_title(format!(
+                "130R | {} | Quick Race | {} | {} | {} ({})",
+                session_ui::circuit_title(track),
+                config.preset.name(),
+                config.difficulty.label(),
+                player_name,
+                engine::roster::selected_team(config.team).name
+            ));
+        }
+        ViewMode::Solo { config, .. } => {
+            view.set_title(format!(
+                "130R | {} | Time Trial | {} | {}",
+                session_ui::circuit_title(track),
+                config.preset.name(),
+                team_name(team)
+            ));
+        }
     }
     let input_layout = session_ui::layout_for(mode.preset());
     let hints = view.hints.clone();
@@ -420,6 +472,8 @@ fn run_loop(
     let mut rig = CameraRig::new(settings.camera);
     let mut spin_rad = 0.0f32;
     let mut flap_fraction = 0.0f32;
+    let mut ghost_spin_rad = 0.0f32;
+    let mut ghost_flap_fraction = 0.0f32;
     let mut race_spin = [0.0f32; RACE_CAR_COUNT];
     let mut race_flap = [0.0f32; RACE_CAR_COUNT];
     let mut scene_time = 0.0f32;
@@ -452,7 +506,19 @@ fn run_loop(
                 car_mesh,
             );
         } else {
-            let _ = build_car(&rest_pose, &current, 0.0, 0.0, &mut instances, car_mesh);
+            build_solo_instances(
+                track,
+                &prev,
+                &current,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                team,
+                &mut instances,
+                car_mesh,
+            );
         }
         let params = frame_params(
             &camera, &instances, car_count, focus, scene_time, weather, None,
@@ -576,6 +642,20 @@ fn run_loop(
                 drive.tick(actions);
                 if !is_race {
                     actions_log.push(actions);
+                    if let ViewMode::Solo {
+                        track_id, config, ..
+                    } = mode
+                        && let Drive::Solo(session) = &drive
+                        && let Some(keeper) = record.as_mut()
+                    {
+                        seen_best = keeper.save_new_best(
+                            track_id,
+                            &config,
+                            session,
+                            &actions_log,
+                            seen_best,
+                        )?;
+                    }
                 }
             }
             if due > 0 {
@@ -670,6 +750,27 @@ fn run_loop(
                 flap_fraction = ease_flaps(flap_fraction, target, camera_dt);
                 spin_rad =
                     (spin_rad + speed_mps * camera_dt / WHEEL_RADIUS_M) % std::f32::consts::TAU;
+                // The Ghost car animates its wheels and wing flaps from its
+                // own replayed snapshot; render-only, never feeds the sim.
+                if let Some(ghost) = current.ghost.as_ref() {
+                    // A finished Ghost has no recorded actions left: park its
+                    // render-only wheel spin and flaps even though the frozen
+                    // snapshot still carries the speed at the line.
+                    let ghost_speed_mps = if ghost.finished {
+                        0.0
+                    } else {
+                        (ghost.speed_kmh / 3.6) as f32
+                    };
+                    ghost_spin_rad = (ghost_spin_rad
+                        + ghost_speed_mps * camera_dt / WHEEL_RADIUS_M)
+                        % std::f32::consts::TAU;
+                    let ghost_target = if !ghost.finished && ghost.aero_mode == AeroMode::Straight {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    ghost_flap_fraction = ease_flaps(ghost_flap_fraction, ghost_target, camera_dt);
+                }
             }
             scene_time += camera_dt;
         }
@@ -707,11 +808,16 @@ fn run_loop(
                 car_mesh,
             );
         } else {
-            build_car(
-                &pose,
+            build_solo_instances(
+                track,
+                &prev,
                 &current,
+                alpha,
                 spin_rad,
                 flap_fraction,
+                ghost_spin_rad,
+                ghost_flap_fraction,
+                team,
                 &mut instances,
                 car_mesh,
             );
@@ -961,32 +1067,63 @@ fn car_pose(track: &TrackGeometry, snapshot: &SessionSnapshot) -> CarPose {
     }
 }
 
-fn build_car(
-    pose: &CarPose,
-    snapshot: &SessionSnapshot,
+/// Builds the instances of a solo session's cars from two snapshots,
+/// interpolated by `alpha`: the player's car in the chosen team livery (with
+/// the bright player marker) and, when a Ghost is attached, the Ghost car in
+/// its distinct ghost palette.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the solo builder needs both snapshots, animation state, team livery, instance buffer and mesh"
+)]
+fn build_solo_instances(
+    track: &TrackGeometry,
+    prev: &SessionSnapshot,
+    current: &SessionSnapshot,
+    alpha: f64,
     spin_rad: f32,
     flap_fraction: f32,
+    ghost_spin_rad: f32,
+    ghost_flap_fraction: f32,
+    team: u8,
     instances: &mut Vec<Instance>,
     car_mesh: &CarMesh,
-) -> CarVisual {
+) {
+    instances.clear();
+    instances.push(Instance::default());
     let (front_corner, rear_corner) = CarVisual::flap_angles(false);
     let (front_straight, rear_straight) = CarVisual::flap_angles(true);
-    let car = CarVisual {
-        x: pose.position.x,
+    let pose = car_pose(track, current);
+    let interpolated = interpolate_pose(prev, current, alpha);
+    let player = CarVisual {
+        x: interpolated.x as f32,
         y: pose.position.y,
-        z: pose.position.z,
-        yaw: pose.yaw,
-        // Visual steering angle from the simulation front-wheel angle; never fed back.
-        steer_rad: visual_steer_rad(snapshot.steer_angle),
+        z: interpolated.z as f32,
+        yaw: interpolated.yaw as f32,
+        steer_rad: visual_steer_rad(current.steer_angle),
         wheel_spin_rad: spin_rad,
         front_flap_rad: front_corner + (front_straight - front_corner) * flap_fraction,
         rear_flap_rad: rear_corner + (rear_straight - rear_corner) * flap_fraction,
-        palette: team_palette(0, true),
+        palette: team_palette(usize::from(team), true),
     };
-    instances.clear();
-    instances.push(Instance::default());
-    push_car_instances(instances, car_mesh, &car);
-    car
+    push_car_instances(instances, car_mesh, &player);
+    if let Some(current_ghost) = current.ghost.as_ref() {
+        let prev_ghost = prev.ghost.as_ref().unwrap_or(current_ghost);
+        let ghost_pose = interpolate_ghost_pose(prev_ghost, current_ghost, alpha);
+        let y = elevation_at(track, current_ghost.s_m)
+            + bank_rise(track, current_ghost.s_m, current_ghost.d_m);
+        let ghost = CarVisual {
+            x: ghost_pose.x as f32,
+            y,
+            z: ghost_pose.z as f32,
+            yaw: ghost_pose.yaw as f32,
+            steer_rad: visual_steer_rad(current_ghost.steer_angle),
+            wheel_spin_rad: ghost_spin_rad,
+            front_flap_rad: front_corner + (front_straight - front_corner) * ghost_flap_fraction,
+            rear_flap_rad: rear_corner + (rear_straight - rear_corner) * ghost_flap_fraction,
+            palette: ghost_palette(),
+        };
+        push_car_instances(instances, car_mesh, &ghost);
+    }
 }
 
 /// Builds the seven instances of each of the 20 race cars from two race
@@ -1440,5 +1577,114 @@ mod tests {
         );
         assert_eq!(visual_steer_rad(1.0), -0.42);
         assert_eq!(visual_steer_rad(-1.0), 0.42);
+    }
+
+    #[test]
+    fn solo_instances_render_the_ghost_car_in_its_ghost_palette_and_the_team_livery() {
+        use super::build_solo_instances;
+        use crate::render::car::{
+            CarMesh, INSTANCES_PER_CAR, TEAM_PALETTES, ghost_palette, team_palette,
+        };
+        use crate::session_ui::load_track;
+        use engine::car::{Compound, WeatherPreset};
+        use engine::log::{InputLog, TrackId};
+        use engine::session::{Session, SessionConfig};
+        use engine::{ActionState, Preset, SteeringCalibration};
+
+        fn rgb(instance: &crate::render::Instance) -> [f32; 3] {
+            [
+                instance.primary[0],
+                instance.primary[1],
+                instance.primary[2],
+            ]
+        }
+
+        let track = load_track(TrackId::Monza).expect("Monza pack loads");
+        let config = SessionConfig {
+            preset: Preset::Advanced,
+            calibration: SteeringCalibration::X,
+            substeps: 4,
+            seed: 130,
+            weather: WeatherPreset::Dry,
+            compound: Compound::Soft,
+        };
+        let mut session = Session::new(track.clone(), config);
+        let before = session.snapshot();
+        let mesh = CarMesh::build();
+        let mut instances = Vec::new();
+        build_solo_instances(
+            &track,
+            &before,
+            &before,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0,
+            &mut instances,
+            &mesh,
+        );
+        assert_eq!(instances.len(), 1 + INSTANCES_PER_CAR);
+        assert_eq!(rgb(&instances[1]), team_palette(0, true).primary);
+
+        let ghost_log = InputLog {
+            preset: Preset::Advanced,
+            calibration: SteeringCalibration::X,
+            substeps: 4,
+            seed: 130,
+            track: TrackId::Monza,
+            weather: WeatherPreset::Dry,
+            compound: Compound::Medium,
+            actions: vec![ActionState::default(); 2],
+        };
+        session.attach_ghost(&ghost_log).expect("Ghost attaches");
+        let after = session.snapshot();
+        build_solo_instances(
+            &track,
+            &before,
+            &after,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0,
+            &mut instances,
+            &mesh,
+        );
+        assert_eq!(
+            instances.len(),
+            1 + 2 * INSTANCES_PER_CAR,
+            "player car and Ghost car each emit seven instances"
+        );
+        let player = rgb(&instances[1]);
+        let ghost = rgb(&instances[1 + INSTANCES_PER_CAR]);
+        assert_eq!(player, team_palette(0, true).primary);
+        assert_eq!(ghost, ghost_palette().primary);
+        assert_ne!(ghost, player, "the Ghost has its own distinct palette");
+        for (index, palette) in TEAM_PALETTES.iter().enumerate() {
+            assert_ne!(
+                ghost, palette.primary,
+                "the Ghost palette differs from team {index}"
+            );
+        }
+
+        // The chosen team sets the player's livery.
+        build_solo_instances(
+            &track,
+            &before,
+            &before,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1,
+            &mut instances,
+            &mesh,
+        );
+        assert_eq!(rgb(&instances[1]), team_palette(1, true).primary);
+        assert_ne!(team_palette(1, true).primary, team_palette(0, true).primary);
     }
 }

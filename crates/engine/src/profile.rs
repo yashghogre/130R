@@ -8,9 +8,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::input::Bindings;
+use crate::records::Records;
+use crate::teams::valid_team;
 
 /// Schema version written to new Player profiles and understood by this build.
-pub const PROFILE_SCHEMA_VERSION: u32 = 1;
+/// Version 2 adds Time Trial records and Ghosts and the chosen team.
+pub const PROFILE_SCHEMA_VERSION: u32 = 2;
 pub const PROFILE_FILE_NAME: &str = "profile.json";
 pub const MAX_NAME_CHARS: usize = 16;
 /// Volume percentage of a new Player profile (moderate, about half).
@@ -27,6 +30,9 @@ pub struct Profile {
     pub name: String,
     #[serde(default)]
     pub settings: Settings,
+    /// Time Trial records and Ghosts, one best lap per circuit and Weather preset.
+    #[serde(default)]
+    pub records: Records,
 }
 
 /// Player choices that persist between sessions.
@@ -41,6 +47,8 @@ pub struct Settings {
     pub sound_on: bool,
     /// Volume percentage, 0 to 100.
     pub volume: u8,
+    /// Chosen fictional team index (`crate::teams::TEAM_NAMES`).
+    pub team: u8,
 }
 
 impl Default for Settings {
@@ -52,6 +60,7 @@ impl Default for Settings {
             resolution_tier: ResolutionTier::default(),
             sound_on: true,
             volume: DEFAULT_VOLUME,
+            team: 0,
         }
     }
 }
@@ -310,6 +319,24 @@ fn check_volume(path: &Path, volume: u8) -> Result<(), ProfileError> {
     Ok(())
 }
 
+/// Rejects a team index that does not name one of the ten fictional teams.
+fn check_team(path: &Path, team: u8) -> Result<(), ProfileError> {
+    if !valid_team(team) {
+        return Err(ProfileError::Invalid {
+            path: path.to_path_buf(),
+            message: format!("settings.team {team} is not a known team"),
+        });
+    }
+    Ok(())
+}
+
+fn check_records(path: &Path, records: &Records) -> Result<(), ProfileError> {
+    records.validate().map_err(|message| ProfileError::Invalid {
+        path: path.to_path_buf(),
+        message,
+    })
+}
+
 fn check_schema(path: &Path, found: u32) -> Result<(), ProfileError> {
     if found > PROFILE_SCHEMA_VERSION {
         return Err(ProfileError::NewerSchema {
@@ -334,6 +361,7 @@ impl Profile {
             schema_version: PROFILE_SCHEMA_VERSION,
             name: validate_name(name)?,
             settings: Settings::default(),
+            records: Records::default(),
         })
     }
 
@@ -353,13 +381,20 @@ impl Profile {
         };
         let version = read_schema(&path, &bytes)?;
         check_schema(&path, version)?;
-        let profile: Profile =
+        let mut profile: Profile =
             serde_json::from_slice(&bytes).map_err(|err| ProfileError::Invalid {
                 path: path.clone(),
                 message: err.to_string(),
             })?;
         validate_name(&profile.name)?;
         check_volume(&path, profile.settings.volume)?;
+        check_team(&path, profile.settings.team)?;
+        check_records(&path, &profile.records)?;
+        // An older profile (schema version 1, no records) loads and is
+        // upgraded in memory; the next save writes the current schema.
+        if profile.schema_version < PROFILE_SCHEMA_VERSION {
+            profile.schema_version = PROFILE_SCHEMA_VERSION;
+        }
         Ok(Some(profile))
     }
 
@@ -383,6 +418,8 @@ impl Profile {
         }
         validate_name(&self.name)?;
         check_volume(&path, self.settings.volume)?;
+        check_team(&path, self.settings.team)?;
+        check_records(&path, &self.records)?;
 
         match fs::read(&path) {
             Ok(existing) => {

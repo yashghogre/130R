@@ -13,6 +13,7 @@ use engine::profile::{MAX_VOLUME, Profile, VOLUME_STEP, default_config_dir, vali
 use engine::race::{AiDifficulty, RaceConfig, RaceDistance, official_lap_count};
 use engine::roster::{TEAMS, selected_team};
 use engine::sim::DEFAULT_SUBSTEPS;
+use engine::teams::{cycle_team, team_name};
 use engine::{InputLog, RACE_CAR_COUNT};
 
 mod audio_demo;
@@ -79,10 +80,16 @@ const MAIN_ITEMS: &[&str] = &[
     "Quick Race",
     "Grand Prix",
     "Career",
+    "Records",
     "Settings",
     "Quit",
 ];
 
+const MENU_TIME_TRIAL: usize = 0;
+const MENU_QUICK_RACE: usize = 1;
+const MENU_RECORDS: usize = 4;
+const MENU_SETTINGS: usize = 5;
+const MENU_QUIT: usize = 6;
 const SETTINGS_ITEMS: usize = 8;
 const NAME_ERROR: &str = "Name must be 1-16 printable characters.";
 /// Scheme choices in the Time Trial setup: (name, one-line summary).
@@ -361,8 +368,10 @@ fn run_game() -> ExitCode {
             Preset::Advanced,
             weather,
             Compound::Medium,
+            0,
             &settings.bindings,
             &settings,
+            None,
         ) {
             Ok(_) => ExitCode::SUCCESS,
             Err(err) => {
@@ -439,6 +448,7 @@ enum Screen {
         track_index: usize,
         selected: usize,
     },
+    Records,
     WeatherPicker {
         track_index: usize,
         preset: Preset,
@@ -575,22 +585,25 @@ impl App {
                 KeyCode::Up => *selected = selected.saturating_sub(1),
                 KeyCode::Down => *selected = (*selected + 1).min(MAIN_ITEMS.len() - 1),
                 KeyCode::Enter => match *selected {
-                    0 => {
+                    MENU_TIME_TRIAL => {
                         self.screen = Screen::CircuitPicker { selected: 0 };
                     }
-                    1 => {
+                    MENU_QUICK_RACE => {
                         self.screen = Screen::QuickRaceSetup {
                             selected: 0,
                             choices: QuickRaceChoices::default(),
                         };
                     }
-                    4 => {
+                    MENU_RECORDS => {
+                        self.screen = Screen::Records;
+                    }
+                    MENU_SETTINGS => {
                         self.screen = Screen::Settings {
                             selected: 0,
                             message: None,
                         }
                     }
-                    5 => return Ok(Flow::Quit),
+                    MENU_QUIT => return Ok(Flow::Quit),
                     _ => {
                         *message = Some(format!("{} is not available yet.", MAIN_ITEMS[*selected]));
                     }
@@ -605,7 +618,7 @@ impl App {
                 }
                 KeyCode::Esc => {
                     self.screen = Screen::MainMenu {
-                        selected: 0,
+                        selected: MENU_TIME_TRIAL,
                         message: None,
                     };
                 }
@@ -624,6 +637,16 @@ impl App {
             } => match key.code {
                 KeyCode::Up => *selected = selected.saturating_sub(1),
                 KeyCode::Down => *selected = (*selected + 1).min(SCHEME_ITEMS.len() - 1),
+                KeyCode::Left | KeyCode::Right => {
+                    let Some(profile) = self.profile.as_mut() else {
+                        return Ok(Flow::Continue);
+                    };
+                    let delta = if key.code == KeyCode::Left { -1 } else { 1 };
+                    profile.settings.team = cycle_team(profile.settings.team, delta);
+                    profile
+                        .save_to_dir(&self.dir)
+                        .map_err(|err| err.to_string())?;
+                }
                 KeyCode::Esc => {
                     self.screen = Screen::CircuitPicker {
                         selected: *track_index,
@@ -708,12 +731,21 @@ impl App {
                 KeyCode::Enter => start_race = Some(*choices),
                 _ => {}
             },
+            Screen::Records => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    self.screen = Screen::MainMenu {
+                        selected: MENU_RECORDS,
+                        message: None,
+                    };
+                }
+                _ => {}
+            },
             Screen::Settings { selected, message } => match key.code {
                 KeyCode::Up => *selected = selected.saturating_sub(1),
                 KeyCode::Down => *selected = (*selected + 1).min(SETTINGS_ITEMS - 1),
                 KeyCode::Esc => {
                     self.screen = Screen::MainMenu {
-                        selected: 4,
+                        selected: MENU_SETTINGS,
                         message: None,
                     };
                 }
@@ -796,7 +828,7 @@ impl App {
                         }
                         7 if key.code == KeyCode::Enter => {
                             self.screen = Screen::MainMenu {
-                                selected: 4,
+                                selected: MENU_SETTINGS,
                                 message: None,
                             };
                         }
@@ -931,16 +963,23 @@ impl App {
         let track_index = track_index.min(TrackId::SHIPPED.len() - 1);
         let track_id = TrackId::SHIPPED[track_index];
         let settings = self.profile().settings.clone();
+        let dir = self.dir.clone();
+        let Some(profile) = self.profile.as_mut() else {
+            return Err("the Player profile is missing".to_string());
+        };
+        let keeper = session_ui::RecordKeeper { profile, dir: &dir };
         let outcome = session_ui::run(
             track_id,
             preset,
             weather,
             compound,
+            settings.team,
             &settings.bindings,
             &settings,
+            Some(keeper),
         )?;
         self.screen = Screen::MainMenu {
-            selected: 0,
+            selected: MENU_TIME_TRIAL,
             message: None,
         };
         Ok(match outcome {
@@ -978,7 +1017,7 @@ impl App {
             &player_name,
         )?;
         self.screen = Screen::MainMenu {
-            selected: 1,
+            selected: MENU_QUICK_RACE,
             message: None,
         };
         Ok(match outcome {
@@ -998,6 +1037,7 @@ impl App {
                 track_index,
                 selected,
             } => self.scheme_picker_lines(*track_index, *selected),
+            Screen::Records => self.records_lines(),
             Screen::WeatherPicker {
                 track_index,
                 preset,
@@ -1085,6 +1125,7 @@ impl App {
             "  130R - Time Trial - Select scheme".to_string(),
             String::new(),
             format!("  Circuit: {}", track_id.display_name()),
+            format!("  Team: {}", team_name(self.profile().settings.team)),
             String::new(),
         ];
         for (index, (name, detail)) in SCHEME_ITEMS.iter().enumerate() {
@@ -1092,7 +1133,7 @@ impl App {
             lines.push(format!("  {marker} {name:<8}  {detail}"));
         }
         lines.push(String::new());
-        lines.push("  Up/Down move   Enter next   Esc back".to_string());
+        lines.push("  Up/Down move   Left/Right team   Enter next   Esc back".to_string());
         lines
     }
 
@@ -1107,6 +1148,7 @@ impl App {
             "  130R - Time Trial - Select weather".to_string(),
             String::new(),
             format!("  Circuit: {}", track_id.display_name()),
+            format!("  Team: {}", team_name(self.profile().settings.team)),
             format!("  Scheme: {}", preset.name()),
             String::new(),
         ];
@@ -1130,6 +1172,7 @@ impl App {
             "  130R - Time Trial - Select starting Compound".to_string(),
             String::new(),
             format!("  Circuit: {}", track_id.display_name()),
+            format!("  Team: {}", team_name(self.profile().settings.team)),
             format!("  Scheme: {}", preset.name()),
             format!("  Weather: {}", WeatherPreset::Dry.label()),
             String::new(),
@@ -1158,6 +1201,49 @@ impl App {
         }
         lines.push(String::new());
         lines.push("  Up/Down move   Left/Right change   Enter start race   Esc back".to_string());
+        lines
+    }
+
+    fn records_lines(&self) -> Vec<String> {
+        let profile = self.profile();
+        let mut lines = vec![
+            "  130R - Records".to_string(),
+            format!("  Player profile: {}", profile.name),
+            String::new(),
+            format!(
+                "  {:<10} {:<14} {:>10} {:>10} {:>10} {:>10}",
+                "Circuit", "Weather preset", "Best lap", "S1", "S2", "S3"
+            ),
+        ];
+        for track in TrackId::SHIPPED {
+            for weather in WeatherPreset::ALL {
+                let (lap, sectors) = match profile.records.get(track, weather) {
+                    Some(record) => (
+                        format_lap_ms(record.lap_ms),
+                        record.sector_ms.map(format_sector_ms),
+                    ),
+                    None => (
+                        "-:--.---".to_string(),
+                        [
+                            "--.---".to_string(),
+                            "--.---".to_string(),
+                            "--.---".to_string(),
+                        ],
+                    ),
+                };
+                lines.push(format!(
+                    "  {:<10} {:<14} {:>10} {:>10} {:>10} {:>10}",
+                    track.display_name(),
+                    weather.label(),
+                    lap,
+                    sectors[0],
+                    sectors[1],
+                    sectors[2]
+                ));
+            }
+        }
+        lines.push(String::new());
+        lines.push("  Esc or Enter back to the main menu".to_string());
         lines
     }
 
@@ -1286,6 +1372,14 @@ impl App {
         });
         lines
     }
+}
+
+fn format_lap_ms(ms: u64) -> String {
+    format!("{}:{:02}.{:03}", ms / 60_000, (ms / 1_000) % 60, ms % 1_000)
+}
+
+fn format_sector_ms(ms: u64) -> String {
+    format!("{}.{:03}", ms / 1_000, ms % 1_000)
 }
 
 fn logo() -> Vec<String> {

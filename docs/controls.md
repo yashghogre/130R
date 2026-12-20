@@ -4,11 +4,15 @@ This page documents the Advanced scheme's 2026 driver controls, the Multi-Functi
 Display (MFD), the HUD signals that show them, and the Beginner scheme with its
 automatic aids and racing line. Time Trial setup asks for the circuit, the
 scheme (Beginner or Advanced), the Weather preset (Dry, Light rain or Heavy
-rain) and, in Dry only, the starting Compound (Soft, Medium or Hard; default
+rain), the fictional team (Left/Right on the scheme screen, saved in the Player
+profile) and, in Dry only, the starting Compound (Soft, Medium or Hard; default
 Medium). Quick Race uses the same two schemes and asks for the circuit, scheme,
 Race distance (Short, Standard or Full), AI difficulty (Rookie, Pro, Expert,
 Legend), Weather preset, starting Compound in Dry, Team (the ten fictional
 teams, default Asterion Motorsport) and grid slot (1–20, default last).
+Main menu → **Records** lists each circuit's best valid lap and sector times
+for Dry, Light rain and Heavy rain (dashes when empty); Time Trial detail,
+Ghost storage and measured numbers are in [time-trial.md](time-trial.md).
 The choices fix the key layout, the assist flags, the tyres and what the 3D
 view and Textmode draw for that session. The scheme pickers in Time Trial and
 Quick Race start on **Beginner**; **Advanced** is one selection away. Every
@@ -375,6 +379,11 @@ The session HUD (Textmode and the 3D view's five top text rows) shows:
 - `LAP INVALID` — the current Time Trial lap has left the track and will not
   become a record or Ghost; `LAST LAP INVALID` — the last completed lap was
   invalid and its time is shown in red on the `LAST` row.
+- `GHOST` — the flags row (Textmode and the 3D view's top text rows) shows
+  that a recorded Ghost is attached and driving alongside in Time Trial; the
+  Ghost car is drawn in icy blue on the Textmode map and in its own ghost
+  palette in the 3D view. A new best valid lap replaces the stored record and
+  Ghost at once ([time-trial.md](time-trial.md)).
 
 In **Quick Race** the same five HUD rows carry race information instead of the
 Time Trial lap, sector and delta rows:
@@ -428,7 +437,10 @@ Time Trial lap, sector and delta rows:
   the ten-team/20-driver roster, 20-car team selection, the full 20-car Pro
   race and 20-car classification with driver and team names), and
   out-of-track detection, lap invalidation and every race penalty by 9 tests
-  in `crates/engine/tests/penalties.rs`; see [race.md](race.md).
+  in `crates/engine/tests/penalties.rs`; see [race.md](race.md). Time Trial
+  records, Ghost storage/replay, per-circuit and per-Weather separation,
+  non-colliding Ghost replay and profile schema/atomic writes are covered by 7
+  tests in `crates/engine/tests/time_trial.rs`; see [time-trial.md](time-trial.md).
 - Terminal boundary: `crates/cli/tests/terminal.rs`
   (`monza_hud_shows_2026_controls_and_mfd_adjusts_without_pausing`,
   `textmode_shows_pit_lane_box_stop_and_release_states_and_damage_repair`,
@@ -449,15 +461,24 @@ Time Trial lap, sector and delta rows:
   `release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_textmode`
   and
   `release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_in_3d_view`,
+  `three_d_view_time_trial_ghost_and_records_survive_restarts`,
+  `three_d_view_completed_lap_writes_the_record_and_ghost_to_the_profile`,
   plus the existing flap-mesh test and the unit tests in `src/view3d.rs`
   (including the steering-sign test transforming a front wheel's forward
-  vector), `src/render/car.rs`, `src/keyboard.rs` (timeout and release modes,
-  safety cap and clear), `src/session_ui.rs` (`REVERSE` and `SHIFT UP` HUD
-  cues), `src/textmode.rs`; Textmode Quick Race terminal tests
+  vector and the solo Ghost/team instance palette test), `src/render/car.rs`,
+  `src/keyboard.rs` (timeout and release modes, safety cap and clear),
+  `src/session_ui.rs` (`REVERSE`, `SHIFT UP` and `GHOST` HUD cues),
+  `src/textmode.rs`; Textmode Quick Race terminal tests
   `quick_race_setup_lists_and_changes_every_option`,
   `quick_race_beginner_textmode_shows_lights_race_hud_and_results` and
-  `quick_race_team_picker_sets_livery_teammate_and_excludes_the_players_seat_driver`).
-  The rolling off-track recovery is covered by
+  `quick_race_team_picker_sets_livery_teammate_and_excludes_the_players_seat_driver`,
+  and the records screen, Ghost persistence across restarts, a completed lap
+  saved to the profile and team selection in
+  `records_screen_lists_every_circuit_and_weather_preset_from_the_profile`,
+  `records_and_ghost_persist_across_restarts_in_textmode`,
+  `completed_valid_lap_writes_the_record_and_ghost_to_the_profile_for_the_next_run`
+  and `time_trial_setup_offers_team_selection_and_persists_it`). The rolling
+  off-track recovery is covered by
   `crates/engine/tests/beginner.rs::off_track_recovery_returns_beginner_to_the_track_and_never_runs_in_advanced`,
   and the unit test `hud_shows_invalid_lap_state_and_race_penalty_notices` in
   `src/session_ui.rs` covers the invalid-lap flags and every HUD notice text.

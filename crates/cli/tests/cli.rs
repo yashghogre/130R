@@ -81,7 +81,7 @@ fn a_newer_schema_profile_fails_with_a_clear_message_and_is_not_overwritten() {
     let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
     assert!(stderr.contains("schema version 99"), "stderr: {stderr}");
     assert!(
-        stderr.contains("newer than the supported version 1"),
+        stderr.contains("newer than the supported version 2"),
         "stderr: {stderr}"
     );
     assert!(stderr.contains("left unchanged"), "stderr: {stderr}");

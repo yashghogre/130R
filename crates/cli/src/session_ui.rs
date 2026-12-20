@@ -5,7 +5,7 @@
 use std::env;
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,18 +16,21 @@ use engine::car::{AeroDamage, BRAKE_MIGRATION_MAX, Compound, DIFF_MAX_LEVEL, Wea
 use engine::input::{Action, ActionState, Bindings, Key, Layout, Preset, SteeringCalibration};
 use engine::log::{InputLog, TrackId};
 use engine::mfd::MfdPage;
-use engine::profile::{Camera, Settings};
+use engine::profile::{Camera, Profile, Settings};
 use engine::race::{PenaltyKind, RacePhase, RaceSnapshot};
-use engine::session::{PitPhase, Session, SessionConfig, SessionSnapshot, interpolate_pose};
+use engine::session::{
+    PitPhase, Session, SessionConfig, SessionSnapshot, interpolate_ghost_pose, interpolate_pose,
+};
 use engine::sim::{DEFAULT_SUBSTEPS, TickAccumulator};
+use engine::teams::team_name;
 use engine::track::{TrackGeometry, TrackPack};
 
 use crate::audio_out::AudioSession;
 use crate::caps::{self, DisplayPath, EnvHints};
 use crate::keyboard::{HeldKeys, HoldMode, KeyboardEnhancement};
 use crate::textmode::{
-    ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DEFAULT, INK_DIM, INK_GOOD, INK_LABEL, INK_PURPLE,
-    INK_SECTOR, INK_VALUE, INK_WARN, Ink, TrackMap,
+    ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DEFAULT, INK_DIM, INK_GHOST, INK_GOOD, INK_LABEL,
+    INK_PURPLE, INK_SECTOR, INK_VALUE, INK_WARN, Ink, TrackMap,
 };
 
 /// Session seed stored in the input log; no random draw exists yet.
@@ -170,17 +173,118 @@ fn edge_bit(action: Action) -> Option<u32> {
     }
 }
 
+/// Persists Time Trial records and Ghosts into the Player profile while a
+/// session runs. The profile is saved atomically after every new record.
+pub(crate) struct RecordKeeper<'a> {
+    pub profile: &'a mut Profile,
+    pub dir: &'a Path,
+}
+
+impl RecordKeeper<'_> {
+    /// Checks one completed session tick for a new best valid lap. When it
+    /// beats both the session best and the stored record, the record and its
+    /// Ghost log prefix are written to the profile and saved atomically.
+    pub(crate) fn save_new_best(
+        &mut self,
+        track_id: TrackId,
+        config: &SessionConfig,
+        session: &Session,
+        actions: &[ActionState],
+        seen_best: Option<u64>,
+    ) -> Result<Option<u64>, String> {
+        let snapshot = session.snapshot();
+        let Some(best) = snapshot.best_lap_ms else {
+            return Ok(seen_best);
+        };
+        if seen_best.is_some_and(|previous| best >= previous) {
+            return Ok(seen_best);
+        }
+        // Only a valid lap that just crossed the line sets the session best.
+        if snapshot.last_lap_invalid || snapshot.last_lap_ms != Some(best) {
+            return Ok(Some(best));
+        }
+        let Some(sectors) = snapshot.last_sector_times else {
+            return Ok(Some(best));
+        };
+        if self
+            .profile
+            .records
+            .best_lap_ms(track_id, config.weather)
+            .is_some_and(|existing| existing <= best)
+        {
+            return Ok(Some(best));
+        }
+        let log = InputLog {
+            preset: config.preset,
+            calibration: config.calibration,
+            substeps: config.substeps,
+            seed: config.seed,
+            track: track_id,
+            weather: config.weather,
+            compound: config.weather.starting_compound(config.compound),
+            actions: actions.to_vec(),
+        };
+        let stored = self
+            .profile
+            .records
+            .submit_lap(track_id, config.weather, true, best, sectors, &log)
+            .map_err(|err| format!("could not store the Time Trial record: {err}"))?;
+        if stored {
+            self.profile
+                .save_to_dir(self.dir)
+                .map_err(|err| format!("could not save the Player profile: {err}"))?;
+        }
+        Ok(Some(best))
+    }
+}
+
+/// Builds a Time Trial session for `track`, attaching the stored Ghost for
+/// this circuit and Weather preset when the Player profile has one.
+pub(crate) fn new_time_trial_session(
+    track: &TrackGeometry,
+    track_id: TrackId,
+    config: SessionConfig,
+    record: &Option<RecordKeeper<'_>>,
+) -> Result<Session, String> {
+    let mut session = Session::new(track.clone(), config);
+    if let Some(keeper) = record.as_ref()
+        && let Some(stored) = keeper.profile.records.get(track_id, config.weather)
+    {
+        let log = stored.ghost.to_log().map_err(|err| {
+            format!(
+                "the stored Ghost for {} could not be read: {err}",
+                track_id.display_name()
+            )
+        })?;
+        session.attach_ghost(&log).map_err(|err| {
+            format!(
+                "the stored Ghost for {} could not be loaded: {err}",
+                track_id.display_name()
+            )
+        })?;
+    }
+    apply_test_start(&mut session);
+    Ok(session)
+}
+
 /// Runs the interactive Time Trial session on `track_id` until the player
 /// confirms quitting to the menu or presses Ctrl-C. Picks the 3D view or
 /// Textmode from the terminal's capabilities and the Player profile's display
-/// setting.
+/// setting. With a `RecordKeeper`, the stored Ghost drives alongside and a new
+/// best valid lap replaces the stored record and Ghost.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a Time Trial run needs the setup choices, bindings, settings and record keeper"
+)]
 pub fn run(
     track_id: TrackId,
     preset: Preset,
     weather: WeatherPreset,
     compound: Compound,
+    team: u8,
     bindings: &Bindings,
     settings: &Settings,
+    mut record: Option<RecordKeeper<'_>>,
 ) -> Result<SessionOutcome, String> {
     let track = load_track(track_id)?;
     let config = SessionConfig {
@@ -202,7 +306,16 @@ pub fn run(
     let keyboard = KeyboardEnhancement::enable();
     let outcome = match path {
         DisplayPath::ThreeDView => {
-            match crate::view3d::run(&track, track_id, config, bindings, &capability, settings) {
+            match crate::view3d::run(
+                &track,
+                track_id,
+                config,
+                team,
+                bindings,
+                &capability,
+                settings,
+                &mut record,
+            ) {
                 crate::view3d::View3dOutcome::Finished(outcome, log) => Ok((outcome, log)),
                 crate::view3d::View3dOutcome::RaceFinished(_, _) => {
                     Err("the 3D view returned a race result for a Time Trial session".to_string())
@@ -210,20 +323,19 @@ pub fn run(
                 crate::view3d::View3dOutcome::FallbackToTextmode => {
                     // Terminal refused every frame medium or no GPU: the same
                     // session rules run in Textmode, gameplay is identical.
-                    let mut session = Session::new(track.clone(), config);
-                    apply_test_start(&mut session);
+                    let session = new_time_trial_session(&track, track_id, config, &record)?;
                     run_loop(
-                        &track, track_id, session, config, bindings, settings, hold_mode,
+                        &track, track_id, session, config, team, bindings, settings, hold_mode,
+                        record,
                     )
                 }
             }
         }
         DisplayPath::Textmode { .. } => {
             let _ = settings.camera;
-            let mut session = Session::new(track.clone(), config);
-            apply_test_start(&mut session);
+            let session = new_time_trial_session(&track, track_id, config, &record)?;
             run_loop(
-                &track, track_id, session, config, bindings, settings, hold_mode,
+                &track, track_id, session, config, team, bindings, settings, hold_mode, record,
             )
         }
     };
@@ -262,20 +374,34 @@ pub(crate) fn apply_test_start(session: &mut Session) {
     }
     #[cfg(not(debug_assertions))]
     let _ = session;
+    // Debug-build diagnostic hook: `130R_TEST_LAP_START=1` places the car 30 m
+    // before the start/finish line rolling at 45 m/s, so a valid lap completes
+    // in under a second and PTY tests can watch the record and Ghost being
+    // written to the Player profile. Debug builds only; never shipped.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("130R_TEST_LAP_START").is_some() {
+        let track = session.track();
+        let s_m = (track.length_m() - 30.0).max(0.0);
+        let frame = track.frame(s_m);
+        let yaw = frame.tangent_z.atan2(frame.tangent_x);
+        session.place_car(frame.x, frame.z, yaw, 45.0, 6);
+    }
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "the session loop needs the track, session, config, bindings, settings and hold mode"
+    reason = "the session loop needs the track, session, config, bindings, settings, team, hold mode and record keeper"
 )]
 fn run_loop(
     track: &TrackGeometry,
     track_id: TrackId,
     mut session: Session,
     config: SessionConfig,
+    team: u8,
     bindings: &Bindings,
     settings: &Settings,
     hold_mode: HoldMode,
+    mut record: Option<RecordKeeper<'_>>,
 ) -> LoopExit {
     let (cols, rows) = terminal::size().unwrap_or((120, 30));
     let mut view = View::new(
@@ -286,11 +412,18 @@ fn run_loop(
         config.preset,
         config.weather,
     );
+    view.set_title(format!(
+        "130R | {} | Time Trial | {} | {}",
+        circuit_title(track),
+        config.preset.name(),
+        team_name(team)
+    ));
     let layout = layout_for(config.preset);
     let mut state = PauseState::Running;
     let mut held = HeldKeys::new(hold_mode);
     let mut pending = ActionState::default();
     let mut actions_log: Vec<ActionState> = Vec::with_capacity(120_000);
+    let mut seen_best = session.snapshot().best_lap_ms;
     let mut accumulator = TickAccumulator::new();
     let frame_budget = Duration::from_nanos(1_000_000_000 / RENDER_FPS);
     let max_gap_ns = MAX_FRAME_GAP_MS * 1_000_000;
@@ -350,6 +483,15 @@ fn run_loop(
                 pending = ActionState::default();
                 session.tick(actions);
                 actions_log.push(actions);
+                if let Some(keeper) = record.as_mut() {
+                    seen_best = keeper.save_new_best(
+                        track_id,
+                        &config,
+                        &session,
+                        &actions_log,
+                        seen_best,
+                    )?;
+                }
             }
             if due > 0 {
                 prev = current;
@@ -1115,6 +1257,15 @@ impl View {
         self.grid.clear();
         self.map.blit(&mut self.grid);
         let pose = interpolate_pose(prev, current, alpha);
+        // The Ghost is drawn under the player's car in its own icy colour so
+        // the player stays readable when the two overlap at the line.
+        if let (Some(prev_ghost), Some(current_ghost)) =
+            (prev.ghost.as_ref(), current.ghost.as_ref())
+        {
+            let ghost_pose = interpolate_ghost_pose(prev_ghost, current_ghost, alpha);
+            self.map
+                .draw_car_with_ink(&mut self.grid, &ghost_pose, INK_GHOST);
+        }
         self.map.draw_car(&mut self.grid, &pose);
         self.map.draw_pit_box(&mut self.grid, current);
         self.draw_hud(current);
@@ -1509,6 +1660,10 @@ impl View {
         // Row 4: grip, damage, pit and off-track flags.
         let mut col = put_fmt(grid, scratch, 1, 4, INK_LABEL, false, format_args!("FLAGS"));
         let mut any = false;
+        if s.ghost.is_some() {
+            col = grid.put_str(col + 1, 4, " GHOST ", INK_GHOST, true);
+            any = true;
+        }
         col = put_drive_cues(grid, col, 4, s, &mut any);
         if s.off_track {
             col = grid.put_str(col + 1, 4, " OFF TRACK ", INK_BAD, true);
@@ -2615,6 +2770,35 @@ mod tests {
         assert!(
             !hud.contains("+5s RESET TO TRACK"),
             "expired notice:\n{hud}"
+        );
+    }
+
+    #[test]
+    fn hud_shows_ghost_flag_only_when_a_ghost_is_attached() {
+        use engine::car::AeroMode;
+        use engine::session::GhostSnapshot;
+        let mut snap = base_snapshot();
+        assert!(!render_hud(&snap).contains("GHOST"));
+        snap.ghost = Some(GhostSnapshot {
+            tick: 0,
+            x: snap.x,
+            z: snap.z,
+            yaw: snap.yaw,
+            s_m: snap.s_m,
+            d_m: snap.d_m,
+            speed_kmh: 0.0,
+            steer_angle: 0.0,
+            aero_mode: AeroMode::Corner,
+            lap: 1,
+            current_lap_ms: 0,
+            last_lap_ms: None,
+            best_lap_ms: None,
+            finished: false,
+        });
+        let hud = render_hud(&snap);
+        assert!(
+            hud.contains("GHOST"),
+            "the Time Trial flags row marks the attached Ghost:\n{hud}"
         );
     }
 }

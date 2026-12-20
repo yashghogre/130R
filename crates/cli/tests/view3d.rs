@@ -1860,3 +1860,161 @@ fn measured_probe_twenty_car_frame_budget() {
     let stats = fs::read_to_string(&stats_path).expect("frame stats file was written");
     println!("{stats}");
 }
+
+/// Seeds a Player profile with a Monza Dry record and Ghost and a Monaco
+/// Heavy rain record and Ghost for the 3D view Records/Ghost checks.
+fn seed_records_for_3d(dir: &Path) {
+    let mut profile = Profile::new("Yash").expect("valid name");
+    for (track, weather, lap_ms, sectors, ticks) in [
+        (
+            engine::TrackId::Monza,
+            engine::car::WeatherPreset::Dry,
+            102_345u64,
+            [34_123u64, 38_456, 29_766],
+            8usize,
+        ),
+        (
+            engine::TrackId::Monaco,
+            engine::car::WeatherPreset::HeavyRain,
+            92_500,
+            [30_100, 32_200, 30_200],
+            12,
+        ),
+    ] {
+        let log = engine::InputLog {
+            preset: engine::Preset::Advanced,
+            calibration: engine::SteeringCalibration::X,
+            substeps: engine::DEFAULT_SUBSTEPS,
+            seed: 130,
+            track,
+            weather,
+            compound: weather.starting_compound(engine::car::Compound::Medium),
+            actions: vec![engine::ActionState::default(); ticks],
+        };
+        assert!(
+            profile
+                .records
+                .submit_lap(track, weather, true, lap_ms, sectors, &log)
+                .expect("record stored")
+        );
+    }
+    profile.save_to_dir(dir).expect("save seeded profile");
+}
+
+#[test]
+fn three_d_view_time_trial_ghost_and_records_survive_restarts() {
+    let dir = TempDir::new("3d-ghost-records");
+    seed_records_for_3d(dir.path());
+    let config = dir.path().to_str().expect("utf-8 config dir");
+
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+    enter_time_trial(&mut session);
+    session.wait_for_screen(&[
+        "GHOST",
+        "SPEED",
+        "130R | Monza | Time Trial | Advanced | Asterion Motorsport",
+    ]);
+    session.wait_for_raw("ghost 3D view frames", |raw| {
+        first_frame_header(raw).is_some() && String::from_utf8_lossy(raw).contains("GHOST")
+    });
+    assert!(
+        session.screen().contains("GHOST"),
+        "the 3D view HUD flags row marks the Ghost active:\n{}",
+        session.screen()
+    );
+
+    // Pause and quit the Time Trial back to the main menu; the Ghost image is
+    // deleted and the text Records screen shows the profile's records.
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED - session clock frozen.", "Q quit session"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?", "Y quit to main menu"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    for _ in 0..4 {
+        session.send(b"\x1b[B");
+    }
+    session.wait_for_screen(&["> Records"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Records",
+        "1:42.345",
+        "34.123",
+        "1:32.500",
+        "30.100",
+        "-:--.---",
+    ]);
+    session.send(b"\x1b");
+    session.wait_for_screen(&["Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+
+    // Relaunch: the same record loads and the Ghost drives alongside again in
+    // the 3D view.
+    let mut second = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+    enter_time_trial(&mut second);
+    second.wait_for_screen(&["GHOST", "SPEED"]);
+    second.wait_for_raw("relaunched ghost 3D view frames", |raw| {
+        first_frame_header(raw).is_some() && String::from_utf8_lossy(raw).contains("GHOST")
+    });
+    second.send(b"\x1b");
+    second.wait_for_screen(&["PAUSED - session clock frozen.", "Q quit session"]);
+    second.send(b"q");
+    second.wait_for_screen(&["Quit session?", "Y quit to main menu"]);
+    second.send(b"y");
+    second.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    second.send(b"q");
+    let status = second.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    second.drain_after_exit();
+    second.assert_terminal_restored();
+}
+
+#[test]
+fn three_d_view_completed_lap_writes_the_record_and_ghost_to_the_profile() {
+    let dir = TempDir::new("3d-record-write");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config);
+    // Debug-build hook: roll 30 m before the line so a valid lap completes
+    // through the 3D view loop in under a second.
+    env.push(("130R_TEST_LAP_START", "1"));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+    enter_time_trial(&mut session);
+    session.wait_for_screen(&["LAST 0:00.", "BEST 0:00."]);
+    session.wait_for_raw("3D view frames before the lap", |raw| {
+        first_frame_header(raw).is_some()
+    });
+    let saved = Profile::load_from_dir(dir.path())
+        .expect("load saved profile")
+        .expect("profile exists");
+    let record = saved
+        .records
+        .get(engine::TrackId::Monza, engine::car::WeatherPreset::Dry)
+        .expect("record stored by the 3D view Time Trial loop");
+    assert!(
+        (400..=1_500).contains(&record.lap_ms),
+        "short rolling lap time {}",
+        record.lap_ms
+    );
+    assert_eq!(record.sector_ms.iter().sum::<u64>(), record.lap_ms);
+    let ghost_log = record.ghost.to_log().expect("stored Ghost decompresses");
+    assert_eq!(ghost_log.track, engine::TrackId::Monza);
+    assert_eq!(ghost_log.weather, engine::car::WeatherPreset::Dry);
+    assert_eq!(ghost_log.actions.len() as u64 * 2, record.lap_ms);
+
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED - session clock frozen.", "Q quit session"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?", "Y quit to main menu"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}

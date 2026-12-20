@@ -118,6 +118,17 @@ pub fn team_palette(index: usize, is_player: bool) -> TeamPalette {
     palette
 }
 
+/// Ghost car palette: pale icy-blue body with a bright cyan marker, distinct
+/// from the player's team livery and every AI team palette.
+pub fn ghost_palette() -> TeamPalette {
+    TeamPalette {
+        primary: [0.62, 0.84, 0.95],
+        secondary: [0.10, 0.24, 0.34],
+        accent: [0.88, 0.96, 1.0],
+        marker: [0.40, 0.92, 1.0],
+    }
+}
+
 /// The shared car meshes and node anchors.
 pub struct CarMesh {
     pub body: Mesh,

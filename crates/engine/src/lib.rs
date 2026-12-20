@@ -14,9 +14,11 @@ pub mod log;
 pub mod mfd;
 pub mod profile;
 pub mod race;
+pub mod records;
 pub mod roster;
 pub mod session;
 pub mod sim;
+pub mod teams;
 pub mod test_track;
 pub mod track;
 
@@ -32,13 +34,15 @@ pub use race::{
     PenaltyKind, PenaltyNotice, RaceCarSnapshot, RaceConfig, RaceDistance, RacePhase, RaceSession,
     RaceSnapshot, official_lap_count,
 };
+pub use records::{Ghost, LapRecord, RECORDS_SCHEMA_VERSION, RecordKey, Records};
 pub use roster::{
     AI_FIELD_COUNT, FieldDriver, ROSTER_DRIVER_COUNT, TEAM_COUNT, TEAMS, Team, ai_field,
     clamp_team, selected_team,
 };
 pub use session::{
-    DEFAULT_PIT_BOX_SLOT, LaunchOutcome, PIT_BOX_HALF_LENGTH_M, PIT_STOP_TIME_S, PitPhase, Pose,
-    Session, SessionConfig, SessionSnapshot, interpolate_pose, replay_log as replay_session,
+    DEFAULT_PIT_BOX_SLOT, GhostSnapshot, LaunchOutcome, PIT_BOX_HALF_LENGTH_M, PIT_STOP_TIME_S,
+    PitPhase, Pose, Session, SessionConfig, SessionSnapshot, interpolate_ghost_pose,
+    interpolate_pose, replay_log as replay_session,
 };
 pub use sim::{
     DEFAULT_SUBSTEPS, DriveSim, DriveSnapshot, ReplayResult, SimConfig, TickAccumulator, replay_log,
