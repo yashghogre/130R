@@ -38,13 +38,13 @@ use engine::track::Sector;
 use engine::track::Side;
 use engine::track::StartFinish;
 use engine::track::TRACK_PACK_FORMAT;
-use engine::track::TrackLimitBoundary;
 use engine::track::TrackPack;
 use engine::track::WidthAnchor;
 use engine::track::WidthProfile;
 use engine::track::Zone;
 
 use crate::Draft;
+use crate::common::{build_boundary, point_at, round_to, signed_area};
 use crate::racing_line;
 
 /// Pits and grid sit on the left of the main straight.
@@ -547,21 +547,6 @@ const FIELD_SOURCES: &[(&str, &str)] = &[
     ("features", "none: the Monza layout has no bridge or tunnel"),
 ];
 
-fn round_to(value: f64, decimals: i32) -> f64 {
-    let factor = 10f64.powi(decimals);
-    let rounded = (value * factor).round() / factor;
-    if rounded == 0.0 { 0.0 } else { rounded }
-}
-
-/// World point at station `s_m` and signed lateral offset `lateral_m`.
-fn point_at(samples: &CenterlineSamples, s_m: f64, lateral_m: f64) -> [f64; 2] {
-    let frame = samples.at_s(s_m);
-    [
-        round_to(frame.x + frame.left_x * lateral_m, 3),
-        round_to(frame.z + frame.left_z * lateral_m, 3),
-    ]
-}
-
 /// Builds the production Monza pack from the draft centreline and the curated
 /// metadata in this module.
 pub fn build(draft: &Draft) -> TrackPack {
@@ -814,16 +799,6 @@ pub fn build(draft: &Draft) -> TrackPack {
     }
 }
 
-fn signed_area(points: &[[f64; 2]]) -> f64 {
-    let count = points.len();
-    let mut sum = 0.0;
-    for (index, a) in points.iter().enumerate() {
-        let b = points[(index + 1) % count];
-        sum += a[0] * b[1] - b[0] * a[1];
-    }
-    sum / 2.0
-}
-
 fn build_pit_lane(samples: &CenterlineSamples, length_m: f64) -> PitLane {
     let entry_s_m = 5330.0;
     let exit_s_m = 120.0;
@@ -895,26 +870,4 @@ fn build_barriers(length_m: f64) -> Vec<Barrier> {
         });
     }
     barriers
-}
-
-fn build_boundary(samples: &CenterlineSamples, width_profile: &WidthProfile) -> TrackLimitBoundary {
-    let length_m = samples.length_m();
-    let mut left = Vec::with_capacity(samples.frames().len());
-    let mut right = Vec::with_capacity(samples.frames().len());
-    for frame in samples.frames() {
-        let (left_width, right_width) = width_profile.sample(frame.s_m, length_m);
-        left.push([
-            round_to(frame.x + frame.left_x * left_width, 3),
-            round_to(frame.z + frame.left_z * left_width, 3),
-        ]);
-        right.push([
-            round_to(frame.x - frame.left_x * right_width, 3),
-            round_to(frame.z - frame.left_z * right_width, 3),
-        ]);
-    }
-    TrackLimitBoundary {
-        definition: "left and right track edges: centreline offset by width_profile (left positive, right negative), one point per centreline point".to_string(),
-        left,
-        right,
-    }
 }

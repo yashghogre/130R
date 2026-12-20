@@ -1,5 +1,5 @@
 //! Textmode cell-grid presenter: a reused cell grid, a palette that renders in
-//! 24-bit colour or 256-colour fallback, and the static Monza map layer.
+//! 24-bit colour or 256-colour fallback, and the static circuit map layer.
 
 use std::env;
 use std::f64::consts::PI;
@@ -271,8 +271,8 @@ enum MapOrientation {
     Rotated,
 }
 
-/// Static Monza map rasterised once per terminal size, plus the transform from
-/// world metres to cells for drawing the car.
+/// Static circuit map rasterised once per terminal size from the track pack,
+/// plus the transform from world metres to cells for drawing the car.
 pub struct TrackMap {
     cols: usize,
     map_rows: usize,

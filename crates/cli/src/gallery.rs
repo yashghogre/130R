@@ -87,6 +87,7 @@ fn scenes() -> Vec<Scene<'static>> {
     use Camera::Cockpit;
     use Camera::Tcam;
     use TrackId::Buddh;
+    use TrackId::Cota;
     use TrackId::Monza;
     vec![
         Scene::new(
@@ -175,6 +176,33 @@ fn scenes() -> Vec<Scene<'static>> {
         Scene::new(Buddh, "17-buddh-banked-curves-tcam.png", 3450.0, 0.5, Tcam).speed(200.0),
         Scene::new(Buddh, "18-buddh-turn-16-chase.png", 4660.0, -1.8, Chase).speed(100.0),
         Scene::new(Buddh, "19-buddh-pack-grid-chase.png", 0.0, 0.0, Chase).grid(11),
+        // COTA: all three cameras on the main straight, the Turn 1 hill,
+        // the Esses, the T11-T12 back straight, the stadium section and the
+        // final Turn 20.
+        Scene::new(Cota, "20-cota-main-straight-chase.png", 140.0, -1.6, Chase).speed(220.0),
+        Scene::new(Cota, "21-cota-main-straight-tcam.png", 140.0, -1.6, Tcam).speed(220.0),
+        Scene::new(
+            Cota,
+            "22-cota-main-straight-cockpit.png",
+            140.0,
+            -1.6,
+            Cockpit,
+        )
+        .speed(220.0),
+        Scene::new(Cota, "23-cota-turn-1-hill-chase.png", 305.0, 2.0, Chase).speed(96.0),
+        Scene::new(Cota, "24-cota-esses-chase.png", 1130.0, 1.5, Chase).speed(150.0),
+        Scene::new(Cota, "25-cota-back-straight-chase.png", 2700.0, -1.2, Chase)
+            .straight()
+            .speed(318.0),
+        Scene::new(
+            Cota,
+            "26-cota-stadium-section-chase.png",
+            4035.0,
+            -1.0,
+            Chase,
+        )
+        .speed(148.0),
+        Scene::new(Cota, "27-cota-turn-20-chase.png", 5018.0, 1.0, Chase).speed(104.0),
     ]
 }
 
@@ -383,6 +411,26 @@ mod tests {
             assert!(
                 buddh.iter().any(|file| file.contains(needle)),
                 "missing Buddh gallery scene {needle}: {buddh:?}"
+            );
+        }
+        let cota: Vec<&str> = all
+            .iter()
+            .filter(|scene| scene.track == TrackId::Cota)
+            .map(|scene| scene.file)
+            .collect();
+        for needle in [
+            "cota-main-straight-chase",
+            "cota-main-straight-tcam",
+            "cota-main-straight-cockpit",
+            "cota-turn-1-hill",
+            "cota-esses",
+            "cota-back-straight",
+            "cota-stadium-section",
+            "cota-turn-20",
+        ] {
+            assert!(
+                cota.iter().any(|file| file.contains(needle)),
+                "missing COTA gallery scene {needle}: {cota:?}"
             );
         }
         let mut files: Vec<&str> = all.iter().map(|scene| scene.file).collect();

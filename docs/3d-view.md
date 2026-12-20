@@ -1,11 +1,11 @@
-# 3D view: renderer, Kitty presenter, Monza scene, cameras and doctor
+# 3D view: renderer, Kitty presenter, circuit scenes, cameras and doctor
 
-The 3D view streams GPU-rendered frames of the shipped circuit packs (Monza
-and Buddh) into Ghostty 1.4+ or kitty. The same code runs everywhere else in
-**Textmode**. Both paths drive the same fixed 500 Hz simulation and produce
-the same session input log. Decision record:
-[ADR 0001](adr/0001-kitty-graphics-3d-primary.md); transport and resolution
-evidence: [Spike 1](spikes/spike-01-frame-pipeline.md).
+The 3D view streams GPU-rendered frames of the selected circuit (Monza,
+Buddh or COTA from the Time Trial circuit picker) into Ghostty 1.4+ or kitty.
+The same code runs everywhere else in **Textmode**. Both paths drive the same
+fixed 500 Hz simulation and produce the same session input log. Decision
+record: [ADR 0001](adr/0001-kitty-graphics-3d-primary.md); transport and
+resolution evidence: [Spike 1](spikes/spike-01-frame-pipeline.md).
 
 ## Display selection
 
@@ -80,20 +80,25 @@ session starts (inside the menu's raw-mode terminal guard):
   Roughly 2.5k triangles per car. Team liveries come from 10 fictional colour
   sets; the player's car carries a bright yellow marker.
 - **Circuit scenery from the track pack** (`scenery.rs`, generic for every
-  pack): road ribbon with elevation and corner banking, white edge lines,
+  pack): every mesh is generated from the loaded pack, whichever circuit it
+  is. Road ribbon with elevation and corner banking, white edge lines,
   checkered start/finish band, sector lines, grid marks, red/white kerbs,
   run-off (asphalt, gravel, grass), pit wall, concrete walls, guardrails and
   tyre barriers with sponsor bands, pit lane ribbon with edge lines and 20
   painted pit boxes, start gantry with five red lamps, grandstands (stepped
   tiers, spectator blocks, cantilever roof), pit building with 20 garage bays
-  facing the pit lane, tree clusters, park trees scattered away from the
-  circuit, marshal posts with flags, big screens, fictional trackside boards
-  and a 96×96-cell terrain skirt with rolling hills and distant ridges. The
-  layout, counts and elevation come from the loaded pack; Monza's pack has 8
-  grandstands, 2 big screens and 25 scenery anchors, Buddh's has 14
-  grandstands, 4 big screens and 37 anchors, and its Turn 10–12 corners carry
-  `bank_deg` so the road, kerbs, run-off and barriers tilt across the banked
-  surface.
+  facing the pit lane, tree clusters, park trees scattered past the local
+  barriers, marshal posts with flags, big screens, towers (the COTA
+  observation tower), fictional trackside boards and a 96×96-cell terrain
+  skirt with rolling hills and distant ridges. The layout, counts and
+  elevation come from the loaded pack: Monza's pack has 8 grandstands, 2 big
+  screens and 25 scenery anchors, Buddh's has 14 grandstands, 4 big screens
+  and 37 anchors with its Turn 10–12 corners carrying `bank_deg`, and COTA's
+  has 8 grandstands, 2 big screens, 27 anchors, a 40 m elevation range and an
+  observation tower. Banked corners tilt the road, kerbs, run-off and
+  barriers, and terrain corners near the track are dropped to the lowest road
+  within one grid cell, so the skirt follows COTA's elevation change and
+  never covers the road at the Turn 1 crest or the hairpins.
 - **Shading** (`render/mod.rs` WGSL): sky gradient with sun glow and cloud
   bands, directional sunlight + hemispheric ambient, 3×3 PCF shadow map,
   a specular/fresnel highlight on car paint, distance fog, and wet mode
@@ -133,15 +138,22 @@ cargo run --release -p cli -- gallery --out docs/screenshots/3d-view
 # optional: --width 960 --height 540 (default 960×540)
 ```
 
-Writes 19 scripted 960×540 PNG frames with no terminal. Monza (10): main
-straight (Chase, T-cam, Cockpit), Variante del Rettifilo, Curva Grande in
-Straight Mode, Parabolica, car close-up in Corner and Straight Mode, a 20-car
-grid pack with the player's car marked, and a Heavy rain variant. Buddh (9):
-main straight (Chase, T-cam, Cockpit), the long T3–T4 back straight in
-Straight Mode, Turn 4 at the end of the back straight, the banked Turn 10–12
-complex (Chase and T-cam), the final Turn 16 and a 20-car grid pack. Committed
-samples live in [`docs/screenshots/3d-view/`](screenshots/3d-view/). They are
-visual review aids, not pass/fail tests.
+Writes 27 scripted 960×540 PNG frames with no terminal:
+
+- **Monza** (files 01–10): main straight (Chase, T-cam, Cockpit), Variante del
+  Rettifilo, Curva Grande in Straight Mode, Parabolica, car close-up in Corner
+  and Straight Mode, a 20-car grid pack with the player's car marked, and a
+  Heavy rain variant.
+- **Buddh** (files 11–19): main straight (Chase, T-cam, Cockpit), the long
+  T3–T4 back straight in Straight Mode, Turn 4 at the end of the back straight,
+  the banked Turn 10–12 complex (Chase and T-cam), the final Turn 16 and a
+  20-car grid pack.
+- **COTA** (files 20–27): main straight climb (Chase, T-cam, Cockpit), the
+  Turn 1 hill, the Esses, the T11–12 back straight in Straight Mode, the
+  stadium section with the observation tower, and Turn 20.
+
+Committed samples live in [`docs/screenshots/3d-view/`](screenshots/3d-view/).
+They are visual review aids, not pass/fail tests.
 
 ## Frame measurements in real terminals
 
@@ -199,10 +211,10 @@ is frames presented ÷ wall seconds.
   end to end; only the framing has unit tests. They are best effort.
 - Linux/Vulkan and Windows were not run. Windows starts on Textmode because
   local-media and probe code paths are Unix-gated.
-- Heavy rain, the 20-car pack in motion, and the circuits other than Monza
-  and Buddh are represented only in the gallery/offscreen renders. Live
-  sessions (Textmode and 3D view) cover the Monza and Buddh Dry Time Trials;
-  the frame measurements above were taken on Monza only.
+- Heavy rain, the 20-car pack in motion, and the other circuits are
+  represented only in the gallery/offscreen renders. Live sessions (Textmode
+  and 3D view) cover the Monza and Buddh Dry Time Trials, and Textmode also
+  covers COTA; the frame measurements above were taken on Monza only.
 
 ## Diagnostic environment variables
 

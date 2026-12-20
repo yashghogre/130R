@@ -71,6 +71,14 @@ fn load_monza() -> TrackPack {
     TrackPack::load(&monza_path()).expect("the shipped Monza pack loads and validates")
 }
 
+fn cota_path() -> PathBuf {
+    shipped_tracks_dir().join("cota.json")
+}
+
+fn load_cota() -> TrackPack {
+    TrackPack::load(&cota_path()).expect("the shipped COTA pack loads and validates")
+}
+
 fn joint(problems: &[String]) -> String {
     problems.join(" | ")
 }
@@ -91,7 +99,7 @@ fn every_shipped_track_pack_passes_validation() {
                 .into_owned()
         })
         .collect();
-    for expected in ["monza.json", "buddh.json"] {
+    for expected in ["monza.json", "buddh.json", "cota.json"] {
         assert!(
             names.iter().any(|name| name == expected),
             "missing shipped track pack {expected}: {names:?}"
@@ -569,6 +577,523 @@ fn monza_provenance_records_odbl_and_no_official_sources() {
     pack.provenance.tum_license = Some("LGPL-3.0".to_string());
     pack.provenance.tum_attribution = Some("TUM racetrack database".to_string());
     assert_eq!(pack.validate(), Ok(()));
+}
+
+#[test]
+fn cota_lap_length_sits_within_the_tighter_half_percent_target() {
+    let pack = load_cota();
+
+    assert_eq!(pack.circuit, "cota");
+    assert_eq!(pack.name, "Circuit of the Americas");
+    assert_eq!(pack.format, "130r.track-pack/1");
+    assert_eq!(pack.official_length_m, 5513.0);
+
+    let delta_pct =
+        (pack.centerline.length_m - pack.official_length_m).abs() / pack.official_length_m * 100.0;
+    assert!(
+        delta_pct <= LENGTH_TARGET_PCT,
+        "COTA is {delta_pct:.3} % from the official 5.513 km; target is within {LENGTH_TARGET_PCT} %"
+    );
+    assert!(
+        delta_pct > 0.1,
+        "the draft centreline is 0.22 % short of 5.513 km"
+    );
+    assert!(pack.centerline.closed);
+    assert_eq!(pack.centerline.points.len(), 1375);
+    let samples = CenterlineSamples::new(&pack.centerline);
+    for frame in samples.frames() {
+        let next = samples.at_s(frame.s_m + 4.0);
+        let gap = (next.x - frame.x).hypot(next.z - frame.z);
+        assert!(
+            (2.5..=5.0).contains(&gap),
+            "centreline spacing near s = {} m is {gap:.2} m",
+            frame.s_m
+        );
+    }
+}
+
+#[test]
+fn cota_geometry_runs_counter_clockwise_and_confirms_the_start_finish() {
+    let pack = load_cota();
+    let geometry = &pack.geometry;
+
+    assert_eq!(geometry.units, "metres");
+    assert_eq!(geometry.x_axis, "east");
+    assert_eq!(geometry.z_axis, "north");
+    assert_eq!(geometry.y_axis, "up");
+    assert_eq!(geometry.direction_of_travel, Direction::CounterClockwise);
+    assert!(
+        geometry.signed_area_m2 > 400_000.0,
+        "signed area {}",
+        geometry.signed_area_m2
+    );
+    assert!(geometry.lateral_convention.contains("positive left"));
+    assert!(
+        geometry
+            .notes
+            .iter()
+            .any(|note| note.contains("z is north")),
+        "geometry notes: {:?}",
+        geometry.notes
+    );
+    assert!(
+        geometry
+            .notes
+            .iter()
+            .any(|note| note.to_lowercase().contains("short course")),
+        "geometry notes should record the excluded ways: {:?}",
+        geometry.notes
+    );
+    assert!((geometry.origin_lat_deg - 30.1318909).abs() < 1e-6);
+    assert!((geometry.origin_lon_deg - -97.639826).abs() < 1e-6);
+
+    // The start/finish line is confirmed at the draft point, the middle of the
+    // main straight: point 0, s = 0, heading southeast down the straight.
+    assert_eq!(pack.centerline.points[0], [0.0, 0.0]);
+    assert_eq!(pack.start_finish.s_m, 0.0);
+    assert_eq!(pack.start_finish.x, 0.0);
+    assert_eq!(pack.start_finish.z, 0.0);
+    assert!(
+        (pack.start_finish.heading_deg - -37.96).abs() < 0.05,
+        "start heading {}",
+        pack.start_finish.heading_deg
+    );
+    // The first 250 m and the last 250 m run straight along the same heading.
+    let samples = CenterlineSamples::new(&pack.centerline);
+    for s_m in [150.0, samples.length_m() - 150.0] {
+        let frame = samples.at_s(s_m);
+        assert!((frame.tangent_x - 0.788).abs() < 0.01, "s = {s_m} m");
+        assert!((frame.tangent_z - -0.616).abs() < 0.01, "s = {s_m} m");
+    }
+}
+
+#[test]
+fn cota_metadata_covers_every_feature_the_game_needs() {
+    let pack = load_cota();
+    let length_m = pack.centerline.length_m;
+
+    // Width profile spans about 12.8–15.9 m total and the boundary is derived.
+    assert!(pack.width_profile.anchors.len() >= 12);
+    let mut narrowest = f64::INFINITY;
+    let mut widest: f64 = 0.0;
+    for anchor in &pack.width_profile.anchors {
+        assert!(anchor.left_m > 0.0 && anchor.right_m > 0.0);
+        let total = anchor.left_m + anchor.right_m;
+        narrowest = narrowest.min(total);
+        widest = widest.max(total);
+    }
+    assert!(
+        (narrowest - 12.8).abs() < 0.05 && (widest - 15.9).abs() < 0.05,
+        "track width range {narrowest:.2}-{widest:.2} m"
+    );
+    assert_eq!(
+        pack.track_limit_boundary.left.len(),
+        pack.centerline.points.len()
+    );
+    assert_eq!(
+        pack.track_limit_boundary.right.len(),
+        pack.centerline.points.len()
+    );
+
+    // Elevation: 40 m published range, Turn 1 crest, low point at Turn 12.
+    let elevation = &pack.elevation_profile;
+    assert!((elevation.published_range_m - 40.0).abs() < 0.05);
+    assert!((elevation.range_m() - 40.0).abs() < 0.05);
+    assert_eq!(elevation.anchors[0].s_m, 0.0);
+    let last = &elevation.anchors[elevation.anchors.len() - 1];
+    assert!((last.s_m - length_m).abs() < 0.01);
+    assert!((last.y_m - elevation.anchors[0].y_m).abs() < 0.01);
+    let height_at = |s_m: f64| {
+        let window = elevation
+            .anchors
+            .windows(2)
+            .find(|pair| s_m >= pair[0].s_m && s_m <= pair[1].s_m)
+            .expect("station between two elevation anchors");
+        let t = (s_m - window[0].s_m) / (window[1].s_m - window[0].s_m);
+        window[0].y_m + (window[1].y_m - window[0].y_m) * t
+    };
+    let start = height_at(0.0);
+    let turn_1 = height_at(360.0);
+    let turn_12 = height_at(3484.0);
+    assert!(
+        turn_1 - start > 15.0,
+        "Turn 1 should climb from the start line: start {start:.1} m, Turn 1 {turn_1:.1} m"
+    );
+    assert!(turn_1 - turn_12 > 35.0, "the Esses should drop to Turn 12");
+    for window in elevation.anchors.windows(2) {
+        assert!(window[1].s_m > window[0].s_m);
+    }
+
+    // Three sectors that tile the lap.
+    assert_eq!(pack.sectors.len(), SECTOR_COUNT);
+    assert_eq!(pack.sectors[0].start_s_m, 0.0);
+    for pair in pack.sectors.windows(2) {
+        assert_eq!(pair[0].end_s_m, pair[1].start_s_m);
+    }
+    assert!((pack.sectors[2].end_s_m - length_m).abs() < 0.01);
+    for sector in &pack.sectors {
+        assert!(sector.end_s_m - sector.start_s_m > 1000.0);
+    }
+
+    // Named corners covering all twenty turns in order.
+    let labels: Vec<&str> = pack
+        .corners
+        .iter()
+        .map(|corner| corner.turns.as_str())
+        .collect();
+    for turn in 1..=20 {
+        let expected = format!("T{turn}");
+        assert!(
+            labels.contains(&expected.as_str()),
+            "missing corner {expected}: {labels:?}"
+        );
+    }
+    assert!(pack.corners.iter().all(|corner| !corner.name.is_empty()));
+    for pair in pack.corners.windows(2) {
+        assert!(pair[1].entry_s_m >= pair[0].exit_s_m);
+    }
+
+    // 20 grid slots on the main straight before the line, alternating sides.
+    assert_eq!(pack.grid_slots.len(), GRID_SLOT_COUNT);
+    for (index, slot) in pack.grid_slots.iter().enumerate() {
+        assert_eq!(slot.slot as usize, index + 1);
+        assert!(
+            slot.s_m > 5300.0 && slot.s_m < length_m,
+            "slot {} is off the main straight",
+            slot.slot
+        );
+        if index > 0 {
+            assert!(slot.s_m < pack.grid_slots[index - 1].s_m);
+            assert!(slot.lateral_m * pack.grid_slots[index - 1].lateral_m < 0.0);
+        }
+    }
+
+    // Pit lane on the left of the main straight, wrapping past the line: 20
+    // boxes and the 80 km/h limit.
+    let pit = &pack.pit_lane;
+    assert_eq!(pit.speed_limit_kmh, 80.0);
+    assert_eq!(pit.side, Side::Left);
+    assert_eq!(pit.boxes.len(), PIT_BOX_COUNT);
+    assert!(pit.entry_s_m > 5100.0 && pit.entry_s_m < length_m);
+    assert!(pit.exit_s_m > 0.0 && pit.exit_s_m < 400.0);
+    assert!(pit.exit_s_m < pit.entry_s_m);
+    assert!(pit.lane_offset_m > 8.0);
+    assert!(pit.path.len() >= 30);
+    for (index, pit_box) in pit.boxes.iter().enumerate() {
+        assert_eq!(pit_box.slot as usize, index + 1);
+        assert!(pit_box.s_m > pit.entry_s_m && pit_box.s_m < length_m);
+        if index > 0 {
+            assert!(pit_box.s_m > pit.boxes[index - 1].s_m);
+        }
+    }
+
+    // Kerbs on both sides, run-off in asphalt and gravel, lap-covering barriers.
+    assert!(pack.kerbs.len() >= 30);
+    assert!(pack.kerbs.iter().any(|kerb| kerb.side == Side::Left));
+    assert!(pack.kerbs.iter().any(|kerb| kerb.side == Side::Right));
+    assert!(pack.run_off.len() >= 12);
+    assert!(
+        pack.run_off
+            .iter()
+            .any(|area| area.surface == engine::track::RunOffSurface::Gravel)
+    );
+    assert!(
+        pack.run_off
+            .iter()
+            .any(|area| area.surface == engine::track::RunOffSurface::Asphalt)
+    );
+    for side in [Side::Left, Side::Right] {
+        let mut covered_to = 0.0;
+        let mut count = 0;
+        for barrier in pack.barriers.iter().filter(|barrier| barrier.side == side) {
+            assert!((barrier.start_s_m - covered_to).abs() < 0.01);
+            assert!(barrier.end_s_m > barrier.start_s_m);
+            covered_to = barrier.end_s_m;
+            count += 1;
+        }
+        assert!(count >= 20, "{side:?} should have a full set of barriers");
+        assert!((covered_to - length_m).abs() < 0.01);
+        assert!(
+            pack.barriers
+                .iter()
+                .any(|barrier| barrier.side == side && barrier.kind == BarrierKind::Guardrail)
+        );
+    }
+    assert!(
+        pack.barriers
+            .iter()
+            .any(|barrier| barrier.kind == BarrierKind::PitWall)
+    );
+
+    // Scenery anchors include the Turn 1 hill, the Esses, the stadium and a
+    // tower; COTA's main loop has no bridge or tunnel.
+    assert!(pack.scenery_anchors.len() >= 24);
+    for kind in [
+        SceneryKind::Grandstand,
+        SceneryKind::PitBuilding,
+        SceneryKind::StartGantry,
+        SceneryKind::TreeCluster,
+        SceneryKind::MarshalPost,
+        SceneryKind::BigScreen,
+        SceneryKind::Tower,
+    ] {
+        assert!(
+            pack.scenery_anchors
+                .iter()
+                .any(|anchor| anchor.kind == kind),
+            "missing scenery anchor of kind {kind:?}"
+        );
+    }
+    let labels: Vec<&str> = pack
+        .scenery_anchors
+        .iter()
+        .map(|anchor| anchor.label.as_str())
+        .collect();
+    for expected in [
+        "turn_1_hill_grandstand",
+        "esses_grandstand_1",
+        "esses_grandstand_2",
+        "observation_tower",
+        "stadium_grandstand_1",
+    ] {
+        assert!(
+            labels.contains(&expected),
+            "missing scenery anchor {expected}"
+        );
+    }
+    assert!(pack.features.bridges.is_empty());
+    assert!(pack.features.tunnels.is_empty());
+}
+
+#[test]
+fn cota_has_two_straight_mode_zones_and_overtake_out_of_turn_20() {
+    let pack = load_cota();
+    let length_m = pack.centerline.length_m;
+
+    let zones = &pack.straight_mode_zones;
+    assert_eq!(zones.len(), 2);
+    let names: Vec<&str> = zones.iter().map(|zone| zone.name.as_str()).collect();
+    assert_eq!(names, ["t11_t12", "start_finish"]);
+
+    let corner = |turns: &str| {
+        pack.corners
+            .iter()
+            .find(|corner| corner.turns == turns)
+            .unwrap_or_else(|| panic!("missing corner {turns}"))
+    };
+    let turn_11 = corner("T11");
+    let turn_12 = corner("T12");
+    let turn_20 = corner("T20");
+    let turn_1 = corner("T1");
+
+    let t11_t12 = &zones[0];
+    assert!(t11_t12.start_s_m > turn_11.exit_s_m);
+    assert!(t11_t12.end_s_m < turn_12.entry_s_m);
+    assert!(
+        t11_t12.end_s_m - t11_t12.start_s_m > 900.0,
+        "the T11–12 zone should cover the long back straight"
+    );
+
+    let start_finish = &zones[1];
+    assert!(
+        start_finish.start_s_m > start_finish.end_s_m,
+        "the start/finish zone must wrap past the start/finish line"
+    );
+    assert!(start_finish.start_s_m > turn_20.exit_s_m);
+    assert!(start_finish.start_s_m < length_m);
+    assert!(start_finish.end_s_m < turn_1.entry_s_m);
+    assert!(
+        pack.straight_mode_zones
+            .iter()
+            .all(|zone| zone.name != "t1_t2"),
+        "COTA has only the two 2026 zones"
+    );
+
+    // Overtake detection out of Turn 20, activation on the start/finish line.
+    assert_eq!(pack.overtake.len(), 1);
+    let overtake = &pack.overtake[0];
+    assert!(
+        overtake.detection_s_m > turn_20.exit_s_m && overtake.detection_s_m < length_m,
+        "detection {} m should sit after Turn 20 exit {} m",
+        overtake.detection_s_m,
+        turn_20.exit_s_m
+    );
+    assert!(
+        overtake.detection_s_m - turn_20.exit_s_m < 150.0,
+        "detection should sit just out of Turn 20"
+    );
+    assert_eq!(overtake.activation_s_m, 0.0);
+    assert_eq!(overtake.activation_x, 0.0);
+    assert_eq!(overtake.activation_z, 0.0);
+}
+
+#[test]
+fn cota_racing_line_and_speed_profile_are_usable_by_the_ai() {
+    let pack = load_cota();
+    let line = &pack.racing_line;
+    let count = pack.centerline.points.len();
+    let length_m = pack.centerline.length_m;
+    let samples = CenterlineSamples::new(&pack.centerline);
+
+    assert!(!line.method.is_empty());
+    assert!(line.source.starts_with("estimated"));
+    assert_eq!(line.offset_m.len(), count);
+    assert_eq!(line.speed_kmh.len(), count);
+
+    let mut widest_left = f64::NEG_INFINITY;
+    let mut widest_right = f64::INFINITY;
+    for (index, frame) in samples.frames().iter().enumerate() {
+        let (left_width, right_width) = pack.width_profile.sample(frame.s_m, length_m);
+        let offset = line.offset_m[index];
+        assert!(
+            offset <= left_width - line.lateral_margin_m + 0.01
+                && offset >= -(right_width - line.lateral_margin_m) - 0.01,
+            "racing line offset {offset:.2} m leaves the corridor at s = {:.1} m",
+            frame.s_m
+        );
+        widest_left = widest_left.max(offset);
+        widest_right = widest_right.min(offset);
+        assert!(line.speed_kmh[index] > 20.0 && line.speed_kmh[index] <= 400.0);
+    }
+    assert!(
+        widest_left > 3.0 && widest_right < -3.0,
+        "the racing line should use the track width (left {widest_left:.2}, right {widest_right:.2})"
+    );
+
+    let slowest = line.speed_kmh.iter().copied().fold(f64::INFINITY, f64::min);
+    let fastest = line
+        .speed_kmh
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        (45.0..=100.0).contains(&slowest),
+        "slowest speed {slowest:.1} km/h"
+    );
+    assert!(
+        (300.0..=350.0).contains(&fastest),
+        "top speed {fastest:.1} km/h"
+    );
+    let model = &line.speed_model;
+    assert!(model.max_lateral_accel_mps2 > 0.0);
+    assert!(model.max_braking_decel_mps2 > 0.0);
+    assert!(model.max_accel_mps2 > 0.0);
+    assert!((model.top_speed_kmh - fastest).abs() < 0.01);
+    assert!(
+        (85.0..=115.0).contains(&model.estimated_lap_time_s),
+        "estimated lap time {:.2} s",
+        model.estimated_lap_time_s
+    );
+
+    // A speed profile that is not derived from the line (all one speed) is
+    // rejected: the lap time no longer matches.
+    let mut pack = load_cota();
+    pack.racing_line.speed_kmh.fill(200.0);
+    let problems = pack.validate().unwrap_err();
+    assert!(
+        joint(&problems).contains("estimated_lap_time_s"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn cota_provenance_records_odbl_and_no_official_sources() {
+    let pack = load_cota();
+    let provenance = &pack.provenance;
+
+    assert_eq!(provenance.source, "OpenStreetMap");
+    assert!(
+        provenance
+            .source_url
+            .contains("openstreetmap.org/way/118258939")
+    );
+    assert!(provenance.queried_via.contains("Overpass"));
+    assert_eq!(provenance.osm_base_timestamp, "2026-12-17T08:40:21Z");
+    assert_eq!(provenance.license, "ODbL 1.0");
+    assert!(
+        provenance
+            .license_url
+            .contains("opendatacommons.org/licenses/odbl")
+    );
+    assert_eq!(provenance.attribution, "© OpenStreetMap contributors");
+    assert!(!provenance.official_f1_fia_maps_or_satellite_imagery_used);
+    assert!(!provenance.tum_racetrack_database_used);
+    assert!(provenance.tum_license.is_none());
+    assert!(provenance.tum_attribution.is_none());
+    assert!(provenance.importer.starts_with("track-import"));
+    assert!(provenance.authoring_tool.starts_with("track-author"));
+    assert_eq!(provenance.draft, "data/tracks/drafts/cota.json");
+
+    let sources = &provenance.field_sources;
+    for key in [
+        "centerline",
+        "start_finish",
+        "sectors",
+        "corners",
+        "width_profile",
+        "elevation_profile",
+        "grid_slots",
+        "pit_lane",
+        "straight_mode_zones",
+        "overtake",
+        "kerbs",
+        "run_off",
+        "barriers",
+        "track_limit_boundary",
+        "racing_line",
+        "racing_line_speed_profile",
+        "scenery_anchors",
+        "features",
+    ] {
+        let value = sources
+            .get(key)
+            .unwrap_or_else(|| panic!("missing field source for {key}"));
+        assert!(!value.trim().is_empty(), "empty source for {key}");
+    }
+    assert!(sources["centerline"].contains("OpenStreetMap"));
+    assert!(sources["centerline"].contains("excluded"));
+    assert!(sources["start_finish"].contains("confirmed"));
+    assert!(sources["straight_mode_zones"].contains("sourced"));
+    assert!(sources["overtake"].contains("sourced"));
+    for estimated in [
+        "width_profile",
+        "elevation_profile",
+        "grid_slots",
+        "pit_lane",
+        "kerbs",
+        "run_off",
+        "barriers",
+        "racing_line",
+        "racing_line_speed_profile",
+        "scenery_anchors",
+    ] {
+        assert!(
+            sources[estimated].contains("estimated"),
+            "{estimated} must be labelled estimated: {}",
+            sources[estimated]
+        );
+    }
+}
+
+#[test]
+fn input_log_round_trips_the_cota_track_id() {
+    use engine::log::TrackId;
+
+    assert_eq!(TrackId::Cota.label(), "cota");
+    assert_eq!(TrackId::Cota.as_u8(), 3);
+    assert_eq!(TrackId::from_u8(3), Some(TrackId::Cota));
+    assert_eq!(TrackId::from_u8(4), None);
+    let log = engine::InputLog {
+        preset: engine::Preset::Advanced,
+        calibration: engine::SteeringCalibration::X,
+        substeps: engine::sim::DEFAULT_SUBSTEPS,
+        seed: 130,
+        track: TrackId::Cota,
+        actions: vec![engine::ActionState::default().with(engine::ActionState::THROTTLE, true); 32],
+    };
+    let decoded = engine::InputLog::from_bytes(&log.to_bytes()).expect("COTA log decodes");
+    assert_eq!(decoded.track, TrackId::Cota);
+    assert_eq!(decoded, log);
 }
 
 #[test]

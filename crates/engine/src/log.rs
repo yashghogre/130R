@@ -22,17 +22,19 @@ pub enum TrackId {
     TestTrack,
     Monza,
     Buddh,
+    Cota,
 }
 
 impl TrackId {
     /// Shipped circuit packs in picker order (the flat test track is not a pack).
-    pub const SHIPPED: [TrackId; 2] = [TrackId::Monza, TrackId::Buddh];
+    pub const SHIPPED: [TrackId; 3] = [TrackId::Monza, TrackId::Buddh, TrackId::Cota];
 
     pub fn label(self) -> &'static str {
         match self {
             TrackId::TestTrack => "test track",
             TrackId::Monza => "monza",
             TrackId::Buddh => "buddh",
+            TrackId::Cota => "cota",
         }
     }
 
@@ -41,6 +43,7 @@ impl TrackId {
             TrackId::TestTrack => "Test track",
             TrackId::Monza => "Monza",
             TrackId::Buddh => "Buddh",
+            TrackId::Cota => "COTA",
         }
     }
 
@@ -49,6 +52,7 @@ impl TrackId {
             TrackId::TestTrack => 0,
             TrackId::Monza => 1,
             TrackId::Buddh => 2,
+            TrackId::Cota => 3,
         }
     }
 
@@ -57,6 +61,7 @@ impl TrackId {
             0 => Some(TrackId::TestTrack),
             1 => Some(TrackId::Monza),
             2 => Some(TrackId::Buddh),
+            3 => Some(TrackId::Cota),
             _ => None,
         }
     }

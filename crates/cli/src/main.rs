@@ -870,7 +870,7 @@ fn run_replay(args: &[String]) -> ExitCode {
             };
             let result = match log.track {
                 TrackId::TestTrack => engine::sim::replay_log(&log),
-                TrackId::Monza | TrackId::Buddh => {
+                TrackId::Monza | TrackId::Buddh | TrackId::Cota => {
                     let track = match session_ui::load_track(log.track) {
                         Ok(track) => track,
                         Err(err) => {

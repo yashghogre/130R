@@ -707,7 +707,7 @@ fn input_logs_record_buddh_and_reject_unknown_track_ids() {
     assert_eq!(TrackId::Buddh.as_u8(), 2);
     assert_eq!(TrackId::Buddh.label(), "buddh");
     assert_eq!(TrackId::from_u8(2), Some(TrackId::Buddh));
-    assert_eq!(TrackId::from_u8(3), None);
+    assert_eq!(TrackId::from_u8(4), None);
     assert!(TrackId::SHIPPED.contains(&TrackId::Buddh));
 
     let bytes = log.to_bytes();
@@ -716,6 +716,6 @@ fn input_logs_record_buddh_and_reject_unknown_track_ids() {
     assert_eq!(decoded.track, TrackId::Buddh);
 
     let mut bad = bytes.clone();
-    bad[22] = 3;
+    bad[22] = 4;
     assert!(InputLog::from_bytes(&bad).is_err());
 }

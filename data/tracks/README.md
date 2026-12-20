@@ -32,19 +32,24 @@ cargo run -p track-import
 
 ## Production packs
 
-`*.json` directly in this folder (currently `monza.json` and `buddh.json`)
-are shipped track packs (`130r.track-pack/1`). They are loaded and validated
+`*.json` directly in this folder (currently `monza.json`, `buddh.json` and
+`cota.json`) are shipped track packs (`130r.track-pack/1`). They are loaded
+and validated
 through the public library API (`engine::track::TrackPack::load`), and the CI
 test `every_shipped_track_pack_passes_validation` in
 `crates/engine/tests/track.rs` validates every shipped pack.
 
-`monza.json` and `buddh.json` are generated from the reviewed drafts plus
-curated metadata by the developer-only authoring tool. The tool validates the
-pack with the public validator before writing it:
+Each pack is generated from its reviewed draft plus curated metadata (`monza`
+from `crates/track-author/src/monza.rs`, `buddh` from
+`crates/track-author/src/buddh.rs`, `cota` from
+`crates/track-author/src/cota.rs`) by the developer-only authoring tool. The
+tool validates the pack with the public validator before writing it:
 
 ```sh
-cargo run -p track-author                       # Monza (default)
-cargo run -p track-author -- --circuit buddh    # Buddh
+cargo run -p track-author                        # Monza, the default
+cargo run -p track-author -- --circuit buddh     # Buddh
+cargo run -p track-author -- --circuit cota      # COTA
+```
 ```
 
 The command reads `data/tracks/drafts/<circuit>.json` and overwrites
@@ -97,12 +102,12 @@ seconds. Top-level fields:
 - `straight_mode_zones`: named station intervals (`name`, `start_s_m`,
   `end_s_m`), listed in ascending start order and non-overlapping. An
   interval with `end_s_m < start_s_m` wraps across the start/finish line
-  (used by Monza's and Buddh's `start_finish` zones).
+  (used by Monza's, Buddh's and COTA's `start_finish` zones).
 - `overtake`: list of Overtake Mode point pairs, in ascending detection
   station order; each has `detection_s_m`/`detection_x`/`detection_z` and
-  `activation_s_m`/`activation_x`/`activation_z`. Monza has one pair; Buddh
-  has two, one on each former DRS straight. Activation may wrap past the
-  start/finish line relative to detection.
+  `activation_s_m`/`activation_x`/`activation_z`. Monza and COTA each have
+  one pair; Buddh has two, one on each former DRS straight. Activation may
+  wrap past the start/finish line relative to detection.
 - `kerbs`: kerb strips (`corner`, `start_s_m`, `end_s_m`, `side`, `width_m`);
   ordered and non-overlapping per side.
 - `run_off`: run-off areas (`corner`, `start_s_m`, `end_s_m`, `side`,
@@ -121,9 +126,11 @@ seconds. Top-level fields:
   lap time recomputed from the offsets and speeds must match
   `estimated_lap_time_s` within 0.5 s.
 - `scenery_anchors`: 3D-view anchors (`kind`, `label`, `s_m`, `lateral_m`,
-  `x`, `z`); all kinds except `start_gantry` sit off the track surface.
+  `x`, `z`); kinds are `grandstand`, `pit_building`, `start_gantry`,
+  `tree_cluster`, `marshal_post`, `big_screen` and `tower`; all kinds except
+  `start_gantry` sit off the track surface.
 - `features`: `bridges` and `tunnels` spans (`name`, `start_s_m`, `end_s_m`,
-  `clearance_m`); both empty for Monza.
+  `clearance_m`); both empty for Monza, Buddh and COTA.
 
 ### Geometry and direction conventions
 
@@ -211,3 +218,32 @@ Sourced values are marked `sourced` or `OpenStreetMap` in
   zones and Overtake points.
 - **Estimated (computed)**: track-limit boundary, racing line and speed
   profile by the same `track-author` model as Monza.
+
+### COTA pack: sourced versus estimated
+
+The COTA pack follows the same split as Monza, with every section labelled in
+`provenance.field_sources`:
+
+- **Sourced**: centreline geometry and OSM provenance (OpenStreetMap way list
+  around way 118258939 via Overpass, snapshot `2026-12-17T08:40:21Z`, ODbL
+  1.0, © OpenStreetMap contributors); the draft's main loop of 30 ways, with
+  the short course, pit lane, karting and long-lap ways excluded; the
+  provisional start/finish point (the middle of the main straight, OSM way
+  118258939) was reviewed and kept as the start/finish line; the two 2026
+  Straight Mode zones (`t11_t12` on the back straight and `start_finish` after
+  Turn 20 into Turn 1) and the Overtake Mode placement (detection out of Turn
+  20, activation on the start/finish line) from 2026 COTA track data; the
+  80 km/h pit-lane limit from the 2026 pit-lane rule.
+- **Estimated (hand-authored in `crates/track-author/src/cota.rs`)**: track
+  widths (about 12.8–15.9 m total), elevation anchors (spanning the published
+  40 m range: the climb to the Turn 1 crest, the descent through the Esses to
+  Turn 12 and the rise through the stadium section; not surveyed), sector
+  boundaries, 20 corner stations, 20 grid slots, pit entry, exit, lane path and
+  20 boxes on the left of the main straight, kerb and run-off placement and
+  widths, barrier offsets and kinds, scenery anchors (Turn 1 hill, Esses,
+  tower and stadium grandstands), and the exact station boundaries of the
+  zones and Overtake points.
+- **Estimated (computed)**: track-limit boundary (centreline offset by the
+  width profile); racing line (minimum-curvature elastic band clamped to the
+  track width minus 0.6 m); speed profile (same assumed limits as Monza). The
+  model is a baseline for the AI, not measured telemetry.

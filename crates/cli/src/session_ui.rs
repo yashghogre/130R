@@ -96,6 +96,7 @@ fn circuit_title(track: &TrackGeometry) -> String {
     match circuit {
         "monza" => "Monza".to_string(),
         "buddh" => "Buddh".to_string(),
+        "cota" => "COTA".to_string(),
         other => {
             let mut chars = other.chars();
             match chars.next() {

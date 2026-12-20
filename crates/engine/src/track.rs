@@ -431,6 +431,8 @@ pub enum SceneryKind {
     MarshalPost,
     #[serde(rename = "big_screen")]
     BigScreen,
+    #[serde(rename = "tower")]
+    Tower,
 }
 
 /// Scenery object placed by station and signed lateral offset.
