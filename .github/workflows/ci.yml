@@ -9,9 +9,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_WARNINGS: deny
 
 jobs:
-  ci:
+  test:
     name: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -19,15 +20,59 @@ jobs:
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all -- --check
       - name: Lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.154
       - name: Test
-        run: cargo test --workspace
+        run: cargo nextest run --workspace --no-fail-fast
+      - name: Doc tests
+        run: cargo test --workspace --doc
       - name: Build
         run: cargo build --workspace --release
+
+  checks:
+    name: Hygiene and supply chain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-shear@1.14.1,cargo-deny@0.22.3,typos-cli@1.53.0
+      - name: Spell check
+        run: typos
+      - name: Unused dependencies
+        run: cargo shear --deny-warnings
+      - name: Advisories, licences, bans and sources
+        run: cargo deny check
+      - name: Commit messages
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            range="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          else
+            range="${{ github.event.before }}..${{ github.event.after }}"
+          fi
+          commits=$(git rev-list --no-merges "$range" 2>/dev/null || true)
+          if [ -n "$commits" ]; then
+            cargo install committed --version 1.1.12 --locked
+            for c in $commits; do
+              git log -1 --format=%B "$c" | committed --commit-file - || exit 1
+              if git log -1 --format=%B "$c" | grep -qi 'ticket'; then
+                echo "commit $c mentions ticket; keep ticket references out of commit messages" >&2
+                exit 1
+              fi
+            done
+          fi

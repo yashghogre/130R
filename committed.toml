@@ -1,0 +1,6 @@
+style = "conventional"
+subject_length = 72
+subject_capitalized = false
+# Body wrapping stays a style-guide habit, not a hard failure on existing commits.
+line_length = 0
+allowed_types = ["feat", "fix", "perf", "refactor", "docs", "test", "build", "chore"]

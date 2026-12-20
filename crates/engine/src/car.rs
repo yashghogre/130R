@@ -124,7 +124,7 @@ pub const INTERMEDIATE_WEAR_PER_M: f64 = 0.000_016;
 pub const WET_WEAR_PER_M: f64 = 0.000_011;
 
 /// Fraction of grip lost when Tyre wear reaches 1.0 (fully worn); tuned game
-/// balance (12.5%) so a worn set is clearly slower but the car stays driveable.
+/// balance (12.5%) so a worn set is clearly slower but the car stays drivable.
 pub const WEAR_GRIP_LOSS: f64 = 0.125;
 /// Tyre wear fraction that raises the high-wear HUD warning and is the AI pit
 /// threshold: half worn (tuned game balance).

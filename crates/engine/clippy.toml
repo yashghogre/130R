@@ -1,0 +1,17 @@
+# Clippy reads only the nearest clippy.toml, so this file repeats the root setting.
+allow-unwrap-in-tests = true
+
+# Determinism rules from ADR 0002 and STYLEGUIDE.md Part 2, checked by Clippy.
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "simulation must not read the wall clock (ADR 0002)" },
+    { path = "std::time::SystemTime::now", reason = "simulation must not read the wall clock (ADR 0002)" },
+    { path = "std::thread::spawn", reason = "the simulation stays single-threaded (ADR 0002)" },
+]
+
+disallowed-types = [
+    { path = "std::time::Instant", reason = "simulation must not read the wall clock (ADR 0002)" },
+    { path = "std::time::SystemTime", reason = "simulation must not read the wall clock (ADR 0002)" },
+    { path = "std::collections::HashMap", reason = "order must come from the session seed, never hash iteration (ADR 0002)" },
+    { path = "std::collections::HashSet", reason = "order must come from the session seed, never hash iteration (ADR 0002)" },
+    { path = "f32", reason = "simulation math uses f64 (STYLEGUIDE.md Part 2)" },
+]

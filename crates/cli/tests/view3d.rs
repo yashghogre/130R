@@ -3,6 +3,10 @@
 //! query, the first frame on each medium and the keyboard query, and records
 //! every graphics escape sequence the game sends.
 #![cfg(unix)]
+#![allow(
+    clippy::unwrap_used,
+    reason = "integration tests unwrap expected results"
+)]
 
 use std::fs;
 use std::io::{Read, Write};

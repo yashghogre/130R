@@ -8,6 +8,8 @@
 //! `--circuit` selects one preset: `monza`, `suzuka`, `buddh`, `cota` or
 //! `monaco`; without it all five are built.
 
+#![forbid(unsafe_code)]
+
 mod buddh;
 mod common;
 mod cota;

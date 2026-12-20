@@ -1,6 +1,11 @@
 //! Seam 1: the Player profile store through its public API, using temporary
 //! config directories with no terminal involved.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "integration tests unwrap expected results"
+)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};

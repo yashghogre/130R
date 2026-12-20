@@ -6,6 +6,11 @@
 //! keyboard flags query). `130r doctor` and the session startup both use this
 //! module so they always agree.
 
+#![allow(
+    unsafe_code,
+    reason = "the terminal capability probe calls libc poll and read directly; every block carries a SAFETY comment"
+)]
+
 use std::io;
 use std::time::Duration;
 

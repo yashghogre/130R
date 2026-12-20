@@ -19,7 +19,10 @@ This repository builds **130R**, a terminal formula racing game. Its Rust worksp
 
 ## Working rules
 
-- Before every commit: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
+- Before every commit: `cargo fmt --all -- --check`, `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets`, `cargo nextest run --workspace` (or `cargo test --workspace`) and `cargo test --workspace --doc`.
+- When a change touches docs, data, manifests or dependencies, also run `typos`, `cargo shear --deny-warnings` and `cargo deny check`. After committing, check the message with `git log -1 --format=%B | committed --commit-file -`.
+- Workspace lints enforce `unsafe_code = "deny"`, `unwrap_used`, `dbg_macro`, `todo`, `unimplemented`, `allow_attributes_without_reason` and `undocumented_unsafe_blocks`. `engine`, `track-import` and `track-author` use `#![forbid(unsafe_code)]`; only the two reviewed `cli` modules that call `libc` may allow `unsafe_code` with a reason. `crates/engine/clippy.toml` bans wall-clock types, `HashMap`/`HashSet`, `f32` and thread spawning.
+- Every `#[allow(...)]` needs `reason = "..."`. `.unwrap()` is for tests only; integration tests declare a file-level `#![allow(clippy::unwrap_used, reason = "...")]`.
 - Tests live at the two agreed seams: the headless session boundary (public core library API) and the terminal boundary (the real `130r` binary in a PTY). Never assert on private helpers.
 - The simulation crate must stay deterministic and free of wall-clock, OS randomness, terminal, GPU and UI dependencies.
 - Write only inside your assigned worktree and branch. Do not modify the main checkout, push, or rewrite history without explicit approval.

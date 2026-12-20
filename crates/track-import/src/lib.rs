@@ -9,6 +9,7 @@
 //! the `130r` game binary.
 
 #![warn(missing_docs)]
+#![forbid(unsafe_code)]
 
 pub mod fetch;
 pub mod geo;

@@ -221,10 +221,12 @@ These rules cover what the Google digest does not: deterministic simulation, uni
 
 ## Tooling and enforcement
 
-- Before every commit run: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. CI runs the same on macOS, Linux and Windows.
+- Before every commit run: `cargo fmt --all -- --check`, `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets`, `cargo nextest run --workspace` (or `cargo test --workspace`) and `cargo test --workspace --doc`. CI runs these on macOS, Linux and Windows.
+- CI also runs `typos`, `cargo shear --deny-warnings`, `cargo deny check` (advisories, licences, bans and sources) and `committed` on new non-merge commits.
+- Workspace lints enforce `unsafe_code = "deny"`, `unwrap_used`, `dbg_macro`, `todo`, `unimplemented`, `allow_attributes_without_reason` and `undocumented_unsafe_blocks`. `engine`, `track-import` and `track-author` use `#![forbid(unsafe_code)]`; only the two reviewed `cli` modules that call `libc` may allow `unsafe_code` with a reason. `crates/engine/clippy.toml` bans wall-clock types (`Instant`, `SystemTime`), `HashMap`/`HashSet`, `f32` and thread spawning, which turns the determinism rules below into compiler-checked lints.
+- Fix a clippy lint instead of silencing it. Any `#[allow(...)]` needs `reason = "..."`. `.unwrap()` is for tests only: unit tests are covered by `allow-unwrap-in-tests`, and integration tests declare a file-level `#![allow(clippy::unwrap_used, reason = "...")]`.
 - `rustfmt.toml` sets `max_width = 100` and `hex_literal_case = "Lower"`. The digest's one-module-per-`use` rule (`imports_granularity = Module`) and `format_macro_matchers` need nightly rustfmt, so stable CI cannot enforce them; apply them by hand in review.
-- Fix a clippy lint instead of silencing it. A new `#[allow(clippy::...)]` needs a comment beside it saying why.
-- Dependencies: prefer the standard library, then crates already in the workspace. A new crate needs a reason (size, maintenance, licence compatible with MIT OR Apache-2.0 — no GPL/AGPL in shipped code). Keep `Cargo.lock` committed.
+- Dependencies: prefer the standard library, then crates already in the workspace. A new crate needs a reason (size, maintenance, licence compatible with the allowlist in `deny.toml` — no GPL/AGPL in shipped code). Keep `Cargo.lock` committed; `cargo shear` and `cargo deny` must stay green.
 
 ## Determinism (ADR 0002)
 

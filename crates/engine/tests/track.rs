@@ -1,6 +1,11 @@
 //! Seam 1: production track packs through the public loader, model and
 //! validator, with temporary files for mutated packs and no terminal involved.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "integration tests unwrap expected results"
+)]
+
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;

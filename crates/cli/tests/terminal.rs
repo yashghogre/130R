@@ -1,6 +1,10 @@
 //! Seam 2: drives the real `130r` binary inside a pseudo-terminal, parses the
 //! emitted bytes with a terminal screen model, and checks what the player sees.
 #![cfg(unix)]
+#![allow(
+    clippy::unwrap_used,
+    reason = "integration tests unwrap expected results"
+)]
 
 use std::fs;
 use std::io::{Read, Write};

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "integration tests unwrap expected results"
+)]
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;

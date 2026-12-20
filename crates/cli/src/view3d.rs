@@ -235,7 +235,10 @@ fn wait_for_layout(timeout: Duration) -> Option<Layout> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the session loop needs the track, config, bindings, view and terminal state together"
+)]
 fn run_loop(
     track: &TrackGeometry,
     track_id: TrackId,
@@ -726,7 +729,10 @@ fn build_car(
     car
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the HUD composer takes the view and current session state in one call"
+)]
 fn compose_hud(
     view: &mut View,
     snapshot: &SessionSnapshot,
@@ -830,7 +836,10 @@ pub fn percentile(samples: &[f64], fraction: f64) -> f64 {
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "benchmark stats formatting takes each measured field explicitly"
+)]
 fn format_stats(
     adapter: &str,
     medium: Medium,

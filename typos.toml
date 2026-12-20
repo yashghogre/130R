@@ -1,0 +1,9 @@
+[default]
+extend-ignore-identifiers-re = ["^ot_.*"]
+
+[default.extend-words]
+iz = "iz"
+Variante = "Variante"
+lates = "lates"
+flate = "flate"
+THR = "THR"

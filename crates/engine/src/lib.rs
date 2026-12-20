@@ -4,6 +4,8 @@
 //! `130r` binary only adapts terminal input into calls on this public API and
 //! renders the snapshots it returns.
 
+#![forbid(unsafe_code)]
+
 pub mod car;
 pub mod eval;
 pub mod input;

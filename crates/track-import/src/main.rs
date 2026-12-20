@@ -1,5 +1,7 @@
 //! Developer-only command-line entry point for the 130R track importer.
 
+#![forbid(unsafe_code)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

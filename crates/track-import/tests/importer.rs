@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "integration tests unwrap expected results"
+)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;

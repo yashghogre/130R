@@ -80,7 +80,10 @@ impl Drop for RawModeGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the doctor report takes each environment hint and verdict explicitly"
+)]
 fn build_report(
     hints: &EnvHints,
     env: &EnvVerdict,

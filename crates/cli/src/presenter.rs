@@ -7,6 +7,11 @@
 //! frame on each medium is sent unquiet and its reply awaited; a refused or
 //! unanswered medium is replaced by the next one.
 
+#![allow(
+    unsafe_code,
+    reason = "Kitty shared-memory and terminal-probe calls use libc directly; every block carries a SAFETY comment"
+)]
+
 use std::collections::VecDeque;
 use std::fs;
 use std::io;

@@ -68,7 +68,10 @@ impl Mesh {
     /// Appends a flat-shaded quad `a, b, c, d` listed counter-clockwise from outside.
     // The four corners plus colour and slot are the natural inputs here; a
     // wrapper struct would only add noise at every call site.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the four corners, colour and slot are the natural inputs for a flat quad"
+    )]
     pub fn push_quad(&mut self, a: Vec3, b: Vec3, c: Vec3, d: Vec3, colour: [f32; 3], slot: f32) {
         let normal = (b - a).cross(d - a).normalized();
         let base = self.vertex_count();
@@ -86,7 +89,10 @@ impl Mesh {
 
     /// Appends a flat quad facing `outward`; `points` are re-ordered if needed.
     // Geometry and material components are passed directly, as in `push_quad`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the four corners, outward normal, colour and slot are the natural inputs for a facing quad"
+    )]
     pub fn push_quad_facing(
         &mut self,
         a: Vec3,
