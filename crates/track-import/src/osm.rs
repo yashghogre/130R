@@ -21,6 +21,10 @@ use crate::json::Json;
 
 /// OSM relation used as the Monza source.
 pub const MONZA_RELATION_ID: u64 = 284_565;
+/// OSM relation used as the Monaco source.
+pub const MONACO_RELATION_ID: u64 = 148_194;
+/// OSM circuit relation used as the Buddh source (not the sports-centre polygon 2261609).
+pub const BUDDH_RELATION_ID: u64 = 2_532_569;
 /// OSM way that carries the COTA main straight and therefore the provisional start/finish.
 pub const COTA_MAIN_STRAIGHT_WAY: u64 = 118_258_939;
 /// OSM way that carries the Suzuka main straight and therefore the provisional start/finish.
@@ -297,6 +301,44 @@ pub struct StartFinish {
     pub source: String,
 }
 
+/// A straight connector authored to bridge a gap between two OSM ways.
+#[derive(Debug, Clone)]
+pub struct Bridge {
+    /// Way that ends before the gap.
+    pub after_way: u64,
+    /// Way that resumes after the gap.
+    pub next_way: u64,
+    /// Last OSM point before the gap, where the straight connector starts.
+    pub from: LatLon,
+    /// First OSM point after the gap, where the straight connector ends.
+    pub to: LatLon,
+    /// Straight-line length of the connector in metres (haversine).
+    pub length_m: f64,
+    /// OSM node at `from`, when the pull carries way node IDs.
+    pub from_node: Option<u64>,
+    /// OSM node at `to`, when the pull carries way node IDs.
+    pub to_node: Option<u64>,
+}
+
+/// A relation way entered at a shared interior node where its stored prefix is skipped.
+#[derive(Debug, Clone)]
+pub struct TrimmedJoin {
+    /// Way that is entered part-way through its stored geometry.
+    pub way_id: u64,
+    /// Way used just before this one.
+    pub after_way: u64,
+    /// Shared interior node where travel enters the way.
+    pub entry: LatLon,
+    /// Stored first point of the way; the skipped prefix runs from here to `entry`.
+    pub skipped_from: LatLon,
+    /// Length of the skipped stored prefix in metres (haversine).
+    pub skipped_m: f64,
+    /// OSM node at `entry`, when the pull carries way node IDs.
+    pub entry_node: Option<u64>,
+    /// OSM node at `skipped_from`, when the pull carries way node IDs.
+    pub skipped_from_node: Option<u64>,
+}
+
 /// Result of selecting and stitching one circuit's OSM ways.
 #[derive(Debug, Clone)]
 pub struct Route {
@@ -309,6 +351,10 @@ pub struct Route {
     pub excluded_ways: Vec<ExcludedWay>,
     /// Gaps that had to be bridged while stitching.
     pub gaps: Vec<Gap>,
+    /// Straight connectors authored across relation gaps (Monaco Portier gap).
+    pub bridges: Vec<Bridge>,
+    /// Stored way prefixes skipped where a way is entered at a shared interior node.
+    pub trimmed_joins: Vec<TrimmedJoin>,
     /// Distance in metres between the last stitched way end and the first way start.
     pub closure_gap_m: f64,
     /// Branch junctions found among candidate ways (Suzuka only).
@@ -340,6 +386,75 @@ fn has_pit_name(way: &Way) -> bool {
             .map(|name| name.to_lowercase().contains("pit"))
             .unwrap_or(false)
     })
+}
+
+fn pull_way(pull: &OsmPull, id: u64) -> Option<&Way> {
+    pull.ways.iter().find(|way| way.id == id)
+}
+
+fn pull_way_name(pull: &OsmPull, id: u64) -> String {
+    pull_way(pull, id).map(way_name).unwrap_or_default()
+}
+
+fn node_for_point(way: Option<&Way>, point: LatLon) -> Option<u64> {
+    let way = way?;
+    if way.nodes.len() != way.geometry.len() {
+        return None;
+    }
+    let index = way
+        .geometry
+        .iter()
+        .position(|candidate| geo::haversine_m(*candidate, point) <= SAME_POINT_TOLERANCE_M)?;
+    way.nodes.get(index).copied()
+}
+
+fn path_length_m(points: &[LatLon]) -> f64 {
+    points
+        .windows(2)
+        .map(|pair| geo::haversine_m(pair[0], pair[1]))
+        .sum()
+}
+
+fn same_endpoints(a: &[LatLon], b: &[LatLon]) -> bool {
+    let (Some(a_first), Some(a_last), Some(b_first), Some(b_last)) =
+        (a.first(), a.last(), b.first(), b.last())
+    else {
+        return false;
+    };
+    let same_order = geo::haversine_m(*a_first, *b_first) <= SAME_POINT_TOLERANCE_M
+        && geo::haversine_m(*a_last, *b_last) <= SAME_POINT_TOLERANCE_M;
+    let reversed = geo::haversine_m(*a_first, *b_last) <= SAME_POINT_TOLERANCE_M
+        && geo::haversine_m(*a_last, *b_first) <= SAME_POINT_TOLERANCE_M;
+    same_order || reversed
+}
+
+fn is_pit_exit_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("stands") || lower.contains("sortie") || lower.contains("pit exit")
+}
+
+fn relation_start_member(relation: &Relation) -> Result<(&RelationMember, LatLon), String> {
+    let member = relation
+        .members
+        .iter()
+        .find(|member| {
+            member.kind == MemberKind::Node && {
+                let role = member.role.to_lowercase();
+                role.contains("start") || role.contains("finish")
+            }
+        })
+        .ok_or("relation has no start/finish node member")?;
+    let lat = member.lat.ok_or("start/finish node member has no lat")?;
+    let lon = member.lon.ok_or("start/finish node member has no lon")?;
+    Ok((member, LatLon { lat, lon }))
+}
+
+/// One relation way member while a loop is being stitched.
+struct RelationPart {
+    way_id: u64,
+    name: String,
+    length_m: f64,
+    points: Vec<LatLon>,
 }
 
 fn node_position(way: &Way, node: u64) -> Option<LatLon> {
@@ -583,6 +698,8 @@ pub fn select_monza(pull: &OsmPull) -> Result<Route, String> {
         used_ways,
         excluded_ways,
         gaps,
+        bridges: Vec::new(),
+        trimmed_joins: Vec::new(),
         closure_gap_m,
         junctions: Vec::new(),
         start_finish: StartFinish {
@@ -749,6 +866,8 @@ pub fn select_cota(pull: &OsmPull) -> Result<Route, String> {
         used_ways,
         excluded_ways,
         gaps: Vec::new(),
+        bridges: Vec::new(),
+        trimmed_joins: Vec::new(),
         closure_gap_m,
         junctions: Vec::new(),
         start_finish: StartFinish {
@@ -1152,6 +1271,8 @@ pub fn select_suzuka(pull: &OsmPull) -> Result<Route, String> {
         used_ways,
         excluded_ways,
         gaps,
+        bridges: Vec::new(),
+        trimmed_joins: Vec::new(),
         closure_gap_m,
         junctions: branch_points,
         start_finish: StartFinish {
@@ -1159,6 +1280,470 @@ pub fn select_suzuka(pull: &OsmPull) -> Result<Route, String> {
             lon: start.lon,
             source: format!(
                 "provisional: middle vertex of OSM way {SUZUKA_MAIN_STRAIGHT_WAY} (main straight); confirm when hand-authoring"
+            ),
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Monaco: relation 148194 with a pit-exit duplicate, a gap after the 2026
+// Portier junction revision, and a way entered at a shared interior node.
+// ---------------------------------------------------------------------------
+
+/// Selects the Monaco loop from relation 148194.
+///
+/// The relation lists 41 track way members, one pit lane (role `pit_lane`) and
+/// the pit-exit way 1388331347 ("Sortie des stands"), which shares both
+/// endpoints with track way 1081401616 and is excluded. The remaining ways are
+/// chained in racing order from the start/finish node inside way 166399479.
+/// Across the 18 m Portier gap left by the 2026-08-21 junction revision, one
+/// straight bridge is authored and recorded in `Route::bridges`. Where way
+/// 1551240829 is entered at its shared interior node, the stored prefix before
+/// that node is skipped and recorded in `Route::trimmed_joins`.
+pub fn select_monaco(pull: &OsmPull) -> Result<Route, String> {
+    let relation = pull
+        .relations
+        .iter()
+        .find(|r| r.id == MONACO_RELATION_ID)
+        .ok_or_else(|| format!("OSM relation {MONACO_RELATION_ID} is not in the Overpass pull"))?;
+    let (start_member, start) = relation_start_member(relation)?;
+
+    let mut excluded_ways = Vec::new();
+    let mut raw_track: Vec<RelationPart> = Vec::new();
+    for member in &relation.members {
+        if member.kind != MemberKind::Way {
+            continue;
+        }
+        if member.geometry.len() < 2 {
+            return Err(format!("relation member way {} has no geometry", member.id));
+        }
+        let length_m = path_length_m(&member.geometry);
+        let name = pull_way_name(pull, member.id);
+        if member.role.to_lowercase().contains("pit") {
+            excluded_ways.push(ExcludedWay {
+                id: member.id,
+                name,
+                length_m,
+                reason: format!("OSM relation member role={} (pit lane)", member.role),
+            });
+        } else {
+            raw_track.push(RelationPart {
+                way_id: member.id,
+                name,
+                length_m,
+                points: member.geometry.clone(),
+            });
+        }
+    }
+    if raw_track.is_empty() {
+        return Err("relation has no track way members".to_string());
+    }
+
+    // The pit exit is tagged "Sortie des stands" and repeats both endpoints of
+    // the track way it runs beside. If way tags are absent, the shorter of two
+    // endpoint-identical members is dropped instead.
+    let mut excluded_ids: HashSet<u64> = excluded_ways.iter().map(|way| way.id).collect();
+    for part in &raw_track {
+        if excluded_ids.contains(&part.way_id) || !is_pit_exit_name(&part.name) {
+            continue;
+        }
+        let twin = raw_track
+            .iter()
+            .find(|other| {
+                other.way_id != part.way_id && same_endpoints(&part.points, &other.points)
+            })
+            .map(|other| other.way_id);
+        let reason = match twin {
+            Some(other_id) => format!(
+                "pit exit (OSM way name {:?}); duplicates track way {other_id} with the same endpoints",
+                part.name
+            ),
+            None => format!("pit exit (OSM way name {:?})", part.name),
+        };
+        excluded_ways.push(ExcludedWay {
+            id: part.way_id,
+            name: part.name.clone(),
+            length_m: part.length_m,
+            reason,
+        });
+        excluded_ids.insert(part.way_id);
+    }
+    for (index, first) in raw_track.iter().enumerate() {
+        if excluded_ids.contains(&first.way_id) {
+            continue;
+        }
+        for second in raw_track.iter().skip(index + 1) {
+            if excluded_ids.contains(&second.way_id)
+                || !same_endpoints(&first.points, &second.points)
+            {
+                continue;
+            }
+            let (kept, dropped) = if first.length_m >= second.length_m {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            excluded_ways.push(ExcludedWay {
+                id: dropped.way_id,
+                name: dropped.name.clone(),
+                length_m: dropped.length_m,
+                reason: format!(
+                    "shorter duplicate of track way {} with the same endpoints",
+                    kept.way_id
+                ),
+            });
+            excluded_ids.insert(dropped.way_id);
+        }
+    }
+    let mut tracks: Vec<RelationPart> = raw_track
+        .into_iter()
+        .filter(|part| !excluded_ids.contains(&part.way_id))
+        .collect();
+
+    // Locate the start/finish node on a track way; it lies inside way 166399479.
+    let mut split: Option<(usize, usize, f64)> = None;
+    for (index, part) in tracks.iter().enumerate() {
+        for (vertex, point) in part.points.iter().enumerate() {
+            let distance = geo::haversine_m(start, *point);
+            if split.is_none_or(|(_, _, best)| distance < best) {
+                split = Some((index, vertex, distance));
+            }
+        }
+    }
+    let Some((start_index, split_vertex, split_distance)) = split else {
+        return Err("relation track ways have no geometry vertices".to_string());
+    };
+    if split_distance > SNAP_TOLERANCE_M {
+        return Err(format!(
+            "start/finish node {} is {:.1} m from the nearest relation way vertex",
+            start_member.id, split_distance
+        ));
+    }
+    let start_part = tracks.remove(start_index);
+    let mut chain: Vec<LatLon> = start_part.points[split_vertex..].to_vec();
+    let mut used_ways = vec![UsedWay {
+        id: start_part.way_id,
+        name: start_part.name.clone(),
+        length_m: start_part.length_m,
+        reversed: false,
+        split_at_start: true,
+    }];
+    let mut bridges = Vec::new();
+    let mut trimmed_joins = Vec::new();
+    let mut last_way_id = start_part.way_id;
+
+    while !tracks.is_empty() {
+        let Some(&end) = chain.last() else {
+            return Err("stitched chain is empty".to_string());
+        };
+        // Nearest vertex of any unused relation way: endpoints join normally,
+        // shared interior nodes enter part-way, and anything farther is a gap.
+        let mut best: Option<(f64, usize, usize)> = None;
+        for (part_index, part) in tracks.iter().enumerate() {
+            for (vertex, point) in part.points.iter().enumerate() {
+                let distance = geo::haversine_m(end, *point);
+                if best.is_none_or(|(best_distance, _, _)| distance < best_distance) {
+                    best = Some((distance, part_index, vertex));
+                }
+            }
+        }
+        let Some((distance, part_index, vertex)) = best else {
+            return Err("no remaining Monaco relation way to stitch".to_string());
+        };
+        let part = tracks.remove(part_index);
+        let Some(&entry) = part.points.get(vertex) else {
+            return Err(format!("relation way {} has no entry vertex", part.way_id));
+        };
+        let way_lookup = pull_way(pull, part.way_id);
+        let previous_lookup = pull_way(pull, last_way_id);
+        let interior = vertex > 0 && vertex + 1 < part.points.len();
+        if distance > SNAP_TOLERANCE_M {
+            bridges.push(Bridge {
+                after_way: last_way_id,
+                next_way: part.way_id,
+                from: end,
+                to: entry,
+                length_m: distance,
+                from_node: node_for_point(previous_lookup, end),
+                to_node: node_for_point(way_lookup, entry),
+            });
+        }
+        let piece: Vec<LatLon> = if interior {
+            // Continue along the stored direction from the shared node and
+            // omit the stored prefix that would backtrack to the junction.
+            trimmed_joins.push(TrimmedJoin {
+                way_id: part.way_id,
+                after_way: last_way_id,
+                entry,
+                skipped_from: part.points[0],
+                skipped_m: path_length_m(&part.points[..=vertex]),
+                entry_node: node_for_point(way_lookup, entry),
+                skipped_from_node: node_for_point(way_lookup, part.points[0]),
+            });
+            part.points[vertex..].to_vec()
+        } else if vertex == 0 {
+            part.points.clone()
+        } else {
+            part.points.iter().rev().copied().collect()
+        };
+        let reversed = !interior && vertex != 0;
+        let skip_first = chain
+            .last()
+            .is_some_and(|&last| geo::haversine_m(last, piece[0]) <= SNAP_TOLERANCE_M);
+        chain.extend(piece.iter().skip(usize::from(skip_first)).copied());
+        used_ways.push(UsedWay {
+            id: part.way_id,
+            name: part.name,
+            length_m: part.length_m,
+            reversed,
+            split_at_start: false,
+        });
+        last_way_id = part.way_id;
+    }
+
+    // Close the loop with the split way's stored prefix up to the start node.
+    if split_vertex > 0 {
+        let tail = &start_part.points[..=split_vertex];
+        if let (Some(&last), Some(&first)) = (chain.last(), tail.first())
+            && geo::haversine_m(last, first) <= SNAP_TOLERANCE_M
+        {
+            chain.extend(tail.iter().skip(1).copied());
+        } else {
+            chain.extend(tail.iter().copied());
+        }
+    }
+    let closure_gap_m = closing_gap(&chain)?;
+    if closure_gap_m < SAME_POINT_TOLERANCE_M && chain.len() > 1 {
+        chain.pop();
+    }
+
+    Ok(Route {
+        points: chain,
+        used_ways,
+        excluded_ways,
+        gaps: Vec::new(),
+        bridges,
+        trimmed_joins,
+        closure_gap_m,
+        junctions: Vec::new(),
+        start_finish: StartFinish {
+            lat: start.lat,
+            lon: start.lon,
+            source: format!(
+                "OSM relation {} node {} (member role={})",
+                relation.id, start_member.id, start_member.role
+            ),
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Buddh: circuit relation 2532569 selects the Grand Prix loop out of the
+// fragmented raw raceway ways. Relation 2261609 is the sports-centre polygon.
+// ---------------------------------------------------------------------------
+
+/// Selects the Buddh Grand Prix loop from OSM circuit relation 2532569.
+///
+/// Relation 2261609 is a sports-centre multipolygon, not the track. Relation
+/// 2532569 lists start node 1986414860 (inside way 188020620), pit lane way
+/// 188019426 (role `pit_lane`, parallel to the main straight) and six track
+/// ways. The six other raceway ways in the pull each join two interior nodes
+/// of way 188020620 and are alternate-layout links, not members of the
+/// circuit relation, so they are excluded. All six used ways share endpoint
+/// nodes: no gap is bridged and no geometry is authored.
+pub fn select_buddh(pull: &OsmPull) -> Result<Route, String> {
+    let relation = pull
+        .relations
+        .iter()
+        .find(|r| r.id == BUDDH_RELATION_ID)
+        .ok_or_else(|| format!("OSM relation {BUDDH_RELATION_ID} is not in the Overpass pull"))?;
+    let (start_member, start) = relation_start_member(relation)?;
+
+    let mut excluded_ways = Vec::new();
+    let mut tracks: Vec<RelationPart> = Vec::new();
+    let mut member_way_ids: HashSet<u64> = HashSet::new();
+    for member in &relation.members {
+        if member.kind != MemberKind::Way {
+            continue;
+        }
+        member_way_ids.insert(member.id);
+        if member.geometry.len() < 2 {
+            return Err(format!("relation member way {} has no geometry", member.id));
+        }
+        let length_m = path_length_m(&member.geometry);
+        let name = pull_way_name(pull, member.id);
+        if member.role.to_lowercase().contains("pit") {
+            excluded_ways.push(ExcludedWay {
+                id: member.id,
+                name,
+                length_m,
+                reason: format!("OSM relation member role={} (pit lane)", member.role),
+            });
+        } else {
+            tracks.push(RelationPart {
+                way_id: member.id,
+                name,
+                length_m,
+                points: member.geometry.clone(),
+            });
+        }
+    }
+    if tracks.is_empty() {
+        return Err("relation has no track way members".to_string());
+    }
+
+    // Raceway ways outside the circuit relation are alternate layouts.
+    let main_loop = tracks
+        .iter()
+        .max_by(|a, b| a.length_m.total_cmp(&b.length_m));
+    let main_loop_id = main_loop.map(|part| part.way_id);
+    let main_loop_nodes: Vec<u64> = main_loop_id
+        .and_then(|id| pull_way(pull, id))
+        .map(|way| way.nodes.clone())
+        .unwrap_or_default();
+    let mut extra: Vec<&Way> = pull
+        .ways
+        .iter()
+        .filter(|way| !member_way_ids.contains(&way.id))
+        .collect();
+    extra.sort_by_key(|way| way.id);
+    for way in extra {
+        let link_on_main_loop = match (way.nodes.first(), way.nodes.last()) {
+            (Some(first), Some(last)) => {
+                let first_pos = main_loop_nodes.iter().position(|node| node == first);
+                let last_pos = main_loop_nodes.iter().position(|node| node == last);
+                matches!(
+                    (first_pos, last_pos),
+                    (Some(a), Some(b))
+                        if a > 0
+                            && b > 0
+                            && a + 1 < main_loop_nodes.len()
+                            && b + 1 < main_loop_nodes.len()
+                )
+            }
+            _ => false,
+        };
+        let reason = if link_on_main_loop {
+            format!(
+                "alternate layout link between interior nodes of OSM way {} (not in circuit relation {BUDDH_RELATION_ID})",
+                main_loop_id.unwrap_or_default()
+            )
+        } else {
+            format!("not in OSM circuit relation {BUDDH_RELATION_ID} (extra raceway way)")
+        };
+        excluded_ways.push(ExcludedWay {
+            id: way.id,
+            name: way_name(way),
+            length_m: osm_way_length_m(way),
+            reason,
+        });
+    }
+
+    // Locate the start node on a track way; it lies inside way 188020620.
+    let mut split: Option<(usize, usize, f64)> = None;
+    for (index, part) in tracks.iter().enumerate() {
+        for (vertex, point) in part.points.iter().enumerate() {
+            let distance = geo::haversine_m(start, *point);
+            if split.is_none_or(|(_, _, best)| distance < best) {
+                split = Some((index, vertex, distance));
+            }
+        }
+    }
+    let Some((start_index, split_vertex, split_distance)) = split else {
+        return Err("relation track ways have no geometry vertices".to_string());
+    };
+    if split_distance > SNAP_TOLERANCE_M {
+        return Err(format!(
+            "start/finish node {} is {:.1} m from the nearest relation way vertex",
+            start_member.id, split_distance
+        ));
+    }
+    let start_part = tracks.remove(start_index);
+    let mut chain: Vec<LatLon> = start_part.points[split_vertex..].to_vec();
+    let mut used_ways = vec![UsedWay {
+        id: start_part.way_id,
+        name: start_part.name.clone(),
+        length_m: start_part.length_m,
+        reversed: false,
+        split_at_start: true,
+    }];
+
+    while !tracks.is_empty() {
+        let Some(&end) = chain.last() else {
+            return Err("stitched chain is empty".to_string());
+        };
+        let mut best: Option<(usize, f64, bool)> = None;
+        for (index, part) in tracks.iter().enumerate() {
+            let (Some(&first), Some(&last)) = (part.points.first(), part.points.last()) else {
+                return Err(format!("relation way {} has no points", part.way_id));
+            };
+            let to_first = geo::haversine_m(end, first);
+            let to_last = geo::haversine_m(end, last);
+            let (distance, flip) = if to_last < to_first {
+                (to_last, true)
+            } else {
+                (to_first, false)
+            };
+            if best.is_none_or(|(_, best_distance, _)| distance < best_distance) {
+                best = Some((index, distance, flip));
+            }
+        }
+        let Some((index, distance, flip)) = best else {
+            return Err("no remaining Buddh relation way to stitch".to_string());
+        };
+        let part = tracks.remove(index);
+        if distance > SNAP_TOLERANCE_M {
+            return Err(format!(
+                "Buddh loop is open: {:.1} m gap before way {}",
+                distance, part.way_id
+            ));
+        }
+        let piece: Vec<LatLon> = if flip {
+            part.points.iter().rev().copied().collect()
+        } else {
+            part.points.clone()
+        };
+        chain.extend(piece.iter().skip(1).copied());
+        used_ways.push(UsedWay {
+            id: part.way_id,
+            name: part.name,
+            length_m: part.length_m,
+            reversed: flip,
+            split_at_start: false,
+        });
+    }
+
+    // Close the loop with the split way's stored prefix up to the start node.
+    if split_vertex > 0 {
+        let tail = &start_part.points[..=split_vertex];
+        if let (Some(&last), Some(&first)) = (chain.last(), tail.first())
+            && geo::haversine_m(last, first) <= SNAP_TOLERANCE_M
+        {
+            chain.extend(tail.iter().skip(1).copied());
+        } else {
+            chain.extend(tail.iter().copied());
+        }
+    }
+    let closure_gap_m = closing_gap(&chain)?;
+    if closure_gap_m < SAME_POINT_TOLERANCE_M && chain.len() > 1 {
+        chain.pop();
+    }
+
+    Ok(Route {
+        points: chain,
+        used_ways,
+        excluded_ways,
+        gaps: Vec::new(),
+        bridges: Vec::new(),
+        trimmed_joins: Vec::new(),
+        closure_gap_m,
+        junctions: Vec::new(),
+        start_finish: StartFinish {
+            lat: start.lat,
+            lon: start.lon,
+            source: format!(
+                "OSM relation {} node {} (member role={}); start node is untagged, treat as provisional",
+                relation.id, start_member.id, start_member.role
             ),
         },
     })

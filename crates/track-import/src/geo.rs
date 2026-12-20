@@ -14,6 +14,14 @@ pub const RESAMPLE_SPACING_M: f64 = 4.0;
 /// Spacing used to pick control points before fitting the closed spline.
 /// Chosen in Spike 3a: 10 m keeps all three draft lengths within 0.25 % of official.
 pub const CONTROL_SPACING_M: f64 = 10.0;
+/// Tighter control-point spacing used for Monaco (Spike 3b). Its 180° hairpins
+/// and street chicanes lose about 5 m of measured length when sampled every
+/// 10 m; 5 m keeps the closed spline inside the 0.5 % official-length target.
+pub const MONACO_CONTROL_SPACING_M: f64 = 5.0;
+/// Tighter resampling spacing used for Monaco (Spike 3b). At 4 m the chords
+/// between resampled points cut the tight hairpins by 1.6 m, below the 0.5 %
+/// official-length band; 2.5 m keeps the committed point list inside it.
+pub const MONACO_RESAMPLE_SPACING_M: f64 = 2.5;
 /// Spline samples per control-point segment. At 10 m control spacing, 24 samples
 /// is dense enough (~0.4 m) to resample the spline at 4 m without losing shape.
 pub const SPLINE_SUBSAMPLES: usize = 24;

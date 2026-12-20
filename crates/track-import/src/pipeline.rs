@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use crate::geo::{
     self, CONTROL_SPACING_M, Crossing, LENGTH_TARGET_PCT, LENGTH_TOLERANCE_PCT, LatLon,
-    MAX_POINT_SPACING_M, MIN_POINT_SPACING_M, Point, Projection, RESAMPLE_SPACING_M,
-    SPLINE_SUBSAMPLES,
+    MAX_POINT_SPACING_M, MIN_POINT_SPACING_M, MONACO_CONTROL_SPACING_M, MONACO_RESAMPLE_SPACING_M,
+    Point, Projection, RESAMPLE_SPACING_M, SPLINE_SUBSAMPLES,
 };
 use crate::osm::{self, OsmPull, Route, SNAP_TOLERANCE_M};
 
@@ -19,11 +19,11 @@ const TAIL_GAP_RELATIVE_TOLERANCE: f64 = 0.02;
 /// Everything the importer needs to know about one circuit.
 #[derive(Debug, Clone, Copy)]
 pub struct CircuitSpec {
-    /// Short key used in file names and reports: `monza`, `suzuka` or `cota`.
+    /// Short key used in file names and reports: `monza`, `suzuka`, `cota`, `monaco` or `buddh`.
     pub key: &'static str,
     /// Human-readable circuit name.
     pub name: &'static str,
-    /// Official lap length in metres from the spec (Monza 5.793 km, Suzuka 5.807 km, COTA 5.513 km).
+    /// Official lap length in metres from the spec (Monza 5.793 km, Suzuka 5.807 km, COTA 5.513 km, Monaco 3.337 km, Buddh 5.125 km).
     pub official_length_m: f64,
     /// File name of the cached Overpass response.
     pub cache_file: &'static str,
@@ -31,12 +31,16 @@ pub struct CircuitSpec {
     pub overpass_query: &'static str,
     /// OpenStreetMap URL of the source relation or entry way.
     pub source_url: &'static str,
-    /// OSM relation ID for relation-based circuits (Monza), `None` for way-list circuits.
+    /// OSM relation ID for relation-based circuits (Monza, Monaco, Buddh), `None` for way-list circuits.
     pub relation_id: Option<u64>,
+    /// Control-point spacing in metres before the closed spline fit (10 m default, 5 m for Monaco).
+    pub control_spacing_m: f64,
+    /// Spacing in metres of the final closed centreline points (4 m default, 2.5 m for Monaco).
+    pub resample_spacing_m: f64,
 }
 
-/// The three circuits imported by this tool, with their official lap lengths (spec).
-pub const CIRCUITS: [CircuitSpec; 3] = [
+/// The five circuits imported by this tool, with their official lap lengths (spec).
+pub const CIRCUITS: [CircuitSpec; 5] = [
     CircuitSpec {
         key: "monza",
         name: "Autodromo Nazionale di Monza",
@@ -45,6 +49,8 @@ pub const CIRCUITS: [CircuitSpec; 3] = [
         overpass_query: "[out:json][timeout:120];relation(284565);out body geom;",
         source_url: "https://www.openstreetmap.org/relation/284565",
         relation_id: Some(osm::MONZA_RELATION_ID),
+        control_spacing_m: CONTROL_SPACING_M,
+        resample_spacing_m: RESAMPLE_SPACING_M,
     },
     CircuitSpec {
         key: "suzuka",
@@ -54,6 +60,8 @@ pub const CIRCUITS: [CircuitSpec; 3] = [
         overpass_query: "[out:json][timeout:120];way[\"highway\"=\"raceway\"](around:2500,34.8440,136.5325);out body geom;",
         source_url: "https://www.openstreetmap.org/way/183391665",
         relation_id: None,
+        control_spacing_m: CONTROL_SPACING_M,
+        resample_spacing_m: RESAMPLE_SPACING_M,
     },
     CircuitSpec {
         key: "cota",
@@ -63,6 +71,30 @@ pub const CIRCUITS: [CircuitSpec; 3] = [
         overpass_query: "[out:json][timeout:120];way[\"highway\"=\"raceway\"](around:3000,30.1345,-97.6340);out body geom;",
         source_url: "https://www.openstreetmap.org/way/118258939",
         relation_id: None,
+        control_spacing_m: CONTROL_SPACING_M,
+        resample_spacing_m: RESAMPLE_SPACING_M,
+    },
+    CircuitSpec {
+        key: "monaco",
+        name: "Circuit de Monaco",
+        official_length_m: 3337.0,
+        cache_file: "monaco_rel.json",
+        overpass_query: "[out:json][timeout:120];rel(148194);out body geom;way(r);out body geom;",
+        source_url: "https://www.openstreetmap.org/relation/148194",
+        relation_id: Some(osm::MONACO_RELATION_ID),
+        control_spacing_m: MONACO_CONTROL_SPACING_M,
+        resample_spacing_m: MONACO_RESAMPLE_SPACING_M,
+    },
+    CircuitSpec {
+        key: "buddh",
+        name: "Buddh International Circuit",
+        official_length_m: 5125.0,
+        cache_file: "buddh_rel.json",
+        overpass_query: "[out:json][timeout:120];(rel(2532569);way[\"highway\"=\"raceway\"](around:3000,28.3500,77.5340););out body geom;",
+        source_url: "https://www.openstreetmap.org/relation/2532569",
+        relation_id: Some(osm::BUDDH_RELATION_ID),
+        control_spacing_m: CONTROL_SPACING_M,
+        resample_spacing_m: RESAMPLE_SPACING_M,
     },
 ];
 
@@ -174,6 +206,8 @@ pub fn build_pack(spec: &CircuitSpec, pull: &OsmPull) -> Result<ImportedCircuit,
         "monza" => osm::select_monza(pull)?,
         "suzuka" => osm::select_suzuka(pull)?,
         "cota" => osm::select_cota(pull)?,
+        "monaco" => osm::select_monaco(pull)?,
+        "buddh" => osm::select_buddh(pull)?,
         other => return Err(format!("unknown circuit key {other:?}")),
     };
     if route.points.len() < 3 {
@@ -193,14 +227,14 @@ pub fn build_pack(spec: &CircuitSpec, pull: &OsmPull) -> Result<ImportedCircuit,
         .collect();
     let raw_length_m = geo::closed_length(&raw);
 
-    let (control, _control_length) = geo::resample_closed(&raw, CONTROL_SPACING_M);
+    let (control, _control_length) = geo::resample_closed(&raw, spec.control_spacing_m);
     if control.len() < 3 {
         return Err(format!("{}: not enough spline control points", spec.key));
     }
     let dense = geo::closed_centripetal_catmull_rom(&control, SPLINE_SUBSAMPLES);
     let spline_length_m = geo::closed_length(&dense);
 
-    let (points, length_m) = geo::resample_closed(&dense, RESAMPLE_SPACING_M);
+    let (points, length_m) = geo::resample_closed(&dense, spec.resample_spacing_m);
     if points.len() < 3 {
         return Err(format!(
             "{}: resampled centreline has too few points",

@@ -15,13 +15,14 @@ licence and attribution in its `provenance` block.
 
 ## Drafts
 
-`drafts/{monza,suzuka,cota}.json` are draft centreline packs
+`drafts/{monza,suzuka,cota,monaco,buddh}.json` are draft centreline packs
 (`130r.track-draft/1`) written by the developer-only importer
 `crates/track-import`. They hold the closed centreline in local metres,
 projection, start/finish point, provenance and OSM element IDs. Widths,
 elevation, sectors, grid, pit lane, zones, kerbs, racing line and scenery are
 still hand-authored before production; see
-`docs/spikes/03a-track-import-report.md`.
+`docs/spikes/03a-track-import-report.md` for Monza, Suzuka and COTA and
+`docs/spikes/03b-track-import-report.md` for Monaco and Buddh.
 
 Regenerate from the repository root:
 
