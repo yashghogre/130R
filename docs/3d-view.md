@@ -2,7 +2,9 @@
 
 The 3D view streams GPU-rendered frames of the selected circuit (Monza,
 Suzuka, Buddh, COTA or Monaco from the Time Trial circuit picker) into Ghostty
-1.4+ or kitty. The same code runs everywhere else in **Textmode**. Both paths drive the
+1.4+ or kitty. On the same terminals the Paddock opening screens show a live 3D
+showroom hero in the right-hand column (see [Showroom hero](#showroom-hero-paddock-opening-screens)).
+The same code runs everywhere else in **Textmode**. Both paths drive the
 same fixed 500 Hz simulation and produce the same session input log. Decision
 record: [ADR 0001](adr/0001-kitty-graphics-3d-primary.md); transport and
 resolution evidence: [Spike 1](spikes/spike-01-frame-pipeline.md).
@@ -219,6 +221,100 @@ session starts (inside the menu's raw-mode terminal guard):
   confirmation text replaces the status row. See [controls.md](controls.md),
   [tyres-weather.md](tyres-weather.md) and [pit-damage.md](pit-damage.md).
 
+## Showroom hero (Paddock opening screens)
+
+The first-run welcome and main menu can show a live 3D showroom hero in the
+right-hand column on 3D-view capable terminals. `src/showroom.rs` owns the
+lifecycle, layout and presenter writes; `src/render/showroom.rs` holds the
+scene math and mesh.
+
+- **When it runs:** only on `Screen::FirstRun` and `Screen::MainMenu`, when
+  the display override is not forced Textmode, `caps::chosen_display` is
+  `DisplayPath::ThreeDView`, and the right-column rectangle fits
+  (`ShowroomLayout::fit`: at least 38 columns × 16 rows; the wide-layout
+  minimum 108×22 always qualifies). Capability is detected with
+  `caps::detect_graphics` (environment classification plus the active Kitty
+  graphics probe, without the keyboard flags probe) once and cached for the
+  process; forced Textmode and non-candidates never probe, and menu redraws
+  never re-probe. Renderer or presenter failures are remembered per display
+  override, so a failed hero is not retried on every key press.
+- **Scene reuse:** the existing offscreen `Renderer` (same shader, pipelines,
+  1024² shadow pass, two staging buffers, sRGB target, readback) is created
+  with a static studio mesh instead of circuit scenery and the same procedural
+  `CarMesh`. The car uses `team_palette(team, true)` (chosen team livery with
+  the bright yellow player marker), straight-mode wing flaps and zero
+  steering, flat on the floor.
+- **Studio:** slate floor disc and raised turntable pad (radius 3.55 m), a
+  thin racing-red accent ring (radius 3.74 m), and a two-band navy backdrop
+  wall at radius 16 m and 10 m tall. The camera always sits inside the wall
+  and looks slightly downward, so the sky pass never shows through. Studio
+  haze (fog colour 0.016 / 0.024 / 0.050, density 0.026) blends the distant
+  floor and wall into navy while the car keeps its livery colour; ambient is
+  0.70 and the key light 1.40.
+- **Camera and motion:** fixed camera at azimuth -0.55 rad, elevation 0.30 rad
+  and 30° vertical FOV, looking at (0, 0.82, 0). The distance is
+  `3.45 m / (tan 15° · aspect)` for aspects up to 1.31 and stays at that
+  widest-fit distance for wider frames, so the turning car keeps its margin
+  and the floor near the car stays in view. The car turns about its geometric
+  centre (shifted to the world origin) once every 24 s, starting in a front
+  three-quarter view. The key light swings ±0.85 rad around azimuth -1.15 rad
+  at 0.72 rad elevation over a 20 s period, sweeping the highlight and the
+  soft shadow across the floor and backdrop. Render-only; no simulation state.
+- **Placement and resolution:** the cell rectangle comes from
+  `paddock::showroom_rect` (main menu: after the 48-column menu and 2-column
+  gap) or `paddock::first_run_rect` (first run: after the 62-column welcome
+  panel and 2-column gap, full body height). Internal pixel height is 20 px
+  per row clamped to 360–720 px, and width follows the cell rectangle's 1:2
+  cell aspect: 68×26 cells → 680×520 at 120×30, 54×26 → 540×520, 56×20 (the
+  108×22 minimum) → 560×400, 78×38 (130×42) → 739×720. Frames use fixed image
+  id 1, `C=1`, `c`/`r` equal to the cell rectangle, and the cursor moved to
+  the rectangle's top-left cell before each image escape inside DEC 2026 sync
+  (`CSI ?2026h` … `CSI ?2026l`).
+- **Presenter:** `Presenter::new(view3d::presenter_config(capability))` — the
+  same shared memory → temp file → inline zlib ladder, `130R_TRANSPORT`
+  override and tmux/remote handling as the driving view. The first frame on
+  each medium is unquiet and its reply awaited; a refused or silent medium
+  steps to the next one, and when none is accepted the hero stops and the
+  Textmode info card returns. Steady-state frames carry `q=2`.
+- **Loop:** the opening-screen loop in `main.rs` targets 30 fps
+  (`showroom::TARGET_FPS`, 33.3 ms period). With the hero live it waits with
+  `crossterm::event::poll` until the next frame deadline, handles key and
+  resize events at once, and sends only the hero image frame when the deadline
+  arrives; the full text grid is written only after a key that changes the
+  screen, a resize, or a hero start/stop. Each frame is written and flushed
+  synchronously. The hero starts and completes its first-frame reply before
+  the opening-screen text is drawn, so keys typed in response to the menu are
+  never read by the reply wait. With no live hero the loop blocks on input as
+  before.
+- **Lifecycle and fallbacks:** leaving the opening screens (any picker,
+  Settings, Records, Career screen, session start, or first-run saving into
+  the main menu) drops the live showroom: `ESC_Ga=d,d=A` is written,
+  presenter cleanup removes shared-memory objects and temp files, and the
+  renderer is dropped, all before the next screen draws. Returning to the main
+  menu starts a fresh hero. A terminal resize recomputes the layout: a
+  different rectangle stops and restarts the hero; leaving the wide layout
+  deletes the image and falls back to the single-column menu; growing wide
+  again restarts the hero from the cached capability. An empty medium ladder,
+  GPU renderer failure and a failed probe keep the Textmode info card with no
+  error exit. Quit, Ctrl-C and panics go through `TerminalGuard::restore` and
+  the panic hook plus the showroom's own drop, sending delete-all images and
+  cleaning presenter resources exactly like the 3D view. Debug builds keep the
+  `130R_PANIC_AFTER_TITLE` seam and add `130R_SHOWROOM_NO_GPU=1`, which makes
+  showroom renderer creation fail for the fallback test.
+- **Measured frame rate** (2026-12-21, fake-Kitty PTY harness, 120×30 cells,
+  680×520 hero over shared memory, Apple M5 / macOS): release build 30.0 fps
+  sustained over 4.00 s (120 frames), per-frame work p50 2.67 ms / p95
+  4.10 ms; debug build 30.0 fps over 4.00 s, work p50 4.49 ms / p95 6.07 ms
+  (`measured_probe_showroom_frame_rate` in `crates/cli/tests/view3d.rs`,
+  `#[ignore]`; run with `cargo test --release -p cli --test view3d
+  measured_probe_showroom_frame_rate -- --ignored --nocapture`). "Work" is
+  render, readback, encode and terminal flush for one frame, measured inside
+  `Showroom::present_next`; frame rate is counted from frames arriving in the
+  PTY. Real kitty/Ghostty windows were not measured for the hero. The
+  `#[ignore]` unit test `render::showroom::tests::showroom_preview_pngs`
+  renders preview PNG images (team 0/1, several times and frame sizes) to the temp
+  directory for visual review.
+
 ## `130r doctor`
 
 Prints terminal name (with the hints it came from), 3D view support (probe
@@ -378,9 +474,11 @@ per-frame loop-start-to-terminal-flush measure as the table above.
 | `130R_TRACK_PATH=<file>` | Load a specific track pack file instead of `data/tracks/<circuit>.json` (for tests and authoring checks). |
 | `130R_BENCH_FRAMES=<n>` | Leave the 3D view cleanly after presenting `n` frames. |
 | `130R_FRAME_STATS=<file>` | On exit, write adapter, Weather preset and scene wetness, transport, frame count, work p50/p95/max, start/end tier and tier changes. |
-| `130R_TRANSPORT=shm\|tmpfile\|inline` | Force one frame medium instead of the preference ladder. |
-| `130R_DEBUG_LOG=<file>` | Append display-selection and transport probe results with timings. |
+| `130R_TRANSPORT=shm\|tmpfile\|inline` | Force one frame medium instead of the preference ladder (3D view and showroom hero). |
+| `130R_DEBUG_LOG=<file>` | Append display-selection and transport probe results with timings, plus showroom hero lines (`showroom: start`, `showroom: livery`, `showroom: first frame OK on ...`, `showroom: stop frames=... fps=... work_p50_ms=... work_p95_ms=...`). |
 | `130R_PANIC_AFTER_FRAMES=<n>` (debug builds) | Test seam: panic after `n` presented frames to check image and terminal cleanup. |
+| `130R_PANIC_AFTER_TITLE` (debug builds) | Test seam: panic right after the first opening draw, with the showroom hero active when available, to check image cleanup and terminal restore. |
+| `130R_SHOWROOM_NO_GPU=1` (debug builds) | Test seam: makes showroom renderer creation fail so a PTY test checks the Textmode info card fallback. |
 
 ## Dependencies added to `cli`
 

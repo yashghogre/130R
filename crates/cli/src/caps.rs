@@ -280,11 +280,10 @@ pub fn chosen_display(capability: &Capability, display_override: DisplayOverride
     }
 }
 
-/// Classifies the environment and, when the terminal looks capable and
-/// `active_probe` is allowed, asks the terminal for a Kitty graphics reply.
-pub fn detect(hints: &EnvHints, active_probe: bool) -> Capability {
-    let env = classify_env(hints);
-    let graphics_probe = if active_probe && env.graphics_candidate {
+/// Runs the active Kitty graphics probe when the terminal is a graphics
+/// candidate and `active_probe` allows it; `None` when no probe was sent.
+fn graphics_probe_for(env: &EnvVerdict, active_probe: bool) -> Option<bool> {
+    if active_probe && env.graphics_candidate {
         let started = std::time::Instant::now();
         let answer = probe_graphics(PROBE_TIMEOUT);
         crate::debug_log::log(&format!(
@@ -300,7 +299,27 @@ pub fn detect(hints: &EnvHints, active_probe: bool) -> Capability {
             env.graphics_candidate, active_probe, env.terminal_name
         ));
         None
-    };
+    }
+}
+
+/// Classifies the environment and runs only the active Kitty graphics probe
+/// when the terminal looks capable and `active_probe` is allowed. The keyboard
+/// flags probe is skipped: the Paddock showroom reads no held driving keys.
+pub fn detect_graphics(hints: &EnvHints, active_probe: bool) -> Capability {
+    let env = classify_env(hints);
+    let graphics_probe = graphics_probe_for(&env, active_probe);
+    Capability {
+        env,
+        graphics_probe,
+        key_release_probe: None,
+    }
+}
+
+/// Classifies the environment and, when the terminal looks capable and
+/// `active_probe` is allowed, asks the terminal for a Kitty graphics reply.
+pub fn detect(hints: &EnvHints, active_probe: bool) -> Capability {
+    let env = classify_env(hints);
+    let graphics_probe = graphics_probe_for(&env, active_probe);
     // The keyboard probe is independent of the display path: Textmode players
     // on release-reporting terminals also get release-aware held keys. It runs
     // once per session with a short timeout so silent terminals do not stall.

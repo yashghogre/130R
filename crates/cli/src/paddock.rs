@@ -263,8 +263,8 @@ pub fn skip_splash() -> bool {
     env::var(SKIP_SPLASH_ENV).is_ok_and(|value| value == "1")
 }
 
-/// The right-hand column of the wide main menu: the Textmode info card today
-/// and the placeholder rectangle where the 3D showroom hero renders.
+/// The right-hand column of the wide main menu: the Textmode info card, or the
+/// 3D showroom hero while it is active.
 pub fn showroom_rect(shell: &Shell) -> Option<Rect> {
     if !shell.wide || shell.body.w < MAIN_MENU_LEFT_W + COLUMN_GAP + MIN_CARD_WIDTH {
         return None;
@@ -275,6 +275,26 @@ pub fn showroom_rect(shell: &Shell) -> Option<Rect> {
         shell.body.w - MAIN_MENU_LEFT_W - COLUMN_GAP,
         shell.body.h,
     ))
+}
+
+/// Width of the welcome panel in the wide first-run layout.
+pub const FIRST_RUN_PANEL_W: usize = 62;
+
+/// The right-hand column of the wide first-run welcome: the `PLAYER PROFILE`
+/// card, or the 3D showroom hero while it is active. Narrow layouts have no
+/// right column and return `None`.
+pub fn first_run_rect(shell: &Shell) -> Option<Rect> {
+    let body = shell.body;
+    if !shell.wide || body.is_empty() {
+        return None;
+    }
+    let panel_w = FIRST_RUN_PANEL_W.min(body.w.saturating_sub(COLUMN_GAP + MIN_CARD_WIDTH));
+    let x = body.x + panel_w + COLUMN_GAP;
+    let w = body.right().saturating_sub(x);
+    if w < MIN_CARD_WIDTH {
+        return None;
+    }
+    Some(Rect::new(x, body.y, w, body.h))
 }
 
 /// Draws the shared shell (header, rules and footer hints) and returns the
@@ -1097,8 +1117,8 @@ pub fn draw_splash(grid: &mut Grid, frame: u32) {
 mod tests {
     use super::{
         INK_SELECT_BG, INK_SELECT_FG, SelectionPage, SideCard, TAGLINE, TextLine, WORDMARK,
-        WORDMARK_ART, begin, draw_selection, draw_splash, draw_wrapped, is_wide, panel,
-        selection_bar, showroom_rect, wrap_text,
+        WORDMARK_ART, begin, draw_selection, draw_splash, draw_wrapped, first_run_rect, is_wide,
+        panel, selection_bar, showroom_rect, wrap_text,
     };
     use crate::textmode::{ColourMode, Grid, INK_DEFAULT};
 
@@ -1338,6 +1358,50 @@ mod tests {
             inside.trim().is_empty(),
             "panel interior should be cleared: {inside:?}"
         );
+    }
+
+    #[test]
+    fn first_run_and_main_menu_reserve_the_right_column_for_the_showroom() {
+        let profile = super::HeaderProfile {
+            name: "Yash",
+            team: "Asterion Motorsport",
+            team_ink: INK_SELECT_BG,
+            sound_on: true,
+        };
+        // 120x30 main menu: right column starts after the 48-column menu + 2 gap.
+        let mut grid = Grid::new(120, 30);
+        let shell = begin(&mut grid, 120, 30, Some(&profile), "Press q to quit");
+        assert_eq!(shell.body, super::Rect::new(1, 2, 118, 26));
+        assert_eq!(showroom_rect(&shell), Some(super::Rect::new(51, 2, 68, 26)));
+
+        // 120x30 first run (no profile yet): after the 62-column welcome panel.
+        let mut grid = Grid::new(120, 30);
+        let shell = begin(&mut grid, 120, 30, None, "Enter save   Ctrl-C quit");
+        assert_eq!(
+            first_run_rect(&shell),
+            Some(super::Rect::new(65, 2, 54, 26))
+        );
+
+        // Minimum wide layout 108x22 keeps a usable right column on both screens.
+        let mut grid = Grid::new(108, 22);
+        let shell = begin(&mut grid, 108, 22, Some(&profile), "Press q to quit");
+        assert_eq!(shell.body, super::Rect::new(1, 1, 106, 20));
+        assert_eq!(showroom_rect(&shell), Some(super::Rect::new(51, 1, 56, 20)));
+        let mut grid = Grid::new(108, 22);
+        let shell = begin(&mut grid, 108, 22, None, "Enter save   Ctrl-C quit");
+        assert_eq!(
+            first_run_rect(&shell),
+            Some(super::Rect::new(65, 1, 42, 20))
+        );
+
+        // Narrow layouts have no right column for either screen.
+        let mut grid = Grid::new(80, 24);
+        let shell = begin(&mut grid, 80, 24, Some(&profile), "Press q to quit");
+        assert_eq!(showroom_rect(&shell), None);
+        assert_eq!(first_run_rect(&shell), None);
+        let mut grid = Grid::new(120, 21);
+        let shell = begin(&mut grid, 120, 21, None, "Enter save   Ctrl-C quit");
+        assert_eq!(first_run_rect(&shell), None);
     }
 
     #[test]
