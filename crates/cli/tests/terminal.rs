@@ -768,8 +768,14 @@ fn contains_heading_arrow(screen: &str) -> bool {
     screen.chars().any(|ch| "→↗↑↖←↙↓↘".contains(ch))
 }
 
-fn enter_monza_session(session: &mut TerminalSession) {
+fn enter_circuit_picker(session: &mut TerminalSession) {
     session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "Monza", "Buddh", "Esc back"]);
+}
+
+fn enter_monza_session(session: &mut TerminalSession) {
+    enter_circuit_picker(session);
     session.send(b"\r");
     session.wait_for_screen(&[
         "130R | Monza | Time Trial | Advanced",
@@ -1005,6 +1011,85 @@ fn a_menu_session_records_a_log_that_replays_headlessly_on_monza() {
     );
     let stdout = String::from_utf8(first.stdout).expect("utf-8 replay output");
     assert!(stdout.contains("track: monza"), "stdout: {stdout}");
+    assert!(
+        stdout.contains(&format!("ticks: {}", saved.tick_count())),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("history_hash: 0x"), "stdout: {stdout}");
+}
+
+#[test]
+fn circuit_picker_starts_buddh_and_its_log_replays_headlessly() {
+    let dir = TempDir::new("buddh-log");
+    seed_profile(dir.path(), "Yash");
+    let path = std::env::temp_dir().join(format!("130r-buddh-pty-{}.bin", std::process::id()));
+    let _ = fs::remove_file(&path);
+    let path_text = path.to_str().expect("temp path is UTF-8").to_string();
+    let config_dir = dir.path().to_str().expect("utf-8 temp config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config_dir),
+        ("130R_SESSION_LOG", &path_text),
+    ]);
+    enter_circuit_picker(&mut session);
+    session.send(b"\x1b[B");
+    session.wait_until("Buddh highlighted", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Buddh"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R | Buddh | Time Trial | Advanced",
+        "SPEED",
+        "GEAR",
+        "LAP 1",
+        "S1 --.---",
+        "Esc pause",
+    ]);
+    let screen = session.parser.screen().contents();
+    assert!(
+        screen.contains('█') && contains_heading_arrow(&screen),
+        "Buddh Textmode map should draw; screen:\n{screen}"
+    );
+    session.send(&[b'w'; 12]);
+    session.wait_until("speed above zero on Buddh", |screen| {
+        hud_speed_kmh(screen).is_some_and(|speed| speed > 0.0)
+    });
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    assert!(path.exists(), "the Buddh session should save its input log");
+    let saved = engine::InputLog::load(&path).expect("load the Buddh session log");
+    assert_eq!(saved.track, engine::TrackId::Buddh);
+    assert!(saved.tick_count() > 0);
+    let first = Command::new(env!("CARGO_BIN_EXE_130r"))
+        .args(["replay", &path_text])
+        .output()
+        .expect("run 130r replay on the Buddh log");
+    let second = Command::new(env!("CARGO_BIN_EXE_130r"))
+        .args(["replay", &path_text])
+        .output()
+        .expect("run 130r replay again");
+    let _ = fs::remove_file(&path);
+    assert!(
+        first.status.success(),
+        "replay failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        first.stdout, second.stdout,
+        "Buddh replay must be deterministic"
+    );
+    let stdout = String::from_utf8(first.stdout).expect("utf-8 replay output");
+    assert!(stdout.contains("track: buddh"), "stdout: {stdout}");
     assert!(
         stdout.contains(&format!("ticks: {}", saved.tick_count())),
         "stdout: {stdout}"

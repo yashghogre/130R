@@ -6623,14 +6623,16 @@
       "end_s_m": 590.0
     }
   ],
-  "overtake": {
-    "detection_s_m": 4740.0,
-    "detection_x": 203.836,
-    "detection_z": -645.328,
-    "activation_s_m": 5250.0,
-    "activation_x": -35.714,
-    "activation_z": -545.095
-  },
+  "overtake": [
+    {
+      "detection_s_m": 4740.0,
+      "detection_x": 203.836,
+      "detection_z": -645.328,
+      "activation_s_m": 5250.0,
+      "activation_x": -35.714,
+      "activation_z": -545.095
+    }
+  ],
   "kerbs": [
     {
       "corner": "T1",

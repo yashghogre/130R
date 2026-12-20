@@ -29,7 +29,7 @@ use crate::render::car::{
     CarMesh, CarVisual, INSTANCES_PER_CAR, WHEEL_RADIUS_M, push_car_instances, team_palette,
 };
 use crate::render::math::Vec3;
-use crate::render::scenery::{build_monza, elevation_at};
+use crate::render::scenery::{bank_rise, build_scenery, elevation_at};
 use crate::render::{FrameParams, Instance, Renderer};
 use crate::session_ui::{self, PauseState, SessionOutcome, View};
 use crate::textmode::{INK_ACCENT, INK_DIM};
@@ -157,12 +157,13 @@ pub fn presenter_config(capability: &Capability) -> PresenterConfig {
 /// `FallbackToTextmode`; terminal I/O errors surface through Textmode.
 pub fn run(
     track: &TrackGeometry,
+    track_id: TrackId,
     config: SessionConfig,
     bindings: &Bindings,
     capability: &Capability,
     settings: &Settings,
 ) -> View3dOutcome {
-    match run_inner(track, config, bindings, capability, settings) {
+    match run_inner(track, track_id, config, bindings, capability, settings) {
         Ok(Some((outcome, log))) => View3dOutcome::Finished(outcome, log),
         Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
     }
@@ -170,6 +171,7 @@ pub fn run(
 
 fn run_inner(
     track: &TrackGeometry,
+    track_id: TrackId,
     config: SessionConfig,
     bindings: &Bindings,
     capability: &Capability,
@@ -188,7 +190,7 @@ fn run_inner(
     }
 
     crate::debug_log::log("3D view: building scenery mesh");
-    let world = build_monza(track);
+    let world = build_scenery(track);
     let car_mesh = CarMesh::build();
     crate::debug_log::log("3D view: scenery built; creating renderer");
     let initial_dims = tier::dims(settings.resolution_tier);
@@ -202,6 +204,7 @@ fn run_inner(
     let keyboard = crate::keyboard::KeyboardEnhancement::enable();
     let result = run_loop(
         track,
+        track_id,
         config,
         bindings,
         settings,
@@ -232,6 +235,7 @@ fn wait_for_layout(timeout: Duration) -> Option<Layout> {
 #[allow(clippy::too_many_arguments)]
 fn run_loop(
     track: &TrackGeometry,
+    track_id: TrackId,
     config: SessionConfig,
     bindings: &Bindings,
     settings: &Settings,
@@ -626,7 +630,7 @@ fn run_loop(
         calibration: config.calibration,
         substeps: config.substeps,
         seed: config.seed,
-        track: TrackId::Monza,
+        track: track_id,
         actions: actions_log,
     };
     Ok(Some((outcome, log)))
@@ -653,14 +657,16 @@ fn frame_params<'a>(
     }
 }
 
-/// Car pose from a snapshot: simulation x/z, track elevation and heading.
+/// Car pose from a snapshot: simulation x/z, track elevation (and corner
+/// banking under the car) and heading.
 fn car_pose(track: &TrackGeometry, snapshot: &SessionSnapshot) -> CarPose {
     let slope =
         (elevation_at(track, snapshot.s_m + 2.5) - elevation_at(track, snapshot.s_m - 2.5)) / 5.0;
+    let point = track.project(snapshot.x, snapshot.z);
     CarPose {
         position: Vec3::new(
             snapshot.x as f32,
-            elevation_at(track, snapshot.s_m),
+            elevation_at(track, snapshot.s_m) + bank_rise(track, point.s, point.d),
             snapshot.z as f32,
         ),
         yaw: snapshot.yaw as f32,

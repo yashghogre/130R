@@ -636,6 +636,7 @@ pub fn build(draft: &Draft) -> TrackPack {
             entry_s_m,
             apex_s_m,
             exit_s_m,
+            bank_deg: None,
         })
         .collect();
 
@@ -703,14 +704,14 @@ pub fn build(draft: &Draft) -> TrackPack {
         })
         .collect();
 
-    let overtake = Overtake {
+    let overtake = vec![Overtake {
         detection_s_m: OVERTAKE_DETECTION_M,
         detection_x,
         detection_z,
         activation_s_m: OVERTAKE_ACTIVATION_M,
         activation_x,
         activation_z,
-    };
+    }];
 
     let kerbs: Vec<Kerb> = KERBS
         .iter()

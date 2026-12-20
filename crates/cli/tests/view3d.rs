@@ -359,6 +359,8 @@ fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
 fn enter_time_trial(session: &mut PtyTerminal) {
     session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
     session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "Monza", "Buddh", "Esc back"]);
+    session.send(b"\r");
 }
 
 #[test]
@@ -437,6 +439,41 @@ fn fake_kitty_terminal_gets_the_3d_view_with_valid_framing_hud_cameras_and_clean
         "leaving the 3D view must delete its terminal image"
     );
 
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn buddh_is_selectable_in_the_3d_view_with_its_own_scenery_and_hud_title() {
+    let dir = TempDir::new("3d-view-buddh");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "Monza", "Buddh"]);
+    session.send(b"\x1b[B");
+    session.wait_for_screen(&["> Buddh"]);
+    session.send(b"\r");
+    session.wait_for_raw("first Buddh 3D view frame", |raw| {
+        String::from_utf8_lossy(raw).contains("\x1b_Ga=T")
+    });
+    session.wait_for_screen(&[
+        "130R | Buddh | Time Trial | Advanced",
+        "SPEED",
+        "Chase camera",
+    ]);
+
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
     session.send(b"q");
     let status = session.wait_for_exit();
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");

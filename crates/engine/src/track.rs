@@ -108,7 +108,8 @@ pub struct TrackPack {
     pub grid_slots: Vec<GridSlot>,
     pub pit_lane: PitLane,
     pub straight_mode_zones: Vec<Zone>,
-    pub overtake: Overtake,
+    /// Overtake Mode detection/activation pairs, in ascending detection order.
+    pub overtake: Vec<Overtake>,
     pub kerbs: Vec<Kerb>,
     pub run_off: Vec<RunOff>,
     pub barriers: Vec<Barrier>,
@@ -211,6 +212,11 @@ pub struct Corner {
     pub entry_s_m: f64,
     pub apex_s_m: f64,
     pub exit_s_m: f64,
+    /// Banking angle in degrees: positive raises the left (outer) edge of a
+    /// right-hand banked corner and negative raises the right edge. Absent
+    /// means a flat corner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank_deg: Option<f64>,
 }
 
 /// Track half-widths at stations along the lap; linear between anchors and
@@ -511,6 +517,61 @@ impl TrackGeometry {
     /// Left and right half-widths at `s_m`, metres.
     pub fn width_at(&self, s_m: f64) -> (f64, f64) {
         self.pack.width_profile.sample(s_m, self.samples.length_m())
+    }
+
+    /// Signed banking angle at `s_m` in degrees (positive raises the left
+    /// edge). Flat corners contribute 0; banked corners fade in and out over
+    /// up to 40 m at their entry and exit so the road surface joins smoothly.
+    pub fn bank_deg_at(&self, s_m: f64) -> f64 {
+        let length = self.samples.length_m();
+        if length <= 0.0 {
+            return 0.0;
+        }
+        let s = s_m.rem_euclid(length);
+        let corners = &self.pack.corners;
+        for (index, corner) in corners.iter().enumerate() {
+            let Some(bank) = corner.bank_deg else {
+                continue;
+            };
+            if s < corner.entry_s_m || s > corner.exit_s_m {
+                continue;
+            }
+            // Adjacent banked corners (T10/T11/T12 at Buddh) form one banked
+            // run, so the surface fades in and out only at the outer ends.
+            let mut start = corner.entry_s_m;
+            let mut end = corner.exit_s_m;
+            let mut first = index;
+            while first > 0 {
+                let previous = &corners[first - 1];
+                if previous.bank_deg.is_some() && (previous.exit_s_m - start).abs() <= 1.0 {
+                    start = previous.entry_s_m;
+                    first -= 1;
+                } else {
+                    break;
+                }
+            }
+            let mut last = index;
+            while last + 1 < corners.len() {
+                let next = &corners[last + 1];
+                if next.bank_deg.is_some() && (next.entry_s_m - end).abs() <= 1.0 {
+                    end = next.exit_s_m;
+                    last += 1;
+                } else {
+                    break;
+                }
+            }
+            let span = end - start;
+            if span <= 0.0 {
+                continue;
+            }
+            let fade = 40.0f64.min(span * 0.2);
+            let fade_in = ((s - start) / fade).clamp(0.0, 1.0);
+            let fade_out = ((end - s) / fade).clamp(0.0, 1.0);
+            let weight_in = fade_in * fade_in * (3.0 - 2.0 * fade_in);
+            let weight_out = fade_out * fade_out * (3.0 - 2.0 * fade_out);
+            return bank * weight_in.min(weight_out);
+        }
+        0.0
     }
 
     /// Projects world `(x, z)` onto the centreline: nearest vertex finds the
@@ -1352,6 +1413,14 @@ impl TrackPack {
                     corner.turns, corner.entry_s_m
                 ));
             }
+            if let Some(bank) = corner.bank_deg
+                && (!bank.is_finite() || !(-30.0..=30.0).contains(&bank))
+            {
+                problems.push(format!(
+                    "corner {} ({}) bank_deg {bank:.1} is outside -30 to 30 degrees",
+                    corner.turns, corner.name
+                ));
+            }
             previous_exit = Some((corner.turns.clone(), corner.exit_s_m));
         }
     }
@@ -1652,57 +1721,74 @@ impl TrackPack {
     }
 
     fn validate_overtake(&self, samples: &CenterlineSamples, problems: &mut Vec<String>) {
+        if self.overtake.is_empty() {
+            problems.push("missing metadata: overtake is empty".to_string());
+            return;
+        }
         let length_m = samples.length_m();
-        let overtake = &self.overtake;
         let valid = |s_m: f64, x: f64, z: f64| {
             s_m.is_finite() && x.is_finite() && z.is_finite() && s_m >= 0.0 && s_m < length_m
         };
-        if !valid(
-            overtake.detection_s_m,
-            overtake.detection_x,
-            overtake.detection_z,
-        ) {
-            problems.push(format!(
-                "overtake detection point ({:.2}, {:.2}) at s = {:.2} m is invalid or outside the lap",
-                overtake.detection_x, overtake.detection_z, overtake.detection_s_m
-            ));
-        } else {
-            let frame = samples.at_s(overtake.detection_s_m);
-            if (overtake.detection_x - frame.x).abs() > 0.05
-                || (overtake.detection_z - frame.z).abs() > 0.05
+        let mut previous_detection: Option<f64> = None;
+        for overtake in &self.overtake {
+            if let Some(previous) = previous_detection
+                && overtake.detection_s_m.is_finite()
+                && overtake.detection_s_m < previous
             {
                 problems.push(format!(
-                    "overtake detection point ({:.2}, {:.2}) does not match the centreline at s = {:.2} m",
+                    "overtake points are not ordered: detection at {:.2} m follows detection at {previous:.2} m",
+                    overtake.detection_s_m
+                ));
+            }
+            previous_detection = Some(overtake.detection_s_m);
+            if !valid(
+                overtake.detection_s_m,
+                overtake.detection_x,
+                overtake.detection_z,
+            ) {
+                problems.push(format!(
+                    "overtake detection point ({:.2}, {:.2}) at s = {:.2} m is invalid or outside the lap",
                     overtake.detection_x, overtake.detection_z, overtake.detection_s_m
                 ));
+            } else {
+                let frame = samples.at_s(overtake.detection_s_m);
+                if (overtake.detection_x - frame.x).abs() > 0.05
+                    || (overtake.detection_z - frame.z).abs() > 0.05
+                {
+                    problems.push(format!(
+                        "overtake detection point ({:.2}, {:.2}) does not match the centreline at s = {:.2} m",
+                        overtake.detection_x, overtake.detection_z, overtake.detection_s_m
+                    ));
+                }
             }
-        }
-        if !valid(
-            overtake.activation_s_m,
-            overtake.activation_x,
-            overtake.activation_z,
-        ) {
-            problems.push(format!(
-                "overtake activation point ({:.2}, {:.2}) at s = {:.2} m is invalid or outside the lap",
-                overtake.activation_x, overtake.activation_z, overtake.activation_s_m
-            ));
-        } else {
-            let frame = samples.at_s(overtake.activation_s_m);
-            if (overtake.activation_x - frame.x).abs() > 0.05
-                || (overtake.activation_z - frame.z).abs() > 0.05
-            {
+            if !valid(
+                overtake.activation_s_m,
+                overtake.activation_x,
+                overtake.activation_z,
+            ) {
                 problems.push(format!(
-                    "overtake activation point ({:.2}, {:.2}) does not match the centreline at s = {:.2} m",
+                    "overtake activation point ({:.2}, {:.2}) at s = {:.2} m is invalid or outside the lap",
                     overtake.activation_x, overtake.activation_z, overtake.activation_s_m
                 ));
+            } else {
+                let frame = samples.at_s(overtake.activation_s_m);
+                if (overtake.activation_x - frame.x).abs() > 0.05
+                    || (overtake.activation_z - frame.z).abs() > 0.05
+                {
+                    problems.push(format!(
+                        "overtake activation point ({:.2}, {:.2}) does not match the centreline at s = {:.2} m",
+                        overtake.activation_x, overtake.activation_z, overtake.activation_s_m
+                    ));
+                }
             }
-        }
-        if overtake.detection_s_m.is_finite()
-            && overtake.activation_s_m.is_finite()
-            && (overtake.detection_s_m - overtake.activation_s_m).abs() < 1e-6
-        {
-            problems
-                .push("overtake detection and activation points are the same station".to_string());
+            if overtake.detection_s_m.is_finite()
+                && overtake.activation_s_m.is_finite()
+                && (overtake.detection_s_m - overtake.activation_s_m).abs() < 1e-6
+            {
+                problems.push(
+                    "overtake detection and activation points are the same station".to_string(),
+                );
+            }
         }
     }
 
