@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
-use engine::car::{BRAKE_MIGRATION_MAX, DIFF_MAX_LEVEL};
+use engine::car::{BRAKE_MIGRATION_MAX, Compound, DIFF_MAX_LEVEL, WeatherPreset};
 use engine::input::{Action, ActionState, Bindings, Key, Layout, Preset, SteeringCalibration};
 use engine::log::{InputLog, TrackId};
 use engine::mfd::MfdPage;
@@ -23,8 +23,8 @@ use engine::track::{TrackGeometry, TrackPack};
 use crate::caps::{self, DisplayPath, EnvHints};
 use crate::keyboard::{HeldKeys, KeyboardEnhancement};
 use crate::textmode::{
-    ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DIM, INK_GOOD, INK_LABEL, INK_PURPLE, INK_VALUE,
-    INK_WARN, Ink, TrackMap,
+    ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DIM, INK_GOOD, INK_LABEL, INK_PURPLE, INK_SECTOR,
+    INK_VALUE, INK_WARN, Ink, TrackMap,
 };
 
 /// Session seed stored in the input log; no random draw exists yet.
@@ -169,6 +169,8 @@ fn edge_bit(action: Action) -> Option<u32> {
 pub fn run(
     track_id: TrackId,
     preset: Preset,
+    weather: WeatherPreset,
+    compound: Compound,
     bindings: &Bindings,
     settings: &Settings,
 ) -> Result<SessionOutcome, String> {
@@ -178,6 +180,8 @@ pub fn run(
         calibration: SteeringCalibration::X,
         substeps: DEFAULT_SUBSTEPS,
         seed: SEED,
+        weather,
+        compound,
     };
     // Detection runs inside the menu's raw-mode terminal guard so the active
     // Kitty graphics probe can read its reply.
@@ -235,7 +239,14 @@ fn run_loop(
     bindings: &Bindings,
 ) -> LoopExit {
     let (cols, rows) = terminal::size().unwrap_or((120, 30));
-    let mut view = View::new(track, cols as usize, rows as usize, bindings, config.preset);
+    let mut view = View::new(
+        track,
+        cols as usize,
+        rows as usize,
+        bindings,
+        config.preset,
+        config.weather,
+    );
     let layout = layout_for(config.preset);
     let mut state = PauseState::Running;
     let mut held = HeldKeys::new();
@@ -325,6 +336,8 @@ fn run_loop(
         substeps: config.substeps,
         seed: config.seed,
         track: track_id,
+        weather: config.weather,
+        compound: config.weather.starting_compound(config.compound),
         actions: actions_log,
     };
     Ok((outcome, log))
@@ -400,6 +413,7 @@ pub(crate) struct View {
     pub(crate) hints: String,
     pub(crate) layout: Layout,
     preset: Preset,
+    weather: WeatherPreset,
     title: String,
     pause_lines: [String; 4],
     confirm_lines: [String; 4],
@@ -452,6 +466,7 @@ impl View {
         rows: usize,
         bindings: &Bindings,
         preset: Preset,
+        weather: WeatherPreset,
     ) -> Self {
         let layout = layout_for(preset);
         let hints = hints_for(bindings, layout, preset);
@@ -463,6 +478,7 @@ impl View {
                 cols.max(1),
                 rows.max(1),
                 preset.assists().racing_line,
+                weather,
             ),
             colour: ColourMode::detect(),
             output: String::with_capacity(cols.max(1) * rows.max(1) * 8),
@@ -470,6 +486,7 @@ impl View {
             hints,
             layout,
             preset,
+            weather,
             title: format!(
                 "130R | {} | Time Trial | {}",
                 circuit_title(track),
@@ -497,6 +514,7 @@ impl View {
             cols.max(1),
             rows.max(1),
             self.preset.assists().racing_line,
+            self.weather,
         );
     }
 
@@ -750,7 +768,7 @@ impl View {
             false,
             format_args!("BIAS"),
         );
-        let _ = put_fmt(
+        col = put_fmt(
             grid,
             scratch,
             col + 1,
@@ -762,6 +780,29 @@ impl View {
                 s.brake_bias * 100.0,
                 (1.0 - s.brake_bias) * 100.0
             ),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("TYRE"),
+        );
+        let tyre_ink = if s.high_wear_warning {
+            INK_WARN
+        } else {
+            INK_VALUE
+        };
+        let _ = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            2,
+            tyre_ink,
+            s.high_wear_warning,
+            format_args!("{} {:.0}%", s.compound.label(), s.tyre_wear * 100.0),
         );
 
         // Row 3: sector times, live delta and the sector in progress.
@@ -815,7 +856,7 @@ impl View {
             false,
             format_args!("SECTOR"),
         );
-        let _ = put_fmt(
+        col = put_fmt(
             grid,
             scratch,
             col + 1,
@@ -823,6 +864,29 @@ impl View {
             INK_VALUE,
             true,
             format_args!("{}/3", s.current_sector),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 4,
+            3,
+            INK_LABEL,
+            false,
+            format_args!("WEATHER"),
+        );
+        let weather_ink = if s.weather.is_wet() {
+            INK_SECTOR
+        } else {
+            INK_VALUE
+        };
+        let _ = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            3,
+            weather_ink,
+            s.weather.is_wet(),
+            format_args!("{}", s.weather.label()),
         );
 
         // Row 4: grip and off-track flags.
@@ -856,6 +920,10 @@ impl View {
             );
             any = true;
         }
+        if s.high_wear_warning {
+            col = grid.put_str(col + 1, 4, " TYRE WEAR HIGH ", INK_BAD, true);
+            any = true;
+        }
         if !any {
             col = grid.put_str(col + 1, 4, " OK", INK_GOOD, true);
         }
@@ -872,7 +940,7 @@ impl View {
             MfdPage::Brakes => 2,
             MfdPage::Differential => 3,
             MfdPage::Energy => 2,
-            MfdPage::Info => 8,
+            MfdPage::Info => 10,
         };
         let width = 58usize.min(self.grid.cols().saturating_sub(2).max(20));
         let height = body_lines + 3;
@@ -975,6 +1043,24 @@ impl View {
                     row,
                     "Overtake Mode",
                     format_args!("{}", overtake_text(s)),
+                );
+                row += 1;
+                draw_mfd_text(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    "Compound / Tyre wear",
+                    format_args!("{} {:.0}%", s.compound.label(), s.tyre_wear * 100.0),
+                );
+                row += 1;
+                draw_mfd_text(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    "Weather",
+                    format_args!("{}", s.weather.label()),
                 );
                 row += 1;
                 draw_mfd_value(
@@ -1172,11 +1258,14 @@ impl View {
                     INK_VALUE,
                     false,
                     format_args!(
-                        "Aero {}  Overtake {}  Battery {:.0}%  Fuel {:.3} kg",
+                        "Aero {}  Overtake {}  Battery {:.0}%  Fuel {:.3} kg  Tyre {} {:.0}%  {}",
                         aero_label(s),
                         overtake_text(s),
                         s.battery_pct,
-                        s.fuel_used_kg
+                        s.fuel_used_kg,
+                        s.compound.label(),
+                        s.tyre_wear * 100.0,
+                        s.weather.label()
                     ),
                 );
             }

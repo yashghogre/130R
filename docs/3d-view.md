@@ -127,6 +127,11 @@ session starts (inside the menu's raw-mode terminal guard):
   bands, directional sunlight + hemispheric ambient, 3×3 PCF shadow map,
   a specular/fresnel highlight on car paint, distance fog, and wet mode
   (darker surfaces, denser grey fog, two layers of slanted rain streaks).
+  The session's Weather preset picks the look (`weather_look`): Dry has
+  wetness 0 (no rain streaks); Light rain uses wetness 0.55 (half-strength
+  rain streaks, 11% darker asphalt) with a lighter grey-blue haze; Heavy rain
+  uses wetness 1.0 (full rain streaks, 20% darker asphalt) with the cold dense
+  fog. The gallery's heavy-rain scenes use the Heavy rain look unchanged.
 - **Cameras** (`camera.rs`): **Chase camera** (default, yaw-smoothed, behind
   and above), **T-cam** (above the airbox), **Cockpit camera** (driver's eye
   just ahead of the helmet, so the halo frames the view). Camera cycle key
@@ -140,11 +145,14 @@ session starts (inside the menu's raw-mode terminal guard):
   wait. Pacing uses an absolute 16.667 ms deadline with a 1.5 ms spin margin
   after the coarse sleep.
 - **HUD**: the session HUD (title, speed/gear/RPM/throttle/brake/aero/
-  boost/overtake state, lap/times/battery/bias, sectors/delta, flags) in rows
+  boost/overtake state, lap/times/battery/bias/Compound and Tyre wear,
+  sectors/delta/Weather preset, flags including `TYRE WEAR HIGH`) in rows
   0–4, camera and pause/quit status plus the key hint line in the bottom two
   rows. While the MFD is open (key `O`), those bottom rows show the current MFD
-  page summary and its key hints; the session keeps running. Pause and quit
-  confirmation text replaces the status row. See [controls.md](controls.md).
+  page summary and its key hints (the Info summary adds `Tyre <Compound> <wear>%`
+  and the Weather preset); the session keeps running. Pause and quit
+  confirmation text replaces the status row. See [controls.md](controls.md)
+  and [tyres-weather.md](tyres-weather.md).
 
 ## `130r doctor`
 
@@ -265,10 +273,10 @@ is frames presented ÷ wall seconds.
 
 | Variable | Purpose |
 | --- | --- |
-| `130R_AUTOSTART=1` | Skip the menu and Player profile and start the Monza Time Trial directly (used for real-terminal measurements); add `130R_CIRCUIT=monaco` (or any shipped circuit key) to start another circuit instead. |
+| `130R_AUTOSTART=1` | Skip the menu and Player profile and start the Monza Time Trial directly (used for real-terminal measurements); add `130R_CIRCUIT=monaco` (or any shipped circuit key) to start another circuit instead, and `130R_WEATHER=dry\|light\|heavy` to pick a Weather preset (Dry default; wet presets force their Compound). |
 | `130R_TRACK_PATH=<file>` | Load a specific track pack file instead of `data/tracks/<circuit>.json` (for tests and authoring checks). |
 | `130R_BENCH_FRAMES=<n>` | Leave the 3D view cleanly after presenting `n` frames. |
-| `130R_FRAME_STATS=<file>` | On exit, write adapter, transport, frame count, work p50/p95/max, start/end tier and tier changes. |
+| `130R_FRAME_STATS=<file>` | On exit, write adapter, Weather preset and scene wetness, transport, frame count, work p50/p95/max, start/end tier and tier changes. |
 | `130R_TRANSPORT=shm\|tmpfile\|inline` | Force one frame medium instead of the preference ladder. |
 | `130R_DEBUG_LOG=<file>` | Append display-selection and transport probe results with timings. |
 | `130R_PANIC_AFTER_FRAMES=<n>` (debug builds) | Test seam: panic after `n` presented frames to check image and terminal cleanup. |

@@ -1655,6 +1655,8 @@ fn input_log_round_trips_the_cota_track_id() {
         substeps: engine::sim::DEFAULT_SUBSTEPS,
         seed: 130,
         track: TrackId::Cota,
+        weather: engine::WeatherPreset::Dry,
+        compound: engine::Compound::Medium,
         actions: vec![engine::ActionState::default().with(engine::ActionState::THROTTLE, true); 32],
     };
     let decoded = engine::InputLog::from_bytes(&log.to_bytes()).expect("COTA log decodes");

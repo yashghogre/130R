@@ -769,7 +769,7 @@ pub fn steering_lock_angle(car: &Car, params: &InputParams) -> f64 {
     let downforce = 0.5 * p.air_density * p.cla(mode) * speed * speed;
     let total_load = p.mass * car::GRAVITY + downforce;
     let avg_load = total_load / 4.0;
-    let mu = p.peak_mu(avg_load) * p.grip_scale * car.grip_scale;
+    let mu = p.peak_mu(avg_load) * p.grip_scale * car.grip_scale * car.tyre_grip_scale();
     let a_lat = mu * total_load / p.mass;
     let v2 = (speed * speed).max(LOCK_SPEED_FLOOR_SQ);
     let grip_angle = (p.wheelbase * a_lat / v2).atan();

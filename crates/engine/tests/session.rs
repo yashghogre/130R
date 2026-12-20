@@ -6,7 +6,9 @@ use std::f64::consts::PI;
 use std::path::Path;
 use std::path::PathBuf;
 
-use engine::car::{AeroMode, GEAR_RATIOS, REV_LIMIT_RPM, SPEC_WHEELBASE_M};
+use engine::car::{
+    AeroMode, Compound, GEAR_RATIOS, REV_LIMIT_RPM, SPEC_WHEELBASE_M, WeatherPreset,
+};
 use engine::input::ActionState;
 use engine::log::{InputLog, TrackId};
 use engine::session::{
@@ -33,6 +35,8 @@ fn config(substeps: u32) -> SessionConfig {
         calibration: SteeringCalibration::X,
         substeps,
         seed: SEED,
+        weather: WeatherPreset::Dry,
+        compound: Compound::Soft,
     }
 }
 
@@ -231,6 +235,8 @@ fn record_scripted(
         substeps: config.substeps,
         seed: config.seed,
         track: TrackId::Monza,
+        weather: config.weather,
+        compound: config.compound,
         actions: actions_log,
     };
     (log, session)
@@ -720,6 +726,8 @@ fn monaco_straight_mode_zones_are_empty_so_active_aero_never_opens() {
                 calibration: SteeringCalibration::X,
                 substeps: 4,
                 seed: SEED,
+                weather: WeatherPreset::Dry,
+                compound: Compound::Soft,
             },
         );
         let throttle = ActionState::default().with(ActionState::THROTTLE, true);
@@ -755,6 +763,8 @@ fn input_logs_record_buddh_and_reject_unknown_track_ids() {
         substeps: 4,
         seed: SEED,
         track: TrackId::Buddh,
+        weather: WeatherPreset::Dry,
+        compound: Compound::Soft,
         actions: vec![ActionState::default().with(ActionState::THROTTLE, true)],
     };
     assert_eq!(TrackId::Buddh.as_u8(), 2);
@@ -804,6 +814,8 @@ fn input_log_round_trips_the_suzuka_track_id() {
         substeps: engine::DEFAULT_SUBSTEPS,
         seed: 130,
         track: TrackId::Suzuka,
+        weather: WeatherPreset::Dry,
+        compound: Compound::Soft,
         actions: vec![
             engine::ActionState::default().with(engine::ActionState::THROTTLE, true);
             120
@@ -836,6 +848,8 @@ fn monaco_input_logs_round_trip_through_the_canonical_format() {
         substeps: 4,
         seed: SEED,
         track: TrackId::Monaco,
+        weather: WeatherPreset::Dry,
+        compound: Compound::Soft,
         actions: vec![
             ActionState::default().with(ActionState::THROTTLE, true),
             ActionState::default().with(ActionState::AERO_TOGGLE, true),

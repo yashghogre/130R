@@ -784,6 +784,61 @@ fn enter_circuit_picker(session: &mut TerminalSession) {
     ]);
 }
 
+/// The Textmode map rows of a session screen: below the five HUD rows and
+/// above the bottom hint row (whose `[/]` key label contains a slash).
+fn map_text(screen: &str) -> String {
+    let lines: Vec<&str> = screen.lines().collect();
+    let end = lines.len().saturating_sub(1);
+    lines
+        .iter()
+        .take(end)
+        .skip(5)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Steps through the weather picker (Dry is highlighted by default) and the
+/// dry Compound picker (Medium is highlighted by default) to start a session.
+fn step_through_weather_and_compound(
+    session: &mut TerminalSession,
+    circuit_line: &str,
+    scheme_label: &str,
+) {
+    let scheme_line = format!("Scheme: {scheme_label}");
+    session.wait_for_screen(&[
+        "Select weather",
+        circuit_line,
+        &scheme_line,
+        "Dry",
+        "Light rain",
+        "Heavy rain",
+        "Enter next",
+    ]);
+    session.wait_until("Dry highlighted by default", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Dry"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select starting Compound",
+        circuit_line,
+        &scheme_line,
+        "Weather: Dry",
+        "Soft",
+        "Medium",
+        "Hard",
+        "Enter start",
+    ]);
+    session.wait_until("Medium highlighted by default", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Medium"))
+    });
+    session.send(b"\r");
+}
+
 fn enter_circuit_session(session: &mut TerminalSession, circuit_label: &str) {
     enter_circuit_picker(session);
     let steps = match circuit_label {
@@ -812,10 +867,11 @@ fn enter_circuit_session(session: &mut TerminalSession, circuit_label: &str) {
         &circuit_line,
         "Beginner",
         "Advanced",
-        "Enter start",
+        "Enter next",
     ]);
     // Advanced is highlighted by default.
     session.send(b"\r");
+    step_through_weather_and_compound(session, &circuit_line, "Advanced");
     let title = format!("130R | {circuit_label} | Time Trial | Advanced");
     session.wait_for_screen(&[
         title.as_str(),
@@ -944,7 +1000,7 @@ fn scheme_picker_applies_beginner_with_racing_line_and_advanced_hides_it() {
         "Circuit: Monza",
         "Beginner",
         "Advanced",
-        "Enter start",
+        "Enter next",
     ]);
     // Advanced is highlighted first; Up moves the choice to Beginner.
     session.wait_until("Advanced highlighted by default", |screen| {
@@ -959,6 +1015,7 @@ fn scheme_picker_applies_beginner_with_racing_line_and_advanced_hides_it() {
             .any(|line| line.trim_start().starts_with("> Beginner"))
     });
     session.send(b"\r");
+    step_through_weather_and_compound(&mut session, "Circuit: Monza", "Beginner");
 
     // Beginner session: title, racing line on the Textmode map and the HUD
     // flag, and only the WASD plus Boost key hints.
@@ -1227,9 +1284,10 @@ fn circuit_picker_starts_buddh_and_its_log_replays_headlessly() {
         "Circuit: Buddh",
         "Beginner",
         "Advanced",
-        "Enter start",
+        "Enter next",
     ]);
     session.send(b"\r");
+    step_through_weather_and_compound(&mut session, "Circuit: Buddh", "Advanced");
     session.wait_for_screen(&[
         "130R | Buddh | Time Trial | Advanced",
         "SPEED",
@@ -1322,9 +1380,10 @@ fn menu_time_trial_lists_cota_and_records_a_replayable_cota_log() {
         "Circuit: COTA",
         "Beginner",
         "Advanced",
-        "Enter start",
+        "Enter next",
     ]);
     session.send(b"\r");
+    step_through_weather_and_compound(&mut session, "Circuit: COTA", "Advanced");
     session.wait_for_screen(&[
         "130R | COTA | Time Trial | Advanced",
         "SPEED",
@@ -1491,6 +1550,8 @@ fn monza_hud_shows_2026_controls_and_mfd_adjusts_without_pausing() {
         "OVERTAKE --",
         "BATTERY 100%",
         "BIAS 60/40",
+        "TYRE Medium 0%",
+        "WEATHER Dry",
     ]);
 
     // Open the MFD and prove the session clock keeps running while it is open.
@@ -1580,6 +1641,8 @@ fn monza_hud_shows_2026_controls_and_mfd_adjusts_without_pausing() {
         "Active Aero",
         "Overtake Mode",
         "UNAVAILABLE",
+        "Compound / Tyre wear",
+        "Weather",
         "Battery",
     ]);
     session.send(b".");
@@ -1786,4 +1849,237 @@ fn menu_circuit_picker_selects_monaco_and_logs_a_replayable_monaco_track() {
         "stdout: {stdout}"
     );
     assert!(stdout.contains("history_hash: 0x"), "stdout: {stdout}");
+}
+
+#[test]
+fn setup_light_and_heavy_rain_force_compounds_and_show_wet_textmode_state() {
+    let dir = TempDir::new("wet-setup");
+    seed_profile(dir.path(), "Yash");
+    let log_path = std::env::temp_dir().join(format!("130r-wet-pty-{}.bin", std::process::id()));
+    let _ = fs::remove_file(&log_path);
+    let log_text = log_path.to_str().expect("temp path is UTF-8").to_string();
+    let config_dir = dir.path().to_str().expect("utf-8 temp config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config_dir),
+        ("COLORTERM", "truecolor"),
+        ("130R_SESSION_LOG", &log_text),
+    ]);
+
+    // Time Trial -> Monza -> Advanced -> Weather picker.
+    enter_circuit_picker(&mut session);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Select scheme",
+        "Circuit: Monza",
+        "Beginner",
+        "Advanced",
+        "Enter next",
+    ]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Time Trial - Select weather",
+        "Circuit: Monza",
+        "Scheme: Advanced",
+        "Dry",
+        "Light rain",
+        "Heavy rain",
+        "Enter next",
+    ]);
+    session.wait_until("Dry highlighted by default", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Dry"))
+    });
+
+    // Light rain: Down once, Enter starts at once with intermediates forced.
+    session.send(DOWN);
+    session.wait_for_screen(&["> Light rain"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Advanced",
+        "SPEED",
+        "WEATHER Light rain",
+        "TYRE Intermediate 0%",
+    ]);
+    session.wait_until("Light rain session frame fully drawn", |screen| {
+        screen.contains("R reset to track")
+            && !screen.contains("Enter next")
+            && !screen.contains("Select starting Compound")
+    });
+    let screen = session.parser.screen().contents();
+    assert!(
+        map_text(&screen).contains('\''),
+        "Light rain Textmode map should scatter rain marks; screen:\n{screen}"
+    );
+    let raw = session.raw_text();
+    assert!(
+        raw.contains("\x1b[38;2;58;76;102m"),
+        "Light rain should draw wet asphalt on the Textmode map"
+    );
+    assert!(
+        !screen.contains("Select starting Compound"),
+        "wet weather must not ask for a dry Compound; screen:\n{screen}"
+    );
+
+    // The MFD Info page reports Compound, Tyre wear and Weather.
+    session.send(b"o");
+    session.wait_for_screen(&["MFD - Brakes"]);
+    session.send(b"\t");
+    session.wait_for_screen(&["MFD - Differential"]);
+    session.send(b"\t");
+    session.wait_for_screen(&["MFD - Energy"]);
+    session.send(b"\t");
+    session.wait_for_screen(&[
+        "MFD - Info",
+        "Compound / Tyre wear",
+        "Intermediate 0%",
+        "Weather",
+        "Active Aero",
+    ]);
+    session.send(b"o");
+    session.wait_until("MFD closed", |screen| !screen.contains("MFD - "));
+
+    // Pause and quit back to the menu.
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+
+    // The saved input log carries the Weather preset and the forced Compound.
+    let saved = engine::InputLog::load(&log_path).expect("load the Light rain session log");
+    assert_eq!(saved.weather, engine::WeatherPreset::LightRain);
+    assert_eq!(saved.compound, engine::Compound::Intermediate);
+    let _ = fs::remove_file(&log_path);
+
+    // Heavy rain: Enter on Time Trial, Monza default, Advanced default, then
+    // Down twice to Heavy rain; Enter starts at once with wets forced.
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "> Monza"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select scheme", "Circuit: Monza", "Enter next"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select weather", "Scheme: Advanced", "Enter next"]);
+    session.send(DOWN);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Heavy rain"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Advanced",
+        "SPEED",
+        "WEATHER Heavy rain",
+        "TYRE Wet 0%",
+    ]);
+    session.wait_until("Heavy rain session frame fully drawn", |screen| {
+        screen.contains("R reset to track") && !screen.contains("Enter next")
+    });
+    let screen = session.parser.screen().contents();
+    assert!(
+        map_text(&screen).contains('/'),
+        "Heavy rain Textmode map should draw dense rain marks; screen:\n{screen}"
+    );
+    assert!(
+        map_text(&screen).contains('█'),
+        "Heavy rain Textmode map should still draw the circuit"
+    );
+
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn dry_setup_defaults_to_medium_and_player_can_pick_soft() {
+    let dir = TempDir::new("dry-setup");
+    seed_profile(dir.path(), "Yash");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    enter_circuit_picker(&mut session);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select scheme", "Circuit: Monza", "Enter next"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select weather", "Scheme: Advanced", "Dry", "Enter next"]);
+    session.wait_until("Dry highlighted by default", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Dry"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Time Trial - Select starting Compound",
+        "Circuit: Monza",
+        "Scheme: Advanced",
+        "Weather: Dry",
+        "Soft",
+        "Medium",
+        "Hard",
+        "Enter start",
+    ]);
+    session.wait_until("Medium highlighted by default", |screen| {
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with("> Medium"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Advanced",
+        "SPEED",
+        "WEATHER Dry",
+        "TYRE Medium 0%",
+    ]);
+    session.wait_until("Dry session frame fully drawn", |screen| {
+        screen.contains("R reset to track")
+            && !screen.contains("Enter start")
+            && !screen.contains("Select starting Compound")
+    });
+    let screen = session.parser.screen().contents();
+    let map = map_text(&screen);
+    assert!(
+        map.contains('█') && !map.contains('\'') && !map.contains('/'),
+        "Dry Textmode map should draw the circuit with no rain marks; screen:\n{screen}"
+    );
+
+    // Pause and quit back to the menu.
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+
+    // Second run: step back through Weather and Scheme with Esc, then pick
+    // Soft (Up from the default Medium) in the Compound picker.
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "> Monza"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select scheme", "Enter next"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select weather", "Enter next"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select starting Compound", "Weather: Dry"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Select weather", "> Dry"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Select scheme", "> Advanced"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select weather", "Enter next"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select starting Compound", "> Medium"]);
+    session.send(UP);
+    session.wait_for_screen(&["> Soft"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Advanced",
+        "SPEED",
+        "WEATHER Dry",
+        "TYRE Soft 0%",
+    ]);
+
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
 }

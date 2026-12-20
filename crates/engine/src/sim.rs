@@ -6,7 +6,9 @@
 //! [`TickAccumulator`] and only reads [`DriveSnapshot`]s.
 
 use crate::TICK_MS;
-use crate::car::{AeroMode, Car, CarParams, DiffPhase, EngineMap};
+use crate::car::{
+    AeroMode, Car, CarParams, Compound, DiffPhase, EngineMap, HIGH_WEAR_THRESHOLD, WeatherPreset,
+};
 use crate::input::{ActionState, DriverInput, InputParams, Preset, SteeringCalibration};
 use crate::log::InputLog;
 use crate::test_track::TestTrack;
@@ -22,13 +24,17 @@ pub const OFF_TRACK_GRIP: f64 = 0.45;
 /// penalty; the 5 s value is the spec's standard time penalty, prototype value).
 pub const RESET_PENALTY_MS: u64 = 5_000;
 /// Share of the track's racing-line speed profile that Beginner braking assist
-/// treats as its target speed (tuned: 0.76 of the pack profile keeps the
-/// assisted line inside the car's low-speed grip with the 0.92 lock margin,
-/// matching the scripted Monza driver's safety scale).
+/// treats as its target speed for a dry soft baseline (tuned: 0.76 of the pack
+/// profile keeps the assisted line inside the car's low-speed grip with the
+/// 0.92 lock margin, matching the scripted Monza driver's safety scale). The
+/// target is multiplied by the current tyre grip relative to that baseline, so
+/// harder Compounds, Tyre wear and wet Weather presets slow the target down.
 pub const BRAKING_ASSIST_PROFILE_SCALE: f64 = 0.76;
 /// Speed above the braking-assist target over which the automatic brake pedal
-/// rises linearly from zero to full brake, km/h (tuned game balance).
-pub const BRAKING_ASSIST_BAND_KMH: f64 = 6.0;
+/// rises linearly from zero to full brake, km/h (tuned game balance: 4 km/h
+/// keeps corner-entry overshoot inside the grip margin as tyres wear or rain
+/// falls, while still braking hard from a straight-line overshoot).
+pub const BRAKING_ASSIST_BAND_KMH: f64 = 4.0;
 /// Seconds continuously off the track before Beginner off-track recovery puts
 /// the car back on the centreline, s (tuned game balance: a short kerb clip
 /// does not trigger it, a real excursion does).
@@ -51,6 +57,12 @@ pub struct SimConfig {
     pub calibration: SteeringCalibration,
     pub substeps: u32,
     pub seed: u64,
+    /// Weather preset, fixed for the whole session.
+    pub weather: WeatherPreset,
+    /// Chosen starting Compound. Wet Weather presets force intermediates or
+    /// wets, so the Compound fitted at the start is
+    /// `weather.starting_compound(compound)`.
+    pub compound: Compound,
 }
 
 impl Default for SimConfig {
@@ -60,6 +72,8 @@ impl Default for SimConfig {
             calibration: SteeringCalibration::X,
             substeps: DEFAULT_SUBSTEPS,
             seed: 130,
+            weather: WeatherPreset::Dry,
+            compound: Compound::Medium,
         }
     }
 }
@@ -92,6 +106,14 @@ pub struct DriveSnapshot {
     pub d: f64,
     pub off_track: bool,
     pub aero_mode: AeroMode,
+    /// Weather preset fixed for the session.
+    pub weather: WeatherPreset,
+    /// Fitted Compound (forced by the Weather preset when it is wet).
+    pub compound: Compound,
+    /// Tyre wear fraction, 0.0 fresh to 1.0 fully worn.
+    pub tyre_wear: f64,
+    /// True once Tyre wear reaches the high-wear threshold.
+    pub high_wear_warning: bool,
     pub battery_pct: f64,
     pub battery_j: f64,
     pub battery_capacity_j: f64,
@@ -162,8 +184,13 @@ impl DriveSim<TestTrack> {
 
 impl<T: TrackModel> DriveSim<T> {
     /// Starts a drive session on any track model, car at rest on `s = 0`.
-    pub fn new_on(config: SimConfig, track: T) -> Self {
+    /// The Weather preset is fixed for the session and forces the starting
+    /// Compound in Light rain (intermediates) and Heavy rain (wets).
+    pub fn new_on(mut config: SimConfig, track: T) -> Self {
+        config.compound = config.weather.starting_compound(config.compound);
         let mut car = Car::new(CarParams::spec_2026());
+        car.set_weather(config.weather);
+        car.fit_compound(config.compound);
         let (x, y, yaw) = track.centerline(0.0);
         car.place_at_speed(x, y, yaw, 0.0, 1);
         let track_point = track.project(x, y);
@@ -412,6 +439,10 @@ impl<T: TrackModel> DriveSim<T> {
             d: self.track_point.d,
             off_track: self.off_track,
             aero_mode: s.aero_mode,
+            weather: self.car.weather,
+            compound: self.car.compound,
+            tyre_wear: self.car.tyre_wear,
+            high_wear_warning: self.car.tyre_wear >= HIGH_WEAR_THRESHOLD,
             battery_pct: 100.0 * s.battery_j / battery_capacity_j,
             battery_j: s.battery_j,
             battery_capacity_j,
@@ -512,18 +543,24 @@ impl<T: TrackModel> DriveSim<T> {
         fnv.write_u64(self.best_lap_ms.unwrap_or(u64::MAX));
         fnv.write_u64(self.penalty_ms);
         fnv.write_u64(u64::from(self.resets));
+        fnv.write_f64(self.car.tyre_wear);
+        fnv.write_u64(u64::from(self.car.compound.as_u8()));
+        fnv.write_u64(u64::from(self.car.weather.as_u8()));
         fnv.finish()
     }
 }
 
 /// Automatic brake pedal for braking assist: zero at or below the scaled
 /// racing-line profile speed, rising linearly to full brake over
-/// `BRAKING_ASSIST_BAND_KMH`.
+/// `BRAKING_ASSIST_BAND_KMH`. The profile target is multiplied by the current
+/// tyre grip (Compound, Weather preset and Tyre wear), so the assisted line
+/// stays inside the grip as tyres wear or rain falls.
 fn braking_assist_pedal(car: &Car, profile_kmh: Option<f64>) -> f64 {
     let Some(profile_kmh) = profile_kmh else {
         return 0.0;
     };
-    let target_kmh = profile_kmh * BRAKING_ASSIST_PROFILE_SCALE;
+    let grip_factor = (car.params.grip_scale * car.tyre_grip_scale()).max(0.0);
+    let target_kmh = profile_kmh * BRAKING_ASSIST_PROFILE_SCALE * grip_factor;
     ((car.speed_kmh() - target_kmh) / BRAKING_ASSIST_BAND_KMH).clamp(0.0, 1.0)
 }
 
@@ -561,6 +598,8 @@ pub fn replay_log(log: &InputLog) -> ReplayResult {
         calibration: log.calibration,
         substeps: log.substeps,
         seed: log.seed,
+        weather: log.weather,
+        compound: log.compound,
     });
     for action in &log.actions {
         sim.tick(*action);

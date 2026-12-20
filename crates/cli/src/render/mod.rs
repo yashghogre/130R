@@ -17,6 +17,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use engine::car::WeatherPreset;
 use wgpu::util::DeviceExt;
 
 use crate::render::camera::CameraPose;
@@ -61,6 +62,46 @@ impl Default for Instance {
             accent: [0.9, 0.8, 0.2, 1.0],
             marker: [1.0, 0.9, 0.1, 1.0],
         }
+    }
+}
+
+/// Atmosphere and lighting for one Weather preset in the 3D view. `wetness`
+/// (0 dry, 1 heavy rain) darkens surfaces and draws rain streaks in the shader.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneLook {
+    pub fog_colour: [f32; 3],
+    pub fog_density: f32,
+    pub wetness: f32,
+    pub ambient: f32,
+    pub sun_intensity: f32,
+}
+
+/// Look for a Weather preset: Dry keeps blue skies and full sun, Light rain
+/// adds lighter rain streaks and a grey-blue haze, Heavy rain is the darkest
+/// and wettest scene (the gallery's wet numbers).
+pub fn weather_look(weather: WeatherPreset) -> SceneLook {
+    match weather {
+        WeatherPreset::Dry => SceneLook {
+            fog_colour: [0.58, 0.72, 0.90],
+            fog_density: 0.00085,
+            wetness: 0.0,
+            ambient: 0.92,
+            sun_intensity: 1.22,
+        },
+        WeatherPreset::LightRain => SceneLook {
+            fog_colour: [0.51, 0.61, 0.73],
+            fog_density: 0.00145,
+            wetness: 0.55,
+            ambient: 0.99,
+            sun_intensity: 0.86,
+        },
+        WeatherPreset::HeavyRain => SceneLook {
+            fog_colour: [0.46, 0.52, 0.58],
+            fog_density: 0.0022,
+            wetness: 1.0,
+            ambient: 1.05,
+            sun_intensity: 0.55,
+        },
     }
 }
 

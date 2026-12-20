@@ -5,7 +5,10 @@
 
 use std::path::Path;
 
-use engine::car::{AeroMode, GEAR_RATIOS, REV_LIMIT_RPM, SPEC_WHEELBASE_M, WHEEL_RL, WHEEL_RR};
+use engine::car::{
+    AeroMode, Compound, GEAR_RATIOS, REV_LIMIT_RPM, SPEC_WHEELBASE_M, WHEEL_RL, WHEEL_RR,
+    WeatherPreset,
+};
 use engine::input::{Action, ActionState, Bindings, Key, Layout};
 use engine::session::{Session, SessionSnapshot};
 use engine::sim::{DriveSim, SimConfig};
@@ -32,6 +35,8 @@ fn sim_config(preset: Preset) -> SimConfig {
         calibration: SteeringCalibration::X,
         substeps: 4,
         seed: SEED,
+        weather: WeatherPreset::Dry,
+        compound: Compound::Soft,
     }
 }
 

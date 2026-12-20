@@ -6,6 +6,7 @@ use std::env;
 use std::f64::consts::PI;
 use std::fmt::Write as _;
 
+use engine::car::WeatherPreset;
 use engine::session::Pose;
 use engine::track::TrackGeometry;
 
@@ -102,6 +103,20 @@ pub const INK_ROAD: Ink = Ink {
     g: 120,
     b: 135,
     c256: 244,
+};
+/// Wet asphalt in Light rain and Heavy rain: darker and bluer than dry tarmac.
+pub const INK_ROAD_WET: Ink = Ink {
+    r: 58,
+    g: 76,
+    b: 102,
+    c256: 60,
+};
+/// Rain marks scattered over the Textmode map in wet Weather presets.
+pub const INK_RAIN: Ink = Ink {
+    r: 140,
+    g: 178,
+    b: 220,
+    c256: 110,
 };
 /// Tunnel spans are drawn in a cooler blue-grey so they stand out on the map.
 pub const INK_TUNNEL: Ink = Ink {
@@ -308,7 +323,14 @@ impl TrackMap {
     /// Builds the map layer for terminal rows `row_offset..screen_rows - 1`
     /// (the last row is reserved for the hint line). `racing_line` draws the
     /// Beginner racing line over the road in braking/coast/throttle colours.
-    pub fn new(track: &TrackGeometry, cols: usize, screen_rows: usize, racing_line: bool) -> Self {
+    /// Wet Weather presets draw darker wet asphalt and rain marks.
+    pub fn new(
+        track: &TrackGeometry,
+        cols: usize,
+        screen_rows: usize,
+        racing_line: bool,
+        weather: WeatherPreset,
+    ) -> Self {
         let row_offset = 5usize.min(screen_rows.saturating_sub(1));
         let map_rows = screen_rows.saturating_sub(row_offset + 1).max(1);
         let frames = track.samples().frames();
@@ -354,10 +376,15 @@ impl TrackMap {
         };
 
         // Road ribbon: centreline polyline, closing the loop.
+        let road_ink = if weather.is_wet() {
+            INK_ROAD_WET
+        } else {
+            INK_ROAD
+        };
         for index in 0..frames.len() {
             let a = frames[index];
             let b = frames[(index + 1) % frames.len()];
-            map.line(a.x, a.z, b.x, b.z, INK_ROAD);
+            map.line(a.x, a.z, b.x, b.z, road_ink);
         }
 
         // Tunnel spans recoloured so features such as the Monaco tunnel read.
@@ -392,7 +419,31 @@ impl TrackMap {
             let (col, row) = map.cell_of(frame.x, frame.z);
             map.put_base(col, row, '╬', INK_WARN, true);
         }
+        map.sprinkle_rain(weather);
         map
+    }
+
+    /// Scatters rain marks over empty map cells in wet Weather presets: sparse
+    /// `'` in Light rain, denser `/` in Heavy rain. Deterministic per cell, so
+    /// the map redraws identically every frame.
+    fn sprinkle_rain(&mut self, weather: WeatherPreset) {
+        let (glyph, period) = match weather {
+            WeatherPreset::Dry => return,
+            WeatherPreset::LightRain => ('\'', 13usize),
+            WeatherPreset::HeavyRain => ('/', 6usize),
+        };
+        for row in 0..self.map_rows {
+            for col in 0..self.cols {
+                let index = row * self.cols + col;
+                if self.base[index].ch == ' ' && (col * 37 + row * 61 + 11) % period == 0 {
+                    self.base[index] = Cell {
+                        ch: glyph,
+                        ink: INK_RAIN,
+                        bold: false,
+                    };
+                }
+            }
+        }
     }
 
     fn uv(&self, x: f64, z: f64) -> (f64, f64) {
