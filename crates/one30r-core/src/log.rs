@@ -1,8 +1,8 @@
 //! Canonical per-tick input log: the record a Ghost or replay reuses.
 //!
-//! Prototype format: a fixed header plus two bytes per tick (one `ActionState`
-//! bitmask). Production will compress it (see spec: binary zlib-compressed
-//! replay logs); the replay semantics stay the same.
+//! Format `130RLOG2`: a fixed header (preset, steering calibration, substeps,
+//! seed, track id) plus two bytes per tick (one `ActionState` bitmask). The
+//! spec's compressed binary form arrives later; the replay semantics stay.
 
 use std::fmt;
 use std::fs;
@@ -11,9 +11,41 @@ use std::path::Path;
 
 use crate::input::{ActionState, Preset, SteeringCalibration};
 
-const MAGIC: &[u8; 8] = b"130RLOG1";
-const HEADER_LEN: usize = 8 + 1 + 1 + 4 + 8 + 4;
+const MAGIC: &[u8; 8] = b"130RLOG2";
+const HEADER_LEN: usize = 8 + 1 + 1 + 4 + 8 + 1 + 4;
 const MAX_SUBSTEPS: u32 = 64;
+
+/// Circuit a log was recorded on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrackId {
+    #[default]
+    TestTrack,
+    Monza,
+}
+
+impl TrackId {
+    pub fn label(self) -> &'static str {
+        match self {
+            TrackId::TestTrack => "test track",
+            TrackId::Monza => "monza",
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            TrackId::TestTrack => 0,
+            TrackId::Monza => 1,
+        }
+    }
+
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(TrackId::TestTrack),
+            1 => Some(TrackId::Monza),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputLog {
@@ -21,6 +53,7 @@ pub struct InputLog {
     pub calibration: SteeringCalibration,
     pub substeps: u32,
     pub seed: u64,
+    pub track: TrackId,
     pub actions: Vec<ActionState>,
 }
 
@@ -31,6 +64,7 @@ pub enum LogError {
     BadPreset(u8),
     BadCalibration(u8),
     BadSubsteps(u32),
+    BadTrack(u8),
     LengthMismatch { declared: u32, actual: usize },
     Io(String),
 }
@@ -43,6 +77,7 @@ impl fmt::Display for LogError {
             LogError::BadPreset(v) => write!(f, "unknown preset id {v}"),
             LogError::BadCalibration(v) => write!(f, "unknown steering calibration id {v}"),
             LogError::BadSubsteps(v) => write!(f, "invalid substep count {v}"),
+            LogError::BadTrack(v) => write!(f, "unknown track id {v}"),
             LogError::LengthMismatch { declared, actual } => {
                 write!(f, "log declares {declared} ticks but holds {actual}")
             }
@@ -65,6 +100,7 @@ impl InputLog {
         bytes.push(self.calibration.as_u8());
         bytes.extend_from_slice(&self.substeps.to_le_bytes());
         bytes.extend_from_slice(&self.seed.to_le_bytes());
+        bytes.push(self.track.as_u8());
         let len = u32::try_from(self.actions.len()).unwrap_or(u32::MAX);
         bytes.extend_from_slice(&len.to_le_bytes());
         for action in &self.actions {
@@ -94,7 +130,8 @@ impl InputLog {
         let seed = u64::from_le_bytes([
             bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21],
         ]);
-        let declared = u32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+        let track = TrackId::from_u8(bytes[22]).ok_or(LogError::BadTrack(bytes[22]))?;
+        let declared = u32::from_le_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
         let body = &bytes[HEADER_LEN..];
         if !body.len().is_multiple_of(2) {
             return Err(LogError::Truncated);
@@ -113,6 +150,7 @@ impl InputLog {
             calibration,
             substeps,
             seed,
+            track,
             actions,
         })
     }

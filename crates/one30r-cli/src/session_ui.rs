@@ -1,0 +1,808 @@
+//! Textmode session view: the main-menu Time Trial session on Monza with the
+//! fixed 500 Hz simulation behind an accumulator, interpolated rendering, HUD,
+//! pause and quit confirmation.
+
+use std::env;
+use std::fmt::Write as _;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::terminal;
+use one30r_core::input::{Action, ActionState, Bindings, Key, Layout, Preset, SteeringCalibration};
+use one30r_core::log::{InputLog, TrackId};
+use one30r_core::session::{Session, SessionConfig, SessionSnapshot, interpolate_pose};
+use one30r_core::sim::{DEFAULT_SUBSTEPS, TickAccumulator};
+use one30r_core::track::{TrackGeometry, TrackPack};
+
+use crate::keyboard::{HeldKeys, KeyboardEnhancement};
+use crate::textmode::{
+    ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DIM, INK_GOOD, INK_LABEL, INK_PURPLE, INK_VALUE,
+    INK_WARN, Ink, TrackMap,
+};
+
+/// Session seed stored in the input log; no random draw exists yet.
+const SEED: u64 = 130;
+/// Target render cadence, frames per second.
+const RENDER_FPS: u64 = 60;
+/// Longest frame delta fed to the accumulator, ms (avoids a spiral after a stall).
+const MAX_FRAME_GAP_MS: u64 = 100;
+/// Control layout used for key lookup until the scheme pick arrives.
+const LAYOUT: Layout = Layout::Advanced;
+
+/// How the session view exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOutcome {
+    /// Quit to the main menu.
+    QuitToMenu,
+    /// Quit the whole game (Ctrl-C).
+    QuitApp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PauseState {
+    Running,
+    Paused,
+    ConfirmQuit,
+}
+
+/// Finds the shipped Monza track pack: `130R_TRACK_PATH` when set, then common
+/// working-directory and executable-relative locations in the source tree.
+fn monza_path() -> Result<PathBuf, String> {
+    if let Some(path) = env::var_os("130R_TRACK_PATH") {
+        return Ok(PathBuf::from(path));
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = env::current_dir() {
+        candidates.push(cwd.join("data/tracks/monza.json"));
+        candidates.push(cwd.join("../../data/tracks/monza.json"));
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("../../data/tracks/monza.json"));
+        candidates.push(dir.join("data/tracks/monza.json"));
+    }
+    candidates.push(PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../data/tracks/monza.json"
+    )));
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return Ok(candidate.clone());
+        }
+    }
+    Err(
+        "could not find data/tracks/monza.json; run from the repository or set 130R_TRACK_PATH"
+            .to_string(),
+    )
+}
+
+pub fn load_monza() -> Result<TrackGeometry, String> {
+    let path = monza_path()?;
+    let pack = TrackPack::load(&path).map_err(|err| err.to_string())?;
+    Ok(TrackGeometry::new(pack))
+}
+
+fn key_label(bindings: &Bindings, action: Action) -> String {
+    bindings
+        .get(LAYOUT, action)
+        .map(|key| key.label())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn action_for_key(bindings: &Bindings, key: Key) -> Option<Action> {
+    bindings
+        .map(LAYOUT)
+        .iter()
+        .find_map(|(action, bound)| (*bound == key).then_some(*action))
+}
+
+fn hold_bit(action: Action) -> Option<u16> {
+    match action {
+        Action::Throttle => Some(ActionState::THROTTLE),
+        Action::Brake => Some(ActionState::BRAKE),
+        Action::SteerLeft => Some(ActionState::STEER_LEFT),
+        Action::SteerRight => Some(ActionState::STEER_RIGHT),
+        Action::HalfThrottle => Some(ActionState::HALF_THROTTLE),
+        Action::HalfBrake => Some(ActionState::HALF_BRAKE),
+        Action::Boost => Some(ActionState::BOOST),
+        _ => None,
+    }
+}
+
+fn edge_bit(action: Action) -> Option<u16> {
+    match action {
+        Action::GearUp => Some(ActionState::SHIFT_UP),
+        Action::GearDown => Some(ActionState::SHIFT_DOWN),
+        Action::ActiveAero => Some(ActionState::AERO_TOGGLE),
+        Action::BrakeBiasRearward => Some(ActionState::BIAS_REARWARD),
+        Action::BrakeBiasForward => Some(ActionState::BIAS_FORWARD),
+        Action::ResetToTrack => Some(ActionState::RESET),
+        _ => None,
+    }
+}
+
+/// Runs the interactive Monza Time Trial session until the player confirms
+/// quitting to the menu or presses Ctrl-C.
+pub fn run(bindings: &Bindings) -> Result<SessionOutcome, String> {
+    let track = load_monza()?;
+    let config = SessionConfig {
+        preset: Preset::Advanced,
+        calibration: SteeringCalibration::X,
+        substeps: DEFAULT_SUBSTEPS,
+        seed: SEED,
+    };
+    let session = Session::new(track.clone(), config);
+    let keyboard = KeyboardEnhancement::enable();
+    let outcome = run_loop(&track, session, config, bindings);
+    drop(keyboard);
+    let (outcome, log) = outcome?;
+    if let Some(path) = env::var_os("130R_SESSION_LOG") {
+        let path = PathBuf::from(path);
+        log.save(&path)
+            .map_err(|err| format!("could not save session log {}: {err}", path.display()))?;
+    }
+    Ok(outcome)
+}
+
+type LoopExit = Result<(SessionOutcome, InputLog), String>;
+
+fn run_loop(
+    track: &TrackGeometry,
+    mut session: Session,
+    config: SessionConfig,
+    bindings: &Bindings,
+) -> LoopExit {
+    let (cols, rows) = terminal::size().unwrap_or((120, 30));
+    let mut view = View::new(track, cols as usize, rows as usize, bindings);
+    let mut state = PauseState::Running;
+    let mut held = HeldKeys::new();
+    let mut pending = ActionState::default();
+    let mut actions_log: Vec<ActionState> = Vec::with_capacity(120_000);
+    let mut accumulator = TickAccumulator::new();
+    let frame_budget = Duration::from_nanos(1_000_000_000 / RENDER_FPS);
+    let max_gap_ns = MAX_FRAME_GAP_MS * 1_000_000;
+    let mut last_frame = Instant::now();
+    let mut prev = session.snapshot();
+    let mut current = prev;
+
+    let outcome = loop {
+        let frame_start = Instant::now();
+        let mut quit: Option<SessionOutcome> = None;
+        while event::poll(Duration::ZERO).map_err(|err| format!("terminal error: {err}"))? {
+            match event::read().map_err(|err| format!("terminal error: {err}"))? {
+                Event::Key(key) => {
+                    if key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        quit = Some(SessionOutcome::QuitApp);
+                        break;
+                    }
+                    if let Some(result) =
+                        handle_key(&key, &mut state, bindings, &mut held, &mut pending)
+                    {
+                        quit = Some(result);
+                        break;
+                    }
+                }
+                Event::Resize(new_cols, new_rows) if new_cols > 0 && new_rows > 0 => {
+                    view.resize(track, new_cols as usize, new_rows as usize);
+                }
+                _ => {}
+            }
+        }
+        if let Some(result) = quit {
+            break result;
+        }
+
+        if state == PauseState::Running {
+            let now = Instant::now();
+            let elapsed_ns = now
+                .saturating_duration_since(last_frame)
+                .as_nanos()
+                .min(u128::from(max_gap_ns)) as u64;
+            last_frame = now;
+            let due = accumulator.frame(elapsed_ns);
+            for _ in 0..due {
+                let actions = held.apply(Instant::now(), pending);
+                pending = ActionState::default();
+                session.tick(actions);
+                actions_log.push(actions);
+            }
+            if due > 0 {
+                prev = current;
+                current = session.snapshot();
+            }
+        } else {
+            last_frame = Instant::now();
+        }
+
+        let alpha = if state == PauseState::Running {
+            accumulator.alpha()
+        } else {
+            0.0
+        };
+        view.render(&prev, &current, alpha, state)
+            .map_err(|err| format!("terminal error: {err}"))?;
+
+        let spent = frame_start.elapsed();
+        if spent < frame_budget {
+            thread::sleep(frame_budget - spent);
+        }
+    };
+
+    let log = InputLog {
+        preset: config.preset,
+        calibration: config.calibration,
+        substeps: config.substeps,
+        seed: config.seed,
+        track: TrackId::Monza,
+        actions: actions_log,
+    };
+    Ok((outcome, log))
+}
+
+/// Updates held keys, edge pulses and pause state; returns an outcome when the
+/// player confirmed quitting the session.
+fn handle_key(
+    key: &KeyEvent,
+    state: &mut PauseState,
+    bindings: &Bindings,
+    held: &mut HeldKeys,
+    pending: &mut ActionState,
+) -> Option<SessionOutcome> {
+    let core_key = crate::key_from_event(key);
+    let action = core_key.and_then(|key| action_for_key(bindings, key));
+    let pressed = key.kind == KeyEventKind::Press;
+    match *state {
+        PauseState::ConfirmQuit => match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') if pressed => {
+                return Some(SessionOutcome::QuitToMenu);
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') if pressed => *state = PauseState::Paused,
+            _ if action == Some(Action::Pause) && pressed => *state = PauseState::Paused,
+            _ => {}
+        },
+        PauseState::Paused => {
+            if action == Some(Action::Pause) && pressed {
+                *state = PauseState::Running;
+                held.clear();
+                *pending = ActionState::default();
+            } else if matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')) && pressed {
+                *state = PauseState::ConfirmQuit;
+            }
+        }
+        PauseState::Running => {
+            if action == Some(Action::Pause) && pressed {
+                *state = PauseState::Paused;
+                held.clear();
+                *pending = ActionState::default();
+                return None;
+            }
+            let action = action?;
+            if let Some(bit) = hold_bit(action) {
+                if key.kind == KeyEventKind::Release {
+                    held.release(bit);
+                } else {
+                    held.press(bit, Instant::now());
+                }
+            } else if let Some(bit) = edge_bit(action)
+                && pressed
+            {
+                *pending = pending.with(bit, true);
+            }
+        }
+    }
+    None
+}
+
+struct View {
+    grid: Grid,
+    map: TrackMap,
+    colour: ColourMode,
+    output: String,
+    scratch: String,
+    hints: String,
+    pause_lines: [String; 4],
+    confirm_lines: [String; 4],
+}
+
+impl View {
+    fn new(track: &TrackGeometry, cols: usize, rows: usize, bindings: &Bindings) -> Self {
+        let mut hints = String::new();
+        let _ = write!(
+            hints,
+            " {} pause   {} reset to track   {}/{} half pedals   {}/{} shift   {} Active Aero   {} Boost   {}/{} brake bias",
+            key_label(bindings, Action::Pause),
+            key_label(bindings, Action::ResetToTrack),
+            key_label(bindings, Action::HalfThrottle),
+            key_label(bindings, Action::HalfBrake),
+            key_label(bindings, Action::GearDown),
+            key_label(bindings, Action::GearUp),
+            key_label(bindings, Action::ActiveAero),
+            key_label(bindings, Action::Boost),
+            key_label(bindings, Action::BrakeBiasRearward),
+            key_label(bindings, Action::BrakeBiasForward),
+        );
+        let pause_key = key_label(bindings, Action::Pause);
+        Self {
+            grid: Grid::new(cols.max(1), rows.max(1)),
+            map: TrackMap::new(track, cols.max(1), rows.max(1)),
+            colour: ColourMode::detect(),
+            output: String::with_capacity(cols.max(1) * rows.max(1) * 8),
+            scratch: String::with_capacity(128),
+            hints,
+            pause_lines: [
+                "Session clock frozen.".to_string(),
+                String::new(),
+                format!("{pause_key}  Resume"),
+                "Q    Quit session".to_string(),
+            ],
+            confirm_lines: [
+                "Your lap times will be lost.".to_string(),
+                String::new(),
+                "Y    Quit to main menu".to_string(),
+                "N    Keep driving".to_string(),
+            ],
+        }
+    }
+
+    fn resize(&mut self, track: &TrackGeometry, cols: usize, rows: usize) {
+        self.grid.resize(cols.max(1), rows.max(1));
+        self.map = TrackMap::new(track, cols.max(1), rows.max(1));
+    }
+
+    fn render(
+        &mut self,
+        prev: &SessionSnapshot,
+        current: &SessionSnapshot,
+        alpha: f64,
+        state: PauseState,
+    ) -> io::Result<()> {
+        self.grid.clear();
+        self.map.blit(&mut self.grid);
+        let pose = interpolate_pose(prev, current, alpha);
+        self.map.draw_car(&mut self.grid, &pose);
+        self.draw_hud(current);
+        let footer = self.grid.rows().saturating_sub(1);
+        self.grid.put_str(1, footer, &self.hints, INK_DIM, false);
+        match state {
+            PauseState::Running => {}
+            PauseState::Paused => {
+                draw_panel(&mut self.grid, " PAUSED ", &self.pause_lines);
+            }
+            PauseState::ConfirmQuit => {
+                draw_panel(&mut self.grid, " Quit session? ", &self.confirm_lines);
+            }
+        }
+        self.grid.render(self.colour, &mut self.output);
+        let mut out = io::stdout().lock();
+        out.write_all(self.output.as_bytes())?;
+        out.flush()
+    }
+
+    fn draw_hud(&mut self, s: &SessionSnapshot) {
+        let grid = &mut self.grid;
+        let scratch = &mut self.scratch;
+
+        grid.put_str(
+            1,
+            0,
+            "130R | Monza | Time Trial | Advanced",
+            INK_ACCENT,
+            true,
+        );
+
+        // Row 1: speed, gear, RPM, pedals, aero and Boost.
+        let mut col = put_fmt(grid, scratch, 1, 1, INK_LABEL, false, format_args!("SPEED"));
+        let speed_ink = if s.off_track { INK_WARN } else { INK_VALUE };
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            1,
+            speed_ink,
+            true,
+            format_args!("{:>3.0} km/h", s.speed_kmh),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            1,
+            INK_LABEL,
+            false,
+            format_args!("GEAR"),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            1,
+            INK_ACCENT,
+            true,
+            format_args!("{:>2}", gear_label(s.gear)),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            1,
+            INK_LABEL,
+            false,
+            format_args!("RPM"),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            1,
+            INK_VALUE,
+            false,
+            format_args!("{:>5.0}", s.rpm),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            1,
+            INK_LABEL,
+            false,
+            format_args!("THR"),
+        );
+        col = draw_bar(grid, col + 1, 1, s.throttle, 8, INK_GOOD);
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            1,
+            INK_LABEL,
+            false,
+            format_args!("BRK"),
+        );
+        col = draw_bar(grid, col + 1, 1, s.brake, 6, INK_BAD);
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            1,
+            INK_LABEL,
+            false,
+            format_args!("AERO"),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            1,
+            INK_VALUE,
+            false,
+            format_args!("{}", aero_label(s)),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            1,
+            INK_LABEL,
+            false,
+            format_args!("BOOST"),
+        );
+        let _ = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            1,
+            if s.boost_active { INK_ACCENT } else { INK_DIM },
+            s.boost_active,
+            format_args!("{}", if s.boost_active { "ON" } else { "off" }),
+        );
+
+        // Row 2: lap number, current/last/best lap, battery and brake bias.
+        let mut col = put_fmt(grid, scratch, 1, 2, INK_LABEL, false, format_args!("LAP"));
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            2,
+            INK_VALUE,
+            true,
+            format_args!("{}", s.lap),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("CURRENT"),
+        );
+        scratch.clear();
+        write_lap_ms(scratch, Some(s.current_lap_ms));
+        col = grid.put_str(col + 1, 2, scratch, INK_VALUE, true);
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("LAST"),
+        );
+        scratch.clear();
+        write_lap_ms(scratch, s.last_lap_ms);
+        col = grid.put_str(col + 1, 2, scratch, INK_VALUE, true);
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("BEST"),
+        );
+        scratch.clear();
+        write_lap_ms(scratch, s.best_lap_ms);
+        let best_ink = if s.best_lap_ms.is_some() {
+            INK_PURPLE
+        } else {
+            INK_DIM
+        };
+        col = grid.put_str(col + 1, 2, scratch, best_ink, true);
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 4,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("BATTERY"),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            2,
+            INK_VALUE,
+            false,
+            format_args!("{:>3.0}%", s.battery_pct),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            2,
+            INK_LABEL,
+            false,
+            format_args!("BIAS"),
+        );
+        let _ = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            2,
+            INK_VALUE,
+            false,
+            format_args!(
+                "{:>2.0}/{:>2.0}",
+                s.brake_bias * 100.0,
+                (1.0 - s.brake_bias) * 100.0
+            ),
+        );
+
+        // Row 3: sector times, live delta and the sector in progress.
+        let mut col = 1;
+        for k in 0..3 {
+            col = put_fmt(
+                grid,
+                scratch,
+                col,
+                3,
+                INK_LABEL,
+                false,
+                format_args!("S{}", k + 1),
+            );
+            scratch.clear();
+            write_sector_ms(scratch, s.sector_times[k]);
+            let ink = match s.sector_times[k] {
+                Some(time) if s.best_sector_times[k] == Some(time) => INK_PURPLE,
+                Some(_) => INK_VALUE,
+                None => INK_DIM,
+            };
+            col = grid.put_str(col + 1, 3, scratch, ink, true) + 3;
+        }
+        col = put_fmt(
+            grid,
+            scratch,
+            col,
+            3,
+            INK_LABEL,
+            false,
+            format_args!("DELTA"),
+        );
+        scratch.clear();
+        let delta_ink = match s.delta_ms {
+            Some(delta) => {
+                let _ = write!(scratch, "{:+.3}", delta / 1000.0);
+                if delta <= 0.0 { INK_GOOD } else { INK_BAD }
+            }
+            None => {
+                scratch.push_str("--.---");
+                INK_DIM
+            }
+        };
+        col = grid.put_str(col + 1, 3, scratch, delta_ink, true);
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 4,
+            3,
+            INK_LABEL,
+            false,
+            format_args!("SECTOR"),
+        );
+        let _ = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            3,
+            INK_VALUE,
+            true,
+            format_args!("{}/3", s.current_sector),
+        );
+
+        // Row 4: grip and off-track flags.
+        let mut col = put_fmt(grid, scratch, 1, 4, INK_LABEL, false, format_args!("FLAGS"));
+        let mut any = false;
+        if s.off_track {
+            col = grid.put_str(col + 1, 4, " OFF TRACK ", INK_BAD, true);
+            any = true;
+        }
+        if s.wheelspin {
+            col = grid.put_str(col + 1, 4, " WHEELSPIN ", INK_WARN, true);
+            any = true;
+        }
+        if s.front_lock {
+            col = grid.put_str(col + 1, 4, " FRONT LOCK ", INK_WARN, true);
+            any = true;
+        }
+        if s.rear_lock {
+            col = grid.put_str(col + 1, 4, " REAR LOCK ", INK_WARN, true);
+            any = true;
+        }
+        if s.resets > 0 {
+            col = put_fmt(
+                grid,
+                scratch,
+                col + 1,
+                4,
+                INK_WARN,
+                true,
+                format_args!("RESETS {}", s.resets),
+            );
+            any = true;
+        }
+        if !any {
+            let _ = grid.put_str(col + 1, 4, " OK", INK_GOOD, true);
+        }
+    }
+}
+
+fn gear_label(gear: i8) -> &'static str {
+    match gear {
+        -1 => "R",
+        0 => "N",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        _ => "?",
+    }
+}
+
+fn aero_label(s: &SessionSnapshot) -> &'static str {
+    if s.aero_mode == one30r_core::AeroMode::Straight {
+        "Straight"
+    } else {
+        "Corner"
+    }
+}
+
+fn write_lap_ms(out: &mut String, ms: Option<u64>) {
+    match ms {
+        Some(ms) => {
+            let _ = write!(
+                out,
+                "{}:{:02}.{:03}",
+                ms / 60_000,
+                (ms / 1_000) % 60,
+                ms % 1_000
+            );
+        }
+        None => out.push_str("-:--.---"),
+    }
+}
+
+fn write_sector_ms(out: &mut String, ms: Option<u64>) {
+    match ms {
+        Some(ms) => {
+            let _ = write!(out, "{}.{:03}", ms / 1_000, ms % 1_000);
+        }
+        None => out.push_str("--.---"),
+    }
+}
+
+fn put_fmt(
+    grid: &mut Grid,
+    scratch: &mut String,
+    col: usize,
+    row: usize,
+    ink: Ink,
+    bold: bool,
+    args: std::fmt::Arguments<'_>,
+) -> usize {
+    scratch.clear();
+    let _ = scratch.write_fmt(args);
+    grid.put_str(col, row, scratch, ink, bold)
+}
+
+fn draw_bar(grid: &mut Grid, col: usize, row: usize, value: f64, width: usize, ink: Ink) -> usize {
+    let filled = (value.clamp(0.0, 1.0) * width as f64).round() as usize;
+    for i in 0..width {
+        if i < filled {
+            grid.put(col + i, row, '█', ink, false);
+        } else {
+            grid.put(col + i, row, '░', INK_DIM, false);
+        }
+    }
+    col + width
+}
+
+fn draw_panel(grid: &mut Grid, title: &str, lines: &[String]) {
+    let text_width = lines
+        .iter()
+        .map(|line| line.chars().count())
+        .chain(std::iter::once(title.chars().count()))
+        .max()
+        .unwrap_or(0);
+    let width = text_width + 4;
+    let height = lines.len() + 2;
+    let row_offset = 5usize.min(grid.rows().saturating_sub(1));
+    let area_rows = grid.rows().saturating_sub(row_offset + 1).max(1);
+    let top = row_offset + area_rows.saturating_sub(height) / 2;
+    let left = grid.cols().saturating_sub(width) / 2;
+    for r in 0..height {
+        for c in 0..width {
+            let border = r == 0 || r == height - 1 || c == 0 || c == width - 1;
+            let ch = if r == 0 && c == 0 {
+                '┌'
+            } else if r == 0 && c == width - 1 {
+                '┐'
+            } else if r == height - 1 && c == 0 {
+                '└'
+            } else if r == height - 1 && c == width - 1 {
+                '┘'
+            } else if r == 0 || r == height - 1 {
+                '─'
+            } else if c == 0 || c == width - 1 {
+                '│'
+            } else {
+                ' '
+            };
+            let ink = if border { INK_ACCENT } else { INK_VALUE };
+            grid.put(left + c, top + r, ch, ink, border);
+        }
+    }
+    grid.put_str(left + 2, top, title, INK_ACCENT, true);
+    for (index, line) in lines.iter().enumerate() {
+        grid.put_str(left + 2, top + 1 + index, line, INK_VALUE, false);
+    }
+}

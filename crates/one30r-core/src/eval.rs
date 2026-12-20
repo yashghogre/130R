@@ -11,7 +11,7 @@ use crate::car;
 use crate::car::{AeroMode, Car, CarParams};
 use crate::input;
 use crate::input::{ActionState, DriverInput, InputParams, Preset, SteeringCalibration};
-use crate::log::InputLog;
+use crate::log::{InputLog, TrackId};
 use crate::sim::{DEFAULT_SUBSTEPS, DriveSim, ReplayResult, SimConfig, TickAccumulator};
 use crate::test_track::TestTrack;
 
@@ -234,6 +234,7 @@ pub fn record_scripted_run(
         calibration,
         substeps,
         seed: EVIDENCE_SEED,
+        track: TrackId::TestTrack,
         actions: actions_log,
     };
     ScriptedRun {

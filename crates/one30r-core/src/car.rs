@@ -205,10 +205,6 @@ const REVERSE_ENGAGE_BRAKE: f64 = 0.5;
 const REVERSE_ENGAGE_MAX_SPEED_MS: f64 = 0.5;
 /// Hold time at a standstill before reverse engages, s (tuned so a tap does not trigger it).
 const REVERSE_HOLD_TIME_S: f64 = 0.35;
-/// Minimum throttle needed to leave reverse at rest.
-const REVERSE_EXIT_THROTTLE: f64 = 0.2;
-/// Maximum speed magnitude to leave reverse, m/s.
-const REVERSE_EXIT_MAX_SPEED_MS: f64 = 0.3;
 /// Speed below which the car settles to rest, m/s.
 const REST_SPEED_MS: f64 = 0.02;
 /// Throttle below which the rest settle applies.
@@ -609,7 +605,8 @@ impl Car {
     fn handle_requests(&mut self, controls: &CarControls, dt_tick: f64) {
         let speed = self.speed();
 
-        // Reverse is engaged by holding brake at a standstill and left by holding throttle.
+        // Reverse is engaged by holding brake at a standstill; throttle then
+        // drives backwards. Upshifts from reverse go to neutral, then first.
         if self.state.gear > 0
             && speed < REVERSE_ENGAGE_MAX_SPEED_MS
             && controls.brake > REVERSE_ENGAGE_BRAKE
@@ -623,13 +620,6 @@ impl Car {
             }
         } else {
             self.state.reverse_hold = 0.0;
-        }
-        if self.state.gear == -1
-            && speed < REVERSE_EXIT_MAX_SPEED_MS
-            && controls.throttle > REVERSE_EXIT_THROTTLE
-        {
-            self.state.gear = 1;
-            self.state.shift_timer = 0.0;
         }
 
         if self.state.shift_timer > 0.0 {

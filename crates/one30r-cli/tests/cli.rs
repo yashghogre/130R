@@ -125,6 +125,7 @@ fn replay_of_the_same_log_is_identical_across_processes() {
         calibration: one30r_core::SteeringCalibration::X,
         substeps: one30r_core::DEFAULT_SUBSTEPS,
         seed: 130,
+        track: one30r_core::TrackId::TestTrack,
         actions: vec![
             one30r_core::ActionState::default()
                 .with(one30r_core::ActionState::THROTTLE, true);

@@ -147,7 +147,7 @@ fn gearbox_rejects_over_rev_selects_reverse_and_has_shift_cut() {
     car.step(&up, &assists, DT, 4);
     assert_eq!(car.state.gear, 8, "there is no ninth gear");
 
-    // Holding brake at a standstill selects reverse; throttle at rest selects first.
+    // Holding brake at a standstill selects reverse; throttle drives backwards.
     let mut car = Car::new(CarParams::spec_2026());
     let brake = CarControls {
         brake: 1.0,
@@ -164,11 +164,33 @@ fn gearbox_rejects_over_rev_selects_reverse_and_has_shift_cut() {
         throttle: 1.0,
         ..CarControls::default()
     };
-    for _ in 0..50 {
+    for _ in 0..200 {
         car.step(&throttle, &assists, DT, 4);
     }
+    assert_eq!(car.state.gear, -1, "throttle in reverse must back up");
+    assert!(
+        car.state.u < -0.5,
+        "reverse should drive the car backwards, u was {}",
+        car.state.u
+    );
+    // Leaving reverse is a gearbox action: upshift to neutral, then to first.
+    let up = CarControls {
+        shift_up: true,
+        ..CarControls::default()
+    };
+    car.step(&up, &assists, DT, 4);
+    assert_eq!(car.state.gear, 0);
+    car.step(&up, &assists, DT, 4);
     assert_eq!(car.state.gear, 1);
-    assert!(car.state.u > 0.5, "first gear should drive the car forward");
+    // First gear then drives forwards again.
+    for _ in 0..1000 {
+        car.step(&throttle, &assists, DT, 4);
+    }
+    assert!(
+        car.state.u > 0.0,
+        "first gear should drive the car forwards, u was {}",
+        car.state.u
+    );
 }
 
 #[test]

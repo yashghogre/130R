@@ -11,22 +11,18 @@ use std::time::{Duration, Instant};
 
 use crossterm::cursor;
 use crossterm::event;
-use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::queue;
 use crossterm::terminal::{Clear, ClearType};
 use one30r_core::input::ActionState;
+use one30r_core::log::TrackId;
 use one30r_core::sim::{DriveSim, DriveSnapshot, SimConfig, TickAccumulator};
 use one30r_core::test_track::TestTrack;
 use one30r_core::{AeroMode, InputLog, Preset, SteeringCalibration, TICK_MS};
 
+use crate::keyboard::{HOLD_TTL, HeldKeys, KeyboardEnhancement};
 use crate::terminal::TerminalGuard;
 
-/// Time a held key stays active after its last press or repeat event when the
-/// terminal does not report key releases, s.
-const HOLD_TTL: Duration = Duration::from_millis(250);
 const MAP_COLS: usize = 64;
 const MAP_ROWS: usize = 10;
 /// Session seed for the prototype (stored in the log; the step itself uses no RNG).
@@ -88,79 +84,6 @@ fn key_role(code: KeyCode, preset: Preset) -> KeyRole {
         KeyCode::Char(CALIBRATION_KEY) => KeyRole::Edge(ActionState::CYCLE_CALIBRATION),
         KeyCode::Esc => KeyRole::Quit,
         _ => KeyRole::Ignore,
-    }
-}
-
-/// Tracks held keys by canonical action bit. Press and Repeat refresh the
-/// timestamp; Release clears it immediately (Kitty keyboard protocol). On
-/// terminals without key-release reporting the key is held until `HOLD_TTL`
-/// after the last press or repeat event.
-struct HeldKeys {
-    slots: [(u16, Option<Instant>); 7],
-}
-
-impl HeldKeys {
-    fn new() -> Self {
-        Self {
-            slots: [
-                (ActionState::THROTTLE, None),
-                (ActionState::BRAKE, None),
-                (ActionState::STEER_LEFT, None),
-                (ActionState::STEER_RIGHT, None),
-                (ActionState::HALF_THROTTLE, None),
-                (ActionState::HALF_BRAKE, None),
-                (ActionState::BOOST, None),
-            ],
-        }
-    }
-
-    fn press(&mut self, bit: u16, now: Instant) {
-        for (slot_bit, seen) in &mut self.slots {
-            if *slot_bit == bit {
-                *seen = Some(now);
-            }
-        }
-    }
-
-    fn release(&mut self, bit: u16) {
-        for (slot_bit, seen) in &mut self.slots {
-            if *slot_bit == bit {
-                *seen = None;
-            }
-        }
-    }
-
-    fn apply(&self, now: Instant, actions: ActionState) -> ActionState {
-        let mut result = actions;
-        for (bit, seen) in &self.slots {
-            if let Some(stamp) = seen
-                && now.saturating_duration_since(*stamp) < HOLD_TTL
-            {
-                result = result.with(*bit, true);
-            }
-        }
-        result
-    }
-}
-
-struct KeyboardEnhancement {
-    active: bool,
-}
-
-impl KeyboardEnhancement {
-    fn enable() -> Self {
-        let flags = KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-            | KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
-        let active = crossterm::execute!(io::stdout(), PushKeyboardEnhancementFlags(flags)).is_ok();
-        Self { active }
-    }
-}
-
-impl Drop for KeyboardEnhancement {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = crossterm::execute!(io::stdout(), PopKeyboardEnhancementFlags);
-        }
     }
 }
 
@@ -262,6 +185,7 @@ fn drive_ui(options: &DriveOptions) -> io::Result<(InputLog, DriveSnapshot)> {
         calibration: initial_calibration,
         substeps: options.substeps.max(1),
         seed: SEED,
+        track: TrackId::TestTrack,
         actions: actions_log,
     };
     Ok((log, sim.snapshot()))
