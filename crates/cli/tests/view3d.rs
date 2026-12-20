@@ -379,7 +379,7 @@ fn fake_kitty_terminal_gets_the_3d_view_with_valid_framing_hud_cameras_and_clean
 
     enter_time_trial(&mut session);
     session.wait_for_raw("first 3D view frame", |raw| {
-        String::from_utf8_lossy(raw).contains("\x1b_Ga=T")
+        first_frame_header(raw).is_some()
     });
     // The frame carries the fixed image id, raw RGBA, the cell rectangle and
     // local shared memory, and is wrapped in DEC 2026 synchronized output.
@@ -474,6 +474,11 @@ fn buddh_is_selectable_in_the_3d_view_with_its_own_scenery_and_hud_title() {
         "SPEED",
         "Chase camera",
     ]);
+    // Wait until the steady-state loop is running so key input is read by the
+    // session loop rather than the first-frame handshake.
+    session.wait_for_raw("steady-state 3D frames", |raw| {
+        count_occurrences(raw, b"\x1b[?2026h") >= 6
+    });
 
     session.send(b"\x1b");
     session.wait_for_screen(&["PAUSED"]);
@@ -874,4 +879,66 @@ fn doctor_in_a_pipe_is_read_only_and_reports_no_probe() {
     );
     assert!(stdout.contains("changed nothing"), "{stdout}");
     assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn three_d_view_hud_shows_2026_controls_and_mfd_rows() {
+    let dir = TempDir::new("3d-controls");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+    enter_time_trial(&mut session);
+    session.wait_for_raw("first 3D view frame", |raw| {
+        first_frame_header(raw).is_some()
+    });
+    session.wait_for_screen(&[
+        "Chase camera",
+        "AERO Corner",
+        "BOOST off",
+        "OVERTAKE --",
+        "BATTERY 100%",
+        "BIAS 60/40",
+    ]);
+    // Wait until the steady-state loop is running so key input is read by the
+    // session loop rather than the first-frame handshake.
+    session.wait_for_raw("steady-state 3D frames", |raw| {
+        count_occurrences(raw, b"\x1b[?2026h") >= 6
+    });
+
+    // The MFD opens in the bottom HUD rows around the 3D view and adjusts
+    // without pausing the session.
+    session.send(b"o");
+    session.wait_for_screen(&["MFD Brakes", "Brake bias 60/40", "Brake migration 0/5"]);
+    session.send(b".");
+    session.wait_for_screen(&["MFD Brakes", "Brake bias 61/39"]);
+    session.send(b"\t");
+    session.wait_for_screen(&["MFD Differential", ">Entry 0/4", "Mid 0/4", "Exit 0/4"]);
+    session.send(b"\t");
+    session.wait_for_screen(&["MFD Energy", ">Engine map Race"]);
+    session.send(b"\t");
+    session.wait_for_screen(&["MFD Info", "Overtake UNAVAILABLE", "Aero Corner"]);
+    session.send(b"o");
+    session.wait_until("MFD closed", |session| {
+        !session.screen().contains("MFD Info")
+    });
+
+    // Active Aero toggles Straight Mode with X while on throttle inside the
+    // start zone, and closes again when the held throttle times out (a lift).
+    session.send(b"wx");
+    session.wait_for_screen(&["AERO Straight"]);
+    session.wait_until("lifting closes Active Aero", |session| {
+        session.screen().contains("AERO Corner")
+    });
+
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED", "session clock frozen"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?", "Y quit to main menu"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
 }

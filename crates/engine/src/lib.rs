@@ -8,15 +8,17 @@ pub mod car;
 pub mod eval;
 pub mod input;
 pub mod log;
+pub mod mfd;
 pub mod profile;
 pub mod session;
 pub mod sim;
 pub mod test_track;
 pub mod track;
 
-pub use car::{AeroMode, Assists, Car, CarControls, CarParams, CarState};
+pub use car::{AeroMode, Assists, Car, CarControls, CarParams, CarState, DiffPhase, EngineMap};
 pub use input::{ActionState, Preset, SteeringCalibration};
 pub use log::{InputLog, TrackId};
+pub use mfd::{MfdPage, MfdState};
 pub use session::{
     Pose, Session, SessionConfig, SessionSnapshot, interpolate_pose, replay_log as replay_session,
 };

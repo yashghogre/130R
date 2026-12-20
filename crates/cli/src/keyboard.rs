@@ -17,7 +17,7 @@ pub const HOLD_TTL: Duration = Duration::from_millis(250);
 /// terminals without key-release reporting the key is held until `HOLD_TTL`
 /// after the last press or repeat event.
 pub struct HeldKeys {
-    slots: [(u16, Option<Instant>); 7],
+    slots: [(u32, Option<Instant>); 7],
 }
 
 impl HeldKeys {
@@ -35,7 +35,7 @@ impl HeldKeys {
         }
     }
 
-    pub fn press(&mut self, bit: u16, now: Instant) {
+    pub fn press(&mut self, bit: u32, now: Instant) {
         for (slot_bit, seen) in &mut self.slots {
             if *slot_bit == bit {
                 *seen = Some(now);
@@ -43,7 +43,7 @@ impl HeldKeys {
         }
     }
 
-    pub fn release(&mut self, bit: u16) {
+    pub fn release(&mut self, bit: u32) {
         for (slot_bit, seen) in &mut self.slots {
             if *slot_bit == bit {
                 *seen = None;

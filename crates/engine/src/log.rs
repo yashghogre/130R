@@ -1,8 +1,9 @@
 //! Canonical per-tick input log: the record a Ghost or replay reuses.
 //!
-//! Format `130RLOG2`: a fixed header (preset, steering calibration, substeps,
-//! seed, track id) plus two bytes per tick (one `ActionState` bitmask). The
-//! spec's compressed binary form arrives later; the replay semantics stay.
+//! Format `130RLOG3`: a fixed header (preset, steering calibration, substeps,
+//! seed, track id) plus four bytes per tick (one `ActionState` bitmask, widened
+//! from two bytes for the 2026 controls and MFD bits). The spec's compressed
+//! binary form arrives later; the replay semantics stay.
 
 use std::fmt;
 use std::fs;
@@ -11,8 +12,9 @@ use std::path::Path;
 
 use crate::input::{ActionState, Preset, SteeringCalibration};
 
-const MAGIC: &[u8; 8] = b"130RLOG2";
+const MAGIC: &[u8; 8] = b"130RLOG3";
 const HEADER_LEN: usize = 8 + 1 + 1 + 4 + 8 + 1 + 4;
+const ACTION_BYTES: usize = 4;
 const MAX_SUBSTEPS: u32 = 64;
 
 /// Circuit a log was recorded on.
@@ -135,7 +137,7 @@ impl InputLog {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(HEADER_LEN + self.actions.len() * 2);
+        let mut bytes = Vec::with_capacity(HEADER_LEN + self.actions.len() * ACTION_BYTES);
         bytes.extend_from_slice(MAGIC);
         bytes.push(self.preset.as_u8());
         bytes.push(self.calibration.as_u8());
@@ -174,17 +176,17 @@ impl InputLog {
         let track = TrackId::from_u8(bytes[22]).ok_or(LogError::BadTrack(bytes[22]))?;
         let declared = u32::from_le_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
         let body = &bytes[HEADER_LEN..];
-        if !body.len().is_multiple_of(2) {
+        if !body.len().is_multiple_of(ACTION_BYTES) {
             return Err(LogError::Truncated);
         }
-        let actual = body.len() / 2;
+        let actual = body.len() / ACTION_BYTES;
         if actual != declared as usize {
             return Err(LogError::LengthMismatch { declared, actual });
         }
-        let (pairs, _) = body.as_chunks::<2>();
-        let actions = pairs
+        let (words, _) = body.as_chunks::<ACTION_BYTES>();
+        let actions = words
             .iter()
-            .map(|pair| ActionState::from_bits(u16::from_le_bytes(*pair)))
+            .map(|word| ActionState::from_bits(u32::from_le_bytes(*word)))
             .collect();
         Ok(Self {
             preset,

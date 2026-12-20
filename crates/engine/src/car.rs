@@ -13,7 +13,12 @@
 //! - drag and downforce proportional to v^2, separate Corner/Straight aero,
 //! - 8-speed gearbox plus reverse, torque/power caps, shift cut, engine braking,
 //!   over-rev rejection,
-//! - brakes with bias and lock-up; simple battery, deployment, Boost and harvest.
+//! - brakes with bias, migration and lock-up,
+//! - limited-slip differential with entry, mid and exit lock,
+//! - engine map / fuel mode trimming ICE power and fuel burn,
+//! - 2026 energy rules: battery state of charge, deployment taper above 290 km/h,
+//!   Overtake Mode full power to 337 km/h, Boost (+150 kW), and harvesting from
+//!   braking, lift-off, part throttle and superclip.
 //!
 //! The 500 Hz step allocates nothing: all state is fixed-size `Copy` data.
 
@@ -145,15 +150,79 @@ pub const LOW_RPM_TORQUE_FLOOR: f64 = 0.2;
 /// Engine speed at which the low-rpm torque multiplier reaches 1, rpm (tuned).
 pub const LOW_RPM_TORQUE_FULL_RPM: f64 = 9_000.0;
 
-/// Prototype battery capacity, J (Spike 2 assumption; ticket 10 owns the 2026 energy rules).
+/// Battery capacity, J (Spike 2 assumption; the research report gives no
+/// 2026 battery capacity, so the prototype 4.0 MJ store is kept).
 pub const BATTERY_CAPACITY_J: f64 = 4_000_000.0;
 /// Speed above which electric deployment tapers, km/h (spec: tapers above 290 km/h).
 pub const DEPLOY_TAPER_START_KMH: f64 = 290.0;
-/// Speed at which tapered deployment reaches zero, km/h (prototype assumption;
-/// 337 km/h is the Overtake Mode full-power limit in the spec).
+/// Speed at which tapered deployment reaches zero, km/h (tuned so normal
+/// deployment fades before the Straight Mode top speed).
 pub const DEPLOY_TAPER_END_KMH: f64 = 350.0;
+/// Speed up to which Overtake Mode holds full MGU-K power, km/h (spec and
+/// research §5.7: full 350 kW up to 337 km/h).
+pub const OVERTAKE_FULL_POWER_KMH: f64 = 337.0;
+/// Extra harvestable energy granted on a lap unlocked by Overtake Mode, J
+/// (spec and research §5.7: +0.5 MJ).
+pub const OVERTAKE_EXTRA_ENERGY_J: f64 = 500_000.0;
 /// Fraction of braking power recovered into the battery (prototype assumption).
 pub const HARVEST_EFFICIENCY: f64 = 0.6;
+/// Share of MGU-K power harvested while coasting off throttle and brake
+/// (lift-off), tuned game balance; research §5.7 lists lift-off as the
+/// driver-controlled recharge mode behind lift-and-coast.
+pub const LIFT_HARVEST_FRACTION: f64 = 0.40;
+/// Share of MGU-K power harvested at part throttle, scaled by the missing
+/// throttle, tuned game balance; research §5.7 lists part-throttle recharge.
+pub const PART_THROTTLE_HARVEST_FRACTION: f64 = 0.60;
+/// Throttle below which the pedal counts as part throttle (tuned; full key is 1.0).
+const PART_THROTTLE_MAX: f64 = 0.95;
+/// Speed at which full-throttle superclip harvesting starts, km/h (tuned so
+/// low-speed acceleration is unchanged; research §5.7: superclip slows cars at
+/// the end of long straights).
+pub const SUPERCLIP_START_KMH: f64 = 310.0;
+/// Speed at which superclip reaches its full fraction, km/h (tuned).
+pub const SUPERCLIP_FULL_KMH: f64 = 345.0;
+/// Maximum share of MGU-K power harvested by superclip (tuned; research §5.7
+/// quotes a post-Miami superclip peak of 350 kW).
+pub const SUPERCLIP_HARVEST_FRACTION: f64 = 0.60;
+/// Battery state of charge needed for superclip, as a fraction of capacity
+/// (tuned game balance: a depleted battery is not recharged while flat out).
+pub const SUPERCLIP_MIN_SOC_FRACTION: f64 = 0.50;
+
+/// Highest brake migration level (0 = off).
+pub const BRAKE_MIGRATION_MAX: u8 = 5;
+/// Front-bias shift at full brake pedal per level of brake migration (tuned;
+/// research §3.2: brake migration moves bias with pedal pressure).
+const BRAKE_MIGRATION_SHIFT_PER_LEVEL: f64 = 0.05;
+/// Pedal pressure at which brake migration leaves the base bias unchanged
+/// (half pedal), so high pressure gives more front bias and low pressure more rear.
+const BRAKE_MIGRATION_PIVOT: f64 = 0.5;
+
+/// Highest differential lock level (0 = open).
+pub const DIFF_MAX_LEVEL: u8 = 4;
+/// Default differential lock level for entry, mid and exit. Zero keeps the
+/// prototype's equal-torque rear axle until the driver selects a lock level.
+pub const DEFAULT_DIFF_LEVEL: u8 = 0;
+/// Coupling torque per rad/s of rear wheel speed difference at full lock,
+/// N m s/rad (tuned so a full-lock differential clearly resists wheel speed
+/// difference without destabilising the 2 kHz wheel step).
+const DIFF_COUPLING_NM_PER_RAD_S: f64 = 600.0;
+
+/// Fuel burned at full ICE power in Race map, kg/s (tuned game balance so a
+/// lap shows a measurable consumption difference between maps).
+pub const FUEL_FULL_FLOW_KG_S: f64 = 0.35;
+/// ICE power multiplier in Save map (tuned game balance; research §7.1:
+/// Push / Race / Save engine map trades pace for fuel).
+const ENGINE_MAP_SAVE_POWER_SCALE: f64 = 0.90;
+/// ICE power multiplier in Race map (baseline 400 kW).
+const ENGINE_MAP_RACE_POWER_SCALE: f64 = 1.0;
+/// ICE power multiplier in Push map (tuned game balance).
+const ENGINE_MAP_PUSH_POWER_SCALE: f64 = 1.06;
+/// Fuel-flow multiplier in Save map (tuned game balance).
+const ENGINE_MAP_SAVE_FUEL_SCALE: f64 = 0.85;
+/// Fuel-flow multiplier in Race map (baseline).
+const ENGINE_MAP_RACE_FUEL_SCALE: f64 = 1.0;
+/// Fuel-flow multiplier in Push map (tuned game balance).
+const ENGINE_MAP_PUSH_FUEL_SCALE: f64 = 1.15;
 
 // Numerical and low-speed guards (tuned for stability at 1-2 kHz substeps).
 /// Below this speed the slip-ratio denominator is held at this floor, m/s.
@@ -245,6 +314,85 @@ pub enum AeroMode {
     Straight,
 }
 
+/// Engine map / fuel mode chosen on the Energy MFD page. Push trades fuel
+/// for pace, Race is the baseline and Save trims power to cut fuel burn
+/// (research §7.1 and §7.3: Push / Race / Save engine map).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EngineMap {
+    Save,
+    #[default]
+    Race,
+    Push,
+}
+
+impl EngineMap {
+    /// Every map from most economical to most aggressive.
+    pub const ALL: [EngineMap; 3] = [EngineMap::Save, EngineMap::Race, EngineMap::Push];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EngineMap::Save => "Save",
+            EngineMap::Race => "Race",
+            EngineMap::Push => "Push",
+        }
+    }
+
+    /// ICE power multiplier for this map.
+    pub fn ice_power_scale(self) -> f64 {
+        match self {
+            EngineMap::Save => ENGINE_MAP_SAVE_POWER_SCALE,
+            EngineMap::Race => ENGINE_MAP_RACE_POWER_SCALE,
+            EngineMap::Push => ENGINE_MAP_PUSH_POWER_SCALE,
+        }
+    }
+
+    /// Fuel-flow multiplier for this map.
+    pub fn fuel_scale(self) -> f64 {
+        match self {
+            EngineMap::Save => ENGINE_MAP_SAVE_FUEL_SCALE,
+            EngineMap::Race => ENGINE_MAP_RACE_FUEL_SCALE,
+            EngineMap::Push => ENGINE_MAP_PUSH_FUEL_SCALE,
+        }
+    }
+
+    /// Moves `steps` levels towards Push (`steps > 0`) or Save (`steps < 0`),
+    /// clamped to the ends of the map range.
+    pub fn adjusted(self, steps: i8) -> Self {
+        let current = match self {
+            EngineMap::Save => 0i8,
+            EngineMap::Race => 1,
+            EngineMap::Push => 2,
+        };
+        match (current + steps).clamp(0, 2) {
+            0 => EngineMap::Save,
+            1 => EngineMap::Race,
+            _ => EngineMap::Push,
+        }
+    }
+}
+
+/// Corner phase that selects which differential lock setting is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiffPhase {
+    /// Braking into the corner.
+    Entry,
+    /// Coasting or holding a steady corner off both pedals.
+    #[default]
+    Mid,
+    /// Applying throttle out of the corner.
+    Exit,
+}
+
+impl DiffPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            DiffPhase::Entry => "Entry",
+            DiffPhase::Mid => "Mid",
+            DiffPhase::Exit => "Exit",
+        }
+    }
+}
+
 /// Fixed parameters of the Spec car. One car for every team.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CarParams {
@@ -306,12 +454,16 @@ pub struct CarParams {
     pub shift_cut_time: f64,
     pub engine_braking: f64,
 
-    // Energy (enough for feel; ticket 10 owns the 2026 rules).
+    // 2026 energy rules.
     pub battery_capacity_j: f64,
     /// Speed where electric deployment starts to taper, km/h.
     pub deploy_taper_start_kmh: f64,
     /// Speed where tapered deployment reaches zero, km/h.
     pub deploy_taper_end_kmh: f64,
+    /// Speed up to which Overtake Mode holds full MGU-K power, km/h.
+    pub overtake_full_power_kmh: f64,
+    /// Extra harvestable energy granted by Overtake Mode, J.
+    pub overtake_extra_energy_j: f64,
     pub harvest_efficiency: f64,
 }
 
@@ -371,6 +523,8 @@ impl CarParams {
             battery_capacity_j: BATTERY_CAPACITY_J,
             deploy_taper_start_kmh: DEPLOY_TAPER_START_KMH,
             deploy_taper_end_kmh: DEPLOY_TAPER_END_KMH,
+            overtake_full_power_kmh: OVERTAKE_FULL_POWER_KMH,
+            overtake_extra_energy_j: OVERTAKE_EXTRA_ENERGY_J,
             harvest_efficiency: HARVEST_EFFICIENCY,
         }
     }
@@ -428,6 +582,28 @@ pub fn magic_formula_slope(x: f64, b: f64, c: f64, e: f64) -> f64 {
     c * (c * g.atan()).cos() * g_prime / (1.0 + g * g)
 }
 
+/// Electric deployment power limit at `speed_kmh`, W. Normally full MGU-K
+/// power holds to 290 km/h and tapers linearly to zero at 350 km/h; while
+/// Overtake Mode is active it holds full power to 337 km/h first.
+pub fn deploy_limit_w(params: &CarParams, speed_kmh: f64, overtake_active: bool) -> f64 {
+    if speed_kmh >= params.deploy_taper_end_kmh {
+        return 0.0;
+    }
+    let full_power_until = if overtake_active {
+        params.overtake_full_power_kmh
+    } else {
+        params.deploy_taper_start_kmh
+    };
+    if speed_kmh <= full_power_until {
+        return params.mguk_power;
+    }
+    let span = params.deploy_taper_end_kmh - full_power_until;
+    if span <= 0.0 {
+        return params.mguk_power;
+    }
+    params.mguk_power * (params.deploy_taper_end_kmh - speed_kmh) / span
+}
+
 /// Physical commands produced by the input layer for one tick.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct CarControls {
@@ -468,8 +644,28 @@ pub struct CarState {
     pub shift_timer: f64,
     reverse_hold: f64,
     pub battery_j: f64,
+    /// Extra battery capacity granted by an Overtake Mode unlock, J.
+    pub battery_extra_j: f64,
     pub aero_mode: AeroMode,
     pub brake_bias: f64,
+    /// Brake migration level, 0 (off) to `BRAKE_MIGRATION_MAX`.
+    pub brake_migration: u8,
+    /// Differential lock levels for corner entry, mid and exit, 0 to `DIFF_MAX_LEVEL`.
+    pub diff_entry: u8,
+    pub diff_mid: u8,
+    pub diff_exit: u8,
+    /// Corner phase that selected the differential setting on the last substep.
+    pub diff_phase: DiffPhase,
+    /// Engine map / fuel mode.
+    pub engine_map: EngineMap,
+    /// True while the driver has Overtake Mode active (full MGU-K power to 337 km/h).
+    pub overtake_active: bool,
+    /// Fuel burned this session, kg.
+    pub fuel_used_kg: f64,
+    /// Electrical power drawn by the MGU-K including Boost on the last substep, W.
+    pub deploy_power_w: f64,
+    /// Electrical power harvested into the battery on the last substep, W.
+    pub harvest_power_w: f64,
     /// Filtered body accelerations used for quasi-static load transfer, m/s^2.
     pub ax_filt: f64,
     pub ay_filt: f64,
@@ -504,8 +700,19 @@ impl CarState {
             shift_timer: 0.0,
             reverse_hold: 0.0,
             battery_j: params.battery_capacity_j,
+            battery_extra_j: 0.0,
             aero_mode: AeroMode::Corner,
             brake_bias: params.default_brake_bias,
+            brake_migration: 0,
+            diff_entry: DEFAULT_DIFF_LEVEL,
+            diff_mid: DEFAULT_DIFF_LEVEL,
+            diff_exit: DEFAULT_DIFF_LEVEL,
+            diff_phase: DiffPhase::Mid,
+            engine_map: EngineMap::Race,
+            overtake_active: false,
+            fuel_used_kg: 0.0,
+            deploy_power_w: 0.0,
+            harvest_power_w: 0.0,
             ax_filt: 0.0,
             ay_filt: 0.0,
             slip_ratio: [0.0; 4],
@@ -728,16 +935,10 @@ impl Car {
         let eff_throttle = controls.throttle.clamp(0.0, 1.0) * s.help_throttle;
         let eff_brake = controls.brake.clamp(0.0, 1.0) * s.help_brake;
 
-        // Motor and battery.
+        // Motor, harvesting and battery. Deployment tapers above 290 km/h
+        // unless Overtake Mode is active; Boost adds +150 kW while held.
         let speed_kmh = speed * 3.6;
-        let deploy_limit_w = if speed_kmh <= p.deploy_taper_start_kmh {
-            p.mguk_power
-        } else if speed_kmh >= p.deploy_taper_end_kmh {
-            0.0
-        } else {
-            p.mguk_power * (p.deploy_taper_end_kmh - speed_kmh)
-                / (p.deploy_taper_end_kmh - p.deploy_taper_start_kmh)
-        };
+        let deploy_limit_w = deploy_limit_w(p, speed_kmh, s.overtake_active);
         let battery_ok = s.battery_j > 0.0;
         let deploy_w = if battery_ok && eff_throttle > PEDAL_ACTIVE_THRESHOLD {
             deploy_limit_w * eff_throttle
@@ -749,16 +950,48 @@ impl Car {
         } else {
             0.0
         };
-        let ice_w = p.ice_power * eff_throttle;
-        let drive_power_w = ice_w + deploy_w + boost_w;
-        s.drive_power_w = drive_power_w;
+        let ice_w = p.ice_power * s.engine_map.ice_power_scale() * eff_throttle;
 
-        let drain_j = (deploy_w + boost_w) * dt;
-        s.battery_j = (s.battery_j - drain_j).max(0.0);
-        if eff_brake > PEDAL_ACTIVE_THRESHOLD && speed > HARVEST_MIN_SPEED_MS && battery_ok {
-            let harvest_w = p.mguk_power * eff_brake.min(1.0) * p.harvest_efficiency;
-            s.battery_j = (s.battery_j + harvest_w * dt).min(p.battery_capacity_j);
+        // Harvesting: braking recovers through the brakes; lift-off, part
+        // throttle and superclip load the drivetrain.
+        let capacity = p.battery_capacity_j + s.battery_extra_j;
+        let mut brake_harvest_w = 0.0;
+        let mut drive_harvest_w = 0.0;
+        if speed > HARVEST_MIN_SPEED_MS {
+            if eff_brake > PEDAL_ACTIVE_THRESHOLD {
+                brake_harvest_w = p.mguk_power * eff_brake.min(1.0) * p.harvest_efficiency;
+            } else if eff_throttle < PEDAL_ACTIVE_THRESHOLD {
+                drive_harvest_w += p.mguk_power * LIFT_HARVEST_FRACTION;
+            } else if eff_throttle < PART_THROTTLE_MAX {
+                drive_harvest_w +=
+                    p.mguk_power * (1.0 - eff_throttle) * PART_THROTTLE_HARVEST_FRACTION;
+            }
+            if eff_throttle >= PART_THROTTLE_MAX
+                && speed_kmh >= SUPERCLIP_START_KMH
+                && s.battery_j >= capacity * SUPERCLIP_MIN_SOC_FRACTION
+            {
+                let ramp = ((speed_kmh - SUPERCLIP_START_KMH)
+                    / (SUPERCLIP_FULL_KMH - SUPERCLIP_START_KMH))
+                    .clamp(0.0, 1.0);
+                drive_harvest_w += p.mguk_power * SUPERCLIP_HARVEST_FRACTION * ramp;
+            }
         }
+        let harvest_w = brake_harvest_w + drive_harvest_w;
+        let drive_power_w = (ice_w + deploy_w + boost_w - drive_harvest_w).max(0.0);
+        s.drive_power_w = drive_power_w;
+        s.deploy_power_w = deploy_w + boost_w;
+
+        if eff_throttle > PEDAL_DRIVE_THRESHOLD {
+            s.fuel_used_kg +=
+                FUEL_FULL_FLOW_KG_S * eff_throttle.clamp(0.0, 1.0) * s.engine_map.fuel_scale() * dt;
+        }
+        let old_battery = s.battery_j;
+        let new_battery =
+            (old_battery + (harvest_w - deploy_w - boost_w) * dt).clamp(0.0, capacity);
+        s.battery_j = new_battery;
+        let credited_j =
+            (new_battery - old_battery + (deploy_w + boost_w) * dt).clamp(0.0, harvest_w * dt);
+        s.harvest_power_w = credited_j / dt;
 
         // Engine torque and rear axle drive torque.
         let ratio = p.gear_ratio(s.gear);
@@ -792,8 +1025,13 @@ impl Car {
             }
         }
 
-        // Brake torque per wheel, with bias and ABS.
-        let bias = s.brake_bias.clamp(BRAKE_BIAS_MIN, BRAKE_BIAS_MAX);
+        // Brake torque per wheel, with bias, migration and ABS. Brake migration
+        // shifts bias frontward at high pedal pressure and rearward as the
+        // driver releases the pedal (research §3.2).
+        let migration = f64::from(s.brake_migration.min(BRAKE_MIGRATION_MAX))
+            * BRAKE_MIGRATION_SHIFT_PER_LEVEL
+            * (eff_brake - BRAKE_MIGRATION_PIVOT);
+        let bias = (s.brake_bias + migration).clamp(BRAKE_BIAS_MIN, BRAKE_BIAS_MAX);
         let brake_front = 0.5 * eff_brake * bias * p.brake_torque_total;
         let brake_rear = 0.5 * eff_brake * (1.0 - bias) * p.brake_torque_total;
         let mut brake_torque = [brake_front, brake_front, brake_rear, brake_rear];
@@ -806,6 +1044,36 @@ impl Car {
                     *torque *= scale;
                 }
             }
+        }
+
+        // Differential: the active phase picks its lock level, and the coupling
+        // shifts torque from the faster rear wheel to the slower one up to the
+        // lock-limited share of the axle torque (drive or brake).
+        let diff_phase = if eff_brake > PEDAL_ACTIVE_THRESHOLD {
+            DiffPhase::Entry
+        } else if eff_throttle > PEDAL_ACTIVE_THRESHOLD {
+            DiffPhase::Exit
+        } else {
+            DiffPhase::Mid
+        };
+        s.diff_phase = diff_phase;
+        let diff_level = match diff_phase {
+            DiffPhase::Entry => s.diff_entry,
+            DiffPhase::Mid => s.diff_mid,
+            DiffPhase::Exit => s.diff_exit,
+        }
+        .min(DIFF_MAX_LEVEL);
+        let diff_lock = f64::from(diff_level) / f64::from(DIFF_MAX_LEVEL);
+        let mut rear_drive = [rear_torque, rear_torque];
+        let axle_torque = rear_torque.abs().max(brake_rear);
+        if diff_lock > 0.0 && axle_torque > 0.0 {
+            let delta_omega = s.wheels[WHEEL_RL] - s.wheels[WHEEL_RR];
+            let max_couple = diff_lock * axle_torque;
+            let couple = (diff_lock * DIFF_COUPLING_NM_PER_RAD_S * delta_omega)
+                .clamp(-max_couple, max_couple);
+            // Index 0 is rear left, index 1 is rear right.
+            rear_drive[0] -= couple;
+            rear_drive[1] += couple;
         }
 
         // Wheel positions: (x forward from CG, y left from CG), m.
@@ -886,7 +1154,11 @@ impl Car {
         s.yaw_rate += (yaw_moment / p.yaw_inertia) * dt;
 
         for i in 0..4 {
-            let drive = if i >= 2 { rear_torque } else { 0.0 };
+            let drive = match i {
+                WHEEL_RL => rear_drive[0],
+                WHEEL_RR => rear_drive[1],
+                _ => 0.0,
+            };
             let fx = s.tyre_fx[i];
             let omega = s.wheels[i];
             let inertia_over_dt = p.wheel_inertia / dt;

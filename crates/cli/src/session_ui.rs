@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
+use engine::car::{BRAKE_MIGRATION_MAX, DIFF_MAX_LEVEL};
 use engine::input::{Action, ActionState, Bindings, Key, Layout, Preset, SteeringCalibration};
 use engine::log::{InputLog, TrackId};
+use engine::mfd::MfdPage;
 use engine::profile::{Camera, Settings};
 use engine::session::{Session, SessionConfig, SessionSnapshot, interpolate_pose};
 use engine::sim::{DEFAULT_SUBSTEPS, TickAccumulator};
@@ -121,7 +123,7 @@ fn action_for_key(bindings: &Bindings, key: Key) -> Option<Action> {
         .find_map(|(action, bound)| (*bound == key).then_some(*action))
 }
 
-fn hold_bit(action: Action) -> Option<u16> {
+fn hold_bit(action: Action) -> Option<u32> {
     match action {
         Action::Throttle => Some(ActionState::THROTTLE),
         Action::Brake => Some(ActionState::BRAKE),
@@ -134,13 +136,20 @@ fn hold_bit(action: Action) -> Option<u16> {
     }
 }
 
-fn edge_bit(action: Action) -> Option<u16> {
+fn edge_bit(action: Action) -> Option<u32> {
     match action {
         Action::GearUp => Some(ActionState::SHIFT_UP),
         Action::GearDown => Some(ActionState::SHIFT_DOWN),
         Action::ActiveAero => Some(ActionState::AERO_TOGGLE),
+        Action::OvertakeMode => Some(ActionState::OVERTAKE_TOGGLE),
         Action::BrakeBiasRearward => Some(ActionState::BIAS_REARWARD),
         Action::BrakeBiasForward => Some(ActionState::BIAS_FORWARD),
+        Action::MfdOpen => Some(ActionState::MFD_OPEN),
+        Action::MfdNextPage => Some(ActionState::MFD_NEXT_PAGE),
+        Action::MfdSelectUp => Some(ActionState::MFD_SELECT_UP),
+        Action::MfdSelectDown => Some(ActionState::MFD_SELECT_DOWN),
+        Action::MfdAdjustUp => Some(ActionState::MFD_ADJUST_UP),
+        Action::MfdAdjustDown => Some(ActionState::MFD_ADJUST_DOWN),
         Action::ResetToTrack => Some(ActionState::RESET),
         _ => None,
     }
@@ -393,7 +402,7 @@ impl View {
         let mut hints = String::new();
         let _ = write!(
             hints,
-            " {} pause   {} reset to track   {}/{} half pedals   {}/{} shift   {} Active Aero   {} Boost   {}/{} brake bias",
+            " {} pause  {} reset to track  {}/{} half pedals  {}/{} shift  {} aero  {} overtake  {} Boost  {}/{} brake bias  {} MFD",
             key_label(bindings, Action::Pause),
             key_label(bindings, Action::ResetToTrack),
             key_label(bindings, Action::HalfThrottle),
@@ -401,9 +410,11 @@ impl View {
             key_label(bindings, Action::GearDown),
             key_label(bindings, Action::GearUp),
             key_label(bindings, Action::ActiveAero),
+            key_label(bindings, Action::OvertakeMode),
             key_label(bindings, Action::Boost),
             key_label(bindings, Action::BrakeBiasRearward),
             key_label(bindings, Action::BrakeBiasForward),
+            key_label(bindings, Action::MfdOpen),
         );
         let pause_key = key_label(bindings, Action::Pause);
         Self {
@@ -448,6 +459,9 @@ impl View {
         self.draw_hud(current);
         let footer = self.grid.rows().saturating_sub(1);
         self.grid.put_str(1, footer, &self.hints, INK_DIM, false);
+        if current.mfd.open {
+            self.draw_mfd_panel(current);
+        }
         match state {
             PauseState::Running => {}
             PauseState::Paused => {
@@ -566,7 +580,7 @@ impl View {
             false,
             format_args!("BOOST"),
         );
-        let _ = put_fmt(
+        col = put_fmt(
             grid,
             scratch,
             col + 1,
@@ -574,6 +588,25 @@ impl View {
             if s.boost_active { INK_ACCENT } else { INK_DIM },
             s.boost_active,
             format_args!("{}", if s.boost_active { "ON" } else { "off" }),
+        );
+        col = put_fmt(
+            grid,
+            scratch,
+            col + 3,
+            1,
+            INK_LABEL,
+            false,
+            format_args!("OVERTAKE"),
+        );
+        let (ot_label, ot_ink, ot_bold) = overtake_hud(s);
+        let _ = put_fmt(
+            grid,
+            scratch,
+            col + 1,
+            1,
+            ot_ink,
+            ot_bold,
+            format_args!("{ot_label}"),
         );
 
         // Row 2: lap number, current/last/best lap, battery and brake bias.
@@ -765,6 +798,407 @@ impl View {
             let _ = grid.put_str(col + 1, 4, " OK", INK_GOOD, true);
         }
     }
+
+    /// Draws the MFD panel over the map in Textmode. The session keeps
+    /// running while the panel is open; every value comes from the snapshot.
+    pub(crate) fn draw_mfd_panel(&mut self, s: &SessionSnapshot) {
+        let page = s.mfd.page;
+        let body_lines = match page {
+            MfdPage::Brakes => 2,
+            MfdPage::Differential => 3,
+            MfdPage::Energy => 2,
+            MfdPage::Info => 8,
+        };
+        let width = 58usize.min(self.grid.cols().saturating_sub(2).max(20));
+        let height = body_lines + 3;
+        let row_offset = 5usize.min(self.grid.rows().saturating_sub(1));
+        let area_rows = self.grid.rows().saturating_sub(row_offset + 1).max(1);
+        let top = row_offset + area_rows.saturating_sub(height) / 2;
+        let left = self.grid.cols().saturating_sub(width) / 2;
+        draw_box(&mut self.grid, left, top, width, height);
+        let title_col = self
+            .grid
+            .put_str(left + 2, top, " MFD - ", INK_ACCENT, true);
+        let title_col = self
+            .grid
+            .put_str(title_col, top, page.label(), INK_ACCENT, true);
+        let _ = self.grid.put_str(title_col, top, " ", INK_ACCENT, true);
+        let inner_left = left + 2;
+        let scratch = &mut self.scratch;
+        let grid = &mut self.grid;
+        let mut row = top + 1;
+        match page {
+            MfdPage::Brakes => {
+                let selected = s.mfd.row == 0;
+                draw_mfd_value(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    selected,
+                    "Brake bias (front)",
+                    format_args!(
+                        "{:.0} / {:.0} %",
+                        s.brake_bias * 100.0,
+                        (1.0 - s.brake_bias) * 100.0
+                    ),
+                );
+                row += 1;
+                let selected = s.mfd.row == 1;
+                draw_mfd_value(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    selected,
+                    "Brake migration",
+                    format_args!("{} / {}", s.brake_migration, BRAKE_MIGRATION_MAX),
+                );
+            }
+            MfdPage::Differential => {
+                let levels = [
+                    ("Entry", s.diff_entry),
+                    ("Mid", s.diff_mid),
+                    ("Exit", s.diff_exit),
+                ];
+                for (index, (label, value)) in levels.into_iter().enumerate() {
+                    draw_mfd_value(
+                        grid,
+                        scratch,
+                        inner_left,
+                        row + index,
+                        s.mfd.row == index,
+                        label,
+                        format_args!("{} / {}", value, DIFF_MAX_LEVEL),
+                    );
+                }
+            }
+            MfdPage::Energy => {
+                draw_mfd_value(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    s.mfd.row == 0,
+                    "Engine map / fuel",
+                    format_args!("{}", s.engine_map.label()),
+                );
+                row += 1;
+                draw_mfd_text(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    "Fuel used",
+                    format_args!("{:.3} kg", s.fuel_used_kg),
+                );
+            }
+            MfdPage::Info => {
+                draw_mfd_text(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    "Active Aero",
+                    format_args!("{}", aero_label(s)),
+                );
+                row += 1;
+                draw_mfd_text(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    "Overtake Mode",
+                    format_args!("{}", overtake_text(s)),
+                );
+                row += 1;
+                draw_mfd_value(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    false,
+                    "Brake bias / migration",
+                    format_args!(
+                        "{:.0}/{:.0} %  mig {}",
+                        s.brake_bias * 100.0,
+                        (1.0 - s.brake_bias) * 100.0,
+                        s.brake_migration
+                    ),
+                );
+                row += 1;
+                draw_mfd_value(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    false,
+                    "Differential (active)",
+                    format_args!(
+                        "{}/{}/{}  {}",
+                        s.diff_entry,
+                        s.diff_mid,
+                        s.diff_exit,
+                        s.diff_phase.label()
+                    ),
+                );
+                row += 1;
+                draw_mfd_text(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    "Engine map",
+                    format_args!("{}", s.engine_map.label()),
+                );
+                row += 1;
+                draw_mfd_text(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    "Fuel used",
+                    format_args!("{:.3} kg", s.fuel_used_kg),
+                );
+                row += 1;
+                draw_mfd_value(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    false,
+                    "Battery",
+                    format_args!(
+                        "{:.0}%  {:.2}/{:.2} MJ",
+                        s.battery_pct,
+                        s.battery_j / 1_000_000.0,
+                        s.battery_capacity_j / 1_000_000.0
+                    ),
+                );
+                row += 1;
+                draw_mfd_text(
+                    grid,
+                    scratch,
+                    inner_left,
+                    row,
+                    "Power",
+                    format_args!("{:.0} kW", s.power_w / 1000.0),
+                );
+            }
+        }
+        let hint_row = top + 1 + body_lines;
+        let _ = grid.put_str(
+            inner_left,
+            hint_row,
+            "O close  Tab page  ;/' row  ,/. adjust",
+            INK_DIM,
+            false,
+        );
+    }
+
+    /// Draws the two-line MFD summary that fits the 3D view's bottom text rows.
+    pub(crate) fn draw_mfd_status(
+        &mut self,
+        s: &SessionSnapshot,
+        status_row: usize,
+        hint_row: usize,
+    ) {
+        let scratch = &mut self.scratch;
+        let grid = &mut self.grid;
+        let mut col = put_fmt(
+            grid,
+            scratch,
+            1,
+            status_row,
+            INK_ACCENT,
+            true,
+            format_args!(" MFD {}", s.mfd.page.label()),
+        );
+        match s.mfd.page {
+            MfdPage::Brakes => {
+                col = put_fmt(
+                    grid,
+                    scratch,
+                    col + 2,
+                    status_row,
+                    if s.mfd.row == 0 {
+                        INK_ACCENT
+                    } else {
+                        INK_VALUE
+                    },
+                    s.mfd.row == 0,
+                    format_args!(
+                        "{}Brake bias {:.0}/{:.0}%",
+                        if s.mfd.row == 0 { ">" } else { " " },
+                        s.brake_bias * 100.0,
+                        (1.0 - s.brake_bias) * 100.0
+                    ),
+                );
+                let _ = put_fmt(
+                    grid,
+                    scratch,
+                    col + 3,
+                    status_row,
+                    if s.mfd.row == 1 {
+                        INK_ACCENT
+                    } else {
+                        INK_VALUE
+                    },
+                    s.mfd.row == 1,
+                    format_args!(
+                        "{}Brake migration {}/{}",
+                        if s.mfd.row == 1 { ">" } else { " " },
+                        s.brake_migration,
+                        BRAKE_MIGRATION_MAX
+                    ),
+                );
+            }
+            MfdPage::Differential => {
+                let levels = [
+                    ("Entry", s.diff_entry),
+                    ("Mid", s.diff_mid),
+                    ("Exit", s.diff_exit),
+                ];
+                for (index, (label, value)) in levels.into_iter().enumerate() {
+                    let selected = s.mfd.row == index;
+                    col = put_fmt(
+                        grid,
+                        scratch,
+                        col + 2,
+                        status_row,
+                        if selected { INK_ACCENT } else { INK_VALUE },
+                        selected,
+                        format_args!(
+                            "{}{} {}/{}",
+                            if selected { ">" } else { " " },
+                            label,
+                            value,
+                            DIFF_MAX_LEVEL
+                        ),
+                    );
+                }
+            }
+            MfdPage::Energy => {
+                col = put_fmt(
+                    grid,
+                    scratch,
+                    col + 2,
+                    status_row,
+                    INK_ACCENT,
+                    true,
+                    format_args!(">Engine map {}", s.engine_map.label()),
+                );
+                let _ = put_fmt(
+                    grid,
+                    scratch,
+                    col + 3,
+                    status_row,
+                    INK_VALUE,
+                    false,
+                    format_args!("Fuel {:.3} kg", s.fuel_used_kg),
+                );
+            }
+            MfdPage::Info => {
+                let _ = put_fmt(
+                    grid,
+                    scratch,
+                    col + 2,
+                    status_row,
+                    INK_VALUE,
+                    false,
+                    format_args!(
+                        "Aero {}  Overtake {}  Battery {:.0}%  Fuel {:.3} kg",
+                        aero_label(s),
+                        overtake_text(s),
+                        s.battery_pct,
+                        s.fuel_used_kg
+                    ),
+                );
+            }
+        }
+        let _ = grid.put_str(
+            1,
+            hint_row,
+            " O close  Tab next page  ;/' select row  ,/. adjust",
+            INK_DIM,
+            false,
+        );
+    }
+}
+
+/// Formats one label/value MFD row into the grid using the reused scratch buffer.
+fn draw_mfd_value(
+    grid: &mut Grid,
+    scratch: &mut String,
+    col: usize,
+    row: usize,
+    selected: bool,
+    label: &str,
+    value: std::fmt::Arguments<'_>,
+) {
+    let marker = if selected { ">" } else { " " };
+    let ink = if selected { INK_ACCENT } else { INK_VALUE };
+    let _ = put_fmt(
+        grid,
+        scratch,
+        col,
+        row,
+        ink,
+        selected,
+        format_args!("{marker} {label:<22} "),
+    );
+    scratch.clear();
+    let _ = scratch.write_fmt(value);
+    let value_start = col + 2 + 22 + 1;
+    grid.put_str(value_start, row, scratch, ink, selected);
+}
+
+fn draw_mfd_text(
+    grid: &mut Grid,
+    scratch: &mut String,
+    col: usize,
+    row: usize,
+    label: &str,
+    value: std::fmt::Arguments<'_>,
+) {
+    let _ = put_fmt(
+        grid,
+        scratch,
+        col,
+        row,
+        INK_LABEL,
+        false,
+        format_args!("  {label:<22} "),
+    );
+    scratch.clear();
+    let _ = scratch.write_fmt(value);
+    grid.put_str(col + 2 + 22 + 1, row, scratch, INK_VALUE, false);
+}
+
+fn overtake_text(s: &SessionSnapshot) -> &'static str {
+    if s.overtake_active {
+        "ON"
+    } else if s.overtake_available {
+        "READY"
+    } else if s.overtake_pending {
+        "NEXT LAP"
+    } else if !s.leader_crossed_detection {
+        "UNAVAILABLE"
+    } else {
+        "--"
+    }
+}
+
+fn overtake_hud(s: &SessionSnapshot) -> (&'static str, Ink, bool) {
+    if s.overtake_active {
+        ("ON", INK_ACCENT, true)
+    } else if s.overtake_available {
+        ("READY", INK_GOOD, true)
+    } else if s.overtake_pending {
+        ("NEXT", INK_WARN, false)
+    } else {
+        ("--", INK_DIM, false)
+    }
 }
 
 fn gear_label(gear: i8) -> &'static str {
@@ -873,6 +1307,15 @@ pub(crate) fn draw_panel(grid: &mut Grid, title: &str, lines: &[String]) {
     let area_rows = grid.rows().saturating_sub(row_offset + 1).max(1);
     let top = row_offset + area_rows.saturating_sub(height) / 2;
     let left = grid.cols().saturating_sub(width) / 2;
+    draw_box(grid, left, top, width, height);
+    grid.put_str(left + 2, top, title, INK_ACCENT, true);
+    for (index, line) in lines.iter().enumerate() {
+        grid.put_str(left + 2, top + 1 + index, line, INK_VALUE, false);
+    }
+}
+
+/// Draws a single-line box border with the interior cleared to spaces.
+pub(crate) fn draw_box(grid: &mut Grid, left: usize, top: usize, width: usize, height: usize) {
     for r in 0..height {
         for c in 0..width {
             let border = r == 0 || r == height - 1 || c == 0 || c == width - 1;
@@ -894,9 +1337,5 @@ pub(crate) fn draw_panel(grid: &mut Grid, title: &str, lines: &[String]) {
             let ink = if border { INK_ACCENT } else { INK_VALUE };
             grid.put(left + c, top + r, ch, ink, border);
         }
-    }
-    grid.put_str(left + 2, top, title, INK_ACCENT, true);
-    for (index, line) in lines.iter().enumerate() {
-        grid.put_str(left + 2, top + 1 + index, line, INK_VALUE, false);
     }
 }
