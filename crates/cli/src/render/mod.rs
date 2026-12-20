@@ -12,6 +12,7 @@ pub mod math;
 pub mod mesh;
 pub mod png;
 pub mod scenery;
+pub mod showroom;
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};

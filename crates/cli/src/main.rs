@@ -9,7 +9,9 @@ use engine::car::{Compound, WeatherPreset};
 use engine::career::{CAREER_CALENDAR, CAREER_ROUND_COUNT, Career};
 use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
 use engine::log::TrackId;
-use engine::profile::{MAX_VOLUME, Profile, VOLUME_STEP, default_config_dir, validate_name};
+use engine::profile::{
+    DisplayOverride, MAX_VOLUME, Profile, VOLUME_STEP, default_config_dir, validate_name,
+};
 use engine::race::{AiDifficulty, RaceConfig, RaceDistance, official_lap_count};
 use engine::roster::{TEAMS, selected_team};
 use engine::sim::DEFAULT_SUBSTEPS;
@@ -31,6 +33,7 @@ mod presenter;
 mod race_ui;
 mod render;
 mod session_ui;
+mod showroom;
 mod terminal;
 mod textmode;
 mod tier;
@@ -95,6 +98,8 @@ const MAIN_DESCRIPTIONS: [&str; 7] = [
 /// Footer hints for the main menu; `Press q to quit` is part of the product
 /// wording checked by PTY tests.
 const MAIN_HINTS: &str = "Up/Down move   Enter select   Press q to quit   Ctrl-C quit";
+/// Footer hints for the first-run welcome screen.
+const FIRST_RUN_HINTS: &str = "Enter save   Ctrl-C quit";
 
 const MENU_TIME_TRIAL: usize = 0;
 const MENU_QUICK_RACE: usize = 1;
@@ -674,6 +679,12 @@ struct App {
     tracks: Vec<OnceCell<Option<TrackGeometry>>>,
 }
 
+/// Terminal size in cells, clamped like the Paddock grid.
+fn terminal_size() -> (usize, usize) {
+    let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 30));
+    (usize::from(cols).max(1), usize::from(rows).max(1))
+}
+
 fn game_ui(dir: PathBuf, loaded: Option<Profile>) -> Result<(), String> {
     let screen = if loaded.is_some() {
         Screen::MainMenu {
@@ -701,7 +712,24 @@ fn game_ui(dir: PathBuf, loaded: Option<Profile>) -> Result<(), String> {
     if !paddock::skip_splash() {
         run_splash(colour)?;
     }
-    app.draw().map_err(|err| format!("terminal error: {err}"))?;
+
+    // Opening-screen hero: the first frame and its transport handshake happen
+    // before the menu text is drawn, so keys typed in response to the menu are
+    // never read by the reply wait. When the hero is inactive the loop below
+    // blocks on input exactly like every other Paddock screen.
+    let mut hero = showroom::MenuHero::new();
+    let (mut cols, mut rows) = terminal_size();
+    let rect = if app.is_opening_screen() {
+        app.opening_rect(cols, rows)
+    } else {
+        None
+    };
+    if rect.is_some() && hero.ready(app.display_override(), rect) {
+        let _ = hero.start(app.display_override(), rect, app.showroom_team());
+    }
+    app.draw(hero.active())
+        .map_err(|err| format!("terminal error: {err}"))?;
+    let mut next_frame = hero.active().then(Instant::now);
 
     // Test seam: lets the PTY test check that a panic restores the terminal.
     // Compiled out of release builds.
@@ -711,15 +739,101 @@ fn game_ui(dir: PathBuf, loaded: Option<Profile>) -> Result<(), String> {
     }
 
     loop {
-        let event = event::read().map_err(|err| format!("terminal error: {err}"))?;
-        let flow = match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key)?,
-            _ => Flow::Continue,
+        // Wait for input: with the hero live, wake at the next frame deadline;
+        // otherwise block until an event arrives.
+        let event = match next_frame {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if event::poll(remaining).map_err(|err| format!("terminal error: {err}"))? {
+                    Some(event::read().map_err(|err| format!("terminal error: {err}"))?)
+                } else {
+                    None
+                }
+            }
+            None => Some(event::read().map_err(|err| format!("terminal error: {err}"))?),
         };
-        if flow == Flow::Quit {
-            return Ok(());
+
+        let mut redraw = false;
+        if let Some(event) = event {
+            match event {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    let flow = app.handle_key(key)?;
+                    if flow == Flow::Quit {
+                        hero.stop();
+                        return Ok(());
+                    }
+                    redraw = true;
+                }
+                Event::Resize(_, _) => {
+                    let size = terminal_size();
+                    cols = size.0;
+                    rows = size.1;
+                    redraw = true;
+                }
+                _ => {}
+            }
         }
-        app.draw().map_err(|err| format!("terminal error: {err}"))?;
+
+        // Redraw text only when input changed the screen or the terminal size
+        // changed; hero frames never re-send the text grid.
+        if redraw {
+            let rect = if app.is_opening_screen() {
+                app.opening_rect(cols, rows)
+            } else {
+                None
+            };
+            if hero.cell().is_some() && hero.cell() != rect {
+                hero.stop();
+            }
+            let mut will_show = hero.active();
+            if !will_show
+                && rect.is_some()
+                && hero.ready(app.display_override(), rect)
+                && hero
+                    .start(app.display_override(), rect, app.showroom_team())
+                    .is_ok()
+            {
+                will_show = true;
+            }
+            if hero.active() != will_show {
+                hero.stop();
+            }
+            app.draw(will_show)
+                .map_err(|err| format!("terminal error: {err}"))?;
+            if hero.active() {
+                // A fresh text grid was just written; place the next frame now.
+                next_frame = Some(Instant::now());
+            } else {
+                next_frame = None;
+            }
+        }
+
+        // Animation tick: only the hero image frame is rendered and sent.
+        if let Some(deadline) = next_frame {
+            let now = Instant::now();
+            if now >= deadline {
+                match hero.tick(app.showroom_team(), now) {
+                    Ok(()) => {}
+                    Err(showroom::TickError::Terminal(err)) => {
+                        return Err(format!("terminal error: {err}"));
+                    }
+                    Err(showroom::TickError::Stopped) => {
+                        hero.stop();
+                        next_frame = None;
+                        app.draw(false)
+                            .map_err(|err| format!("terminal error: {err}"))?;
+                        continue;
+                    }
+                }
+                let due = deadline + showroom::FRAME_PERIOD;
+                let after = Instant::now();
+                next_frame = Some(if due <= after {
+                    after + showroom::FRAME_PERIOD
+                } else {
+                    due
+                });
+            }
+        }
     }
 }
 
@@ -782,6 +896,48 @@ pub(crate) fn key_from_event(key: &KeyEvent) -> Option<Key> {
 }
 
 impl App {
+    /// True on the two opening screens that can host the 3D showroom hero.
+    fn is_opening_screen(&self) -> bool {
+        matches!(
+            self.screen,
+            Screen::FirstRun { .. } | Screen::MainMenu { .. }
+        )
+    }
+
+    /// Display override chosen in Settings (Auto before any Player profile).
+    fn display_override(&self) -> DisplayOverride {
+        self.profile
+            .as_ref()
+            .map_or(DisplayOverride::Auto, |profile| {
+                profile.settings.display_override
+            })
+    }
+
+    /// Team shown in the showroom hero: the Player profile's chosen team, or
+    /// the default team on first run before a profile exists.
+    fn showroom_team(&self) -> u8 {
+        showroom::hero_team(self.profile.as_ref().map(|profile| &profile.settings))
+    }
+
+    /// Right-hand column rectangle of the current opening screen at
+    /// `cols`×`rows`, computed from the same Paddock shell the draw uses; `None`
+    /// on every other screen and when the wide layout leaves no column.
+    fn opening_rect(&self, cols: usize, rows: usize) -> Option<paddock::Rect> {
+        let mut scratch = Grid::new(cols, rows);
+        match &self.screen {
+            Screen::FirstRun { .. } => {
+                let shell = paddock::begin(&mut scratch, cols, rows, None, FIRST_RUN_HINTS);
+                paddock::first_run_rect(&shell)
+            }
+            Screen::MainMenu { .. } => {
+                let header = self.header();
+                let shell = paddock::begin(&mut scratch, cols, rows, header.as_ref(), MAIN_HINTS);
+                paddock::showroom_rect(&shell)
+            }
+            _ => None,
+        }
+    }
+
     fn handle_key(&mut self, key: KeyEvent) -> Result<Flow, String> {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Ok(Flow::Quit);
@@ -1531,17 +1687,25 @@ impl App {
         })
     }
 
-    fn draw(&self) -> io::Result<()> {
-        let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 30));
-        let cols = usize::from(cols).max(1);
-        let rows = usize::from(rows).max(1);
+    /// Draws the whole Paddock grid and writes it to the terminal. With
+    /// `hero_active` the opening screens leave the showroom column empty (the
+    /// live 3D hero sits there instead of the Textmode info card).
+    fn draw(&self, hero_active: bool) -> io::Result<()> {
+        let (cols, rows) = terminal_size();
         let mut grid = Grid::new(cols, rows);
         match &self.screen {
             Screen::FirstRun { input, error } => {
-                self.draw_first_run(&mut grid, cols, rows, input, error.as_deref());
+                self.draw_first_run(&mut grid, cols, rows, input, error.as_deref(), hero_active);
             }
             Screen::MainMenu { selected, message } => {
-                self.draw_main_menu(&mut grid, cols, rows, *selected, message.as_deref());
+                self.draw_main_menu(
+                    &mut grid,
+                    cols,
+                    rows,
+                    *selected,
+                    message.as_deref(),
+                    hero_active,
+                );
             }
             Screen::CircuitPicker { selected } => {
                 self.draw_circuit_picker(&mut grid, cols, rows, *selected);
@@ -1777,7 +1941,7 @@ impl App {
 
     /// Paddock hub: branded header, Drive and Garage groups with a red
     /// selection bar, description, live context lines and a right-hand info
-    /// card (the rectangle reserved for the 3D showroom hero).
+    /// card (replaced by the live 3D showroom hero while `hero_active`).
     fn draw_main_menu(
         &self,
         grid: &mut Grid,
@@ -1785,6 +1949,7 @@ impl App {
         rows: usize,
         selected: usize,
         message: Option<&str>,
+        hero_active: bool,
     ) {
         let header = self.header();
         let shell = paddock::begin(grid, cols, rows, header.as_ref(), MAIN_HINTS);
@@ -1889,7 +2054,9 @@ impl App {
             }
             paddock::draw_wrapped(grid, body.x, y, text_w, body.bottom(), &context);
         }
-        if let Some(card_rect) = showroom {
+        if let Some(card_rect) = showroom
+            && !hero_active
+        {
             let mut lines = Self::circuit_stats_lines(next_track, next_track_geom);
             lines.push(TextLine::dim(""));
             lines.push(TextLine::accent(next_text).bold());
@@ -1916,9 +2083,9 @@ impl App {
         rows: usize,
         input: &str,
         error: Option<&str>,
+        hero_active: bool,
     ) {
-        let hints = "Enter save   Ctrl-C quit";
-        let shell = paddock::begin(grid, cols, rows, None, hints);
+        let shell = paddock::begin(grid, cols, rows, None, FIRST_RUN_HINTS);
         let body = shell.body;
         if body.is_empty() {
             return;
@@ -1936,7 +2103,7 @@ impl App {
             ],
         );
         let panel_w = if shell.wide {
-            62.min(
+            paddock::FIRST_RUN_PANEL_W.min(
                 body.w
                     .saturating_sub(paddock::COLUMN_GAP + paddock::MIN_CARD_WIDTH),
             )
@@ -1975,7 +2142,8 @@ impl App {
                 paddock::put_clipped(grid, x, y, w, "Enter saves. Ctrl-C quits.", INK_DIM, false);
             }
         }
-        if shell.wide {
+        // The live 3D showroom hero fills the right-hand column instead of the card.
+        if !hero_active && shell.wide {
             let card_x = rect.right() + paddock::COLUMN_GAP;
             let card_w = body.right().saturating_sub(card_x);
             if card_w >= paddock::MIN_CARD_WIDTH {
@@ -1985,7 +2153,7 @@ impl App {
                     &card,
                 );
             }
-        } else {
+        } else if !hero_active {
             let card_top = rect.bottom() + 1;
             let remaining = body.bottom().saturating_sub(card_top);
             if remaining >= 4 {

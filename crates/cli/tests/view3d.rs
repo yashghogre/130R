@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use engine::profile::{DisplayOverride, Profile};
-use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
 use vt100::Parser;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -30,6 +30,7 @@ enum TerminalKind {
     FakeKitty {
         keyboard_replies: bool,
         reject_shm: bool,
+        reject_frames: bool,
     },
     /// Never answers a probe (a terminal that ignores Kitty graphics).
     Silent,
@@ -39,6 +40,7 @@ fn fake_kitty() -> TerminalKind {
     TerminalKind::FakeKitty {
         keyboard_replies: true,
         reject_shm: false,
+        reject_frames: false,
     }
 }
 
@@ -94,6 +96,7 @@ struct PtyTerminal {
     child: Box<dyn Child + Send + Sync>,
     kind: TerminalKind,
     scan: Vec<u8>,
+    master: Box<dyn MasterPty + Send>,
 }
 
 impl PtyTerminal {
@@ -159,7 +162,24 @@ impl PtyTerminal {
             child,
             kind,
             scan: Vec::new(),
+            master: pair.master,
         }
+    }
+
+    /// Resizes the pseudo-terminal window and the screen model.
+    fn resize(&mut self, rows: u16, cols: u16) {
+        self.master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("resize the pseudo-terminal");
+        self.parser.set_size(
+            NonZeroU16::new(rows).expect("non-zero rows"),
+            NonZeroU16::new(cols).expect("non-zero cols"),
+        );
     }
 
     fn pump(&mut self, wait: Duration) -> Pumped {
@@ -179,7 +199,7 @@ impl PtyTerminal {
     /// Fake terminal behaviour: answer unquiet Kitty graphics commands and the
     /// Kitty keyboard flags query. Quiet frames (`q=2`) get no reply.
     fn respond(&mut self) {
-        let (keyboard_replies, reject_shm) = match self.kind {
+        let (keyboard_replies, reject_shm, reject_frames) = match self.kind {
             TerminalKind::Silent => {
                 self.scan.clear();
                 return;
@@ -187,7 +207,8 @@ impl PtyTerminal {
             TerminalKind::FakeKitty {
                 keyboard_replies,
                 reject_shm,
-            } => (keyboard_replies, reject_shm),
+                reject_frames,
+            } => (keyboard_replies, reject_shm, reject_frames),
         };
         let mut replies: Vec<Vec<u8>> = Vec::new();
         loop {
@@ -228,6 +249,10 @@ impl PtyTerminal {
                 if header.contains("t=s") && reject_shm {
                     replies.push(
                         format!("\x1b_Gi={id};EINVAL: shared memory disabled\x1b\\").into_bytes(),
+                    );
+                } else if header.contains("a=T") && reject_frames {
+                    replies.push(
+                        format!("\x1b_Gi={id};EINVAL: image frames disabled\x1b\\").into_bytes(),
                     );
                 } else {
                     replies.push(format!("\x1b_Gi={id};OK\x1b\\").into_bytes());
@@ -344,23 +369,34 @@ fn kitty_env(config_dir: &str) -> Vec<(&str, &str)> {
     ]
 }
 
-/// Finds the first complete `a=T` graphics frame in `bytes` with its header text.
-fn first_frame_header(raw: &[u8]) -> Option<String> {
+/// Every complete `a=T` graphics frame header in `raw`, in order.
+fn frame_headers(raw: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(raw);
-    for (index, _) in text.match_indices("\x1b_G") {
-        let rest = &text[index + 3..];
-        let Some(end) = rest.find("\x1b\\") else {
-            continue;
+    let mut headers = Vec::new();
+    let mut offset = 0usize;
+    while let Some(pos) = text[offset..].find("\x1b_G") {
+        let start = offset + pos + 3;
+        let Some(rel_end) = text[start..].find("\x1b\\") else {
+            break;
         };
-        let body = &rest[..end];
-        let Some((header, _)) = body.split_once(';') else {
-            continue;
-        };
-        if header.contains("a=T") {
-            return Some(header.to_string());
+        let body = &text[start..start + rel_end];
+        if let Some((header, _)) = body.split_once(';')
+            && header.contains("a=T")
+        {
+            headers.push(header.to_string());
         }
+        offset = start + rel_end + 2;
     }
-    None
+    headers
+}
+
+/// Most recent complete `a=T` frame header containing `needle` (for example
+/// `s=960` for a 3D view session frame or `c=68,r=26` for the showroom hero).
+fn last_frame_header(raw: &[u8], needle: &str) -> Option<String> {
+    frame_headers(raw)
+        .into_iter()
+        .rev()
+        .find(|header| header.contains(needle))
 }
 
 fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
@@ -368,6 +404,68 @@ fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
         .windows(needle.len())
         .filter(|w| *w == needle)
         .count()
+}
+
+/// Decodes the most recent complete `a=T` temp-file frame in `raw` whose
+/// header contains `needle`, reads its RGBA file and returns the header and
+/// pixels. None when no such frame is complete or its file is already gone.
+fn latest_tmpfile_frame(raw: &[u8], needle: &str) -> Option<(String, Vec<u8>)> {
+    use base64::Engine as _;
+    let text = String::from_utf8_lossy(raw);
+    let mut last: Option<(String, String)> = None;
+    let mut offset = 0usize;
+    while let Some(pos) = text[offset..].find("\x1b_G") {
+        let start = offset + pos + 3;
+        let Some(rel_end) = text[start..].find("\x1b\\") else {
+            break;
+        };
+        let body = &text[start..start + rel_end];
+        if let Some((header, payload)) = body.split_once(';')
+            && header.contains("a=T")
+            && header.contains("t=t")
+            && header.contains(needle)
+        {
+            last = Some((header.to_string(), payload.to_string()));
+        }
+        offset = start + rel_end + 2;
+    }
+    let (header, payload) = last?;
+    let path = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(payload.as_bytes())
+            .ok()?,
+    )
+    .ok()?;
+    let pixels = fs::read(path).ok()?;
+    Some((header, pixels))
+}
+
+/// Counts saturated red and blue/cyan pixels in an RGBA frame. The car livery
+/// fills a large part of the hero, while the studio floor and backdrop are
+/// low-saturation slate/navy and the thin accent ring is small, so a team
+/// change moves these counts by thousands of pixels.
+fn livery_pixel_counts(pixels: &[u8]) -> (usize, usize) {
+    let mut red = 0usize;
+    let mut blue = 0usize;
+    for px in pixels.as_chunks::<4>().0 {
+        let (r, g, b) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
+        if r > 110 && r > g * 2 + 20 && r > b * 2 + 20 {
+            red += 1;
+        } else if b > 110 && b > r + 40 && (g > 60 || b > r * 2) {
+            blue += 1;
+        }
+    }
+    (red, blue)
+}
+
+/// Temp-directory names matching the presenter's per-process frame folder.
+fn frame_temp_leftovers(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .expect("read temp dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("130r-tty-graphics-protocol"))
+        .collect()
 }
 
 /// Kitty keyboard protocol press, repeat and release sequences for a plain
@@ -487,29 +585,36 @@ fn fake_kitty_terminal_gets_the_3d_view_with_valid_framing_hud_cameras_and_clean
     let config = dir.path().to_str().expect("utf-8 config dir");
     let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
 
-    // The Paddock hub renders in the wide two-column layout as terminal text
-    // even on a 3D-capable terminal; no Kitty graphics are sent before a session.
+    // The Paddock hub renders its text in the wide two-column layout; on a
+    // 3D-capable terminal the live showroom hero fills the right-hand column
+    // instead of the Textmode info card.
     session.wait_for_screen(&[
         "Terminal Formula Racing",
         "Player profile: Yash",
         "DRIVE",
         "GARAGE",
-        "NEXT UP · MONZA",
-        "Controls tip",
         "Press q to quit",
     ]);
+    session.wait_for_raw("showroom hero frame", |raw| {
+        last_frame_header(raw, "c=68,r=26").is_some()
+    });
+    let screen = session.screen();
     assert!(
-        !session.raw_text().contains("\x1b_G"),
-        "the Paddock menu must stay terminal text with no graphics escape before a session"
+        !screen.contains("NEXT UP · MONZA") && !screen.contains("Controls tip"),
+        "the info card must not be drawn under the active showroom hero:\n{screen}"
+    );
+    assert!(
+        session.raw_text().contains("\x1b_Ga=q,i=31,"),
+        "the active graphics probe runs on entering the 3D-capable menu"
     );
 
     enter_time_trial(&mut session);
     session.wait_for_raw("first 3D view frame", |raw| {
-        first_frame_header(raw).is_some()
+        last_frame_header(raw, "s=960").is_some()
     });
-    // The frame carries the fixed image id, raw RGBA, the cell rectangle and
-    // local shared memory, and is wrapped in DEC 2026 synchronized output.
-    let header = first_frame_header(&session.raw).expect("a full frame header was sent");
+    // The session frame carries the fixed image id, raw RGBA, the cell
+    // rectangle and local shared memory, and is wrapped in DEC 2026 sync.
+    let header = last_frame_header(&session.raw, "s=960").expect("a session frame header was sent");
     for key in [
         "a=T", "f=32", "s=960", "v=540", "t=s", "i=1", "C=1", "c=", "r=",
     ] {
@@ -637,7 +742,7 @@ fn three_d_view_beginner_scheme_shows_racing_line_hud_and_reduced_keys() {
     ]);
     session.send(b"\r");
     session.wait_for_raw("first Beginner 3D view frame", |raw| {
-        first_frame_header(raw).is_some()
+        last_frame_header(raw, "s=960").is_some()
     });
     session.wait_for_screen(&[
         "130R | Monza | Time Trial | Beginner",
@@ -887,6 +992,7 @@ fn refused_shared_memory_steps_to_temp_files_and_cleans_them_up() {
     let kind = TerminalKind::FakeKitty {
         keyboard_replies: true,
         reject_shm: true,
+        reject_frames: false,
     };
     let mut session = PtyTerminal::spawn(&[], &env, kind, 30, 120);
     enter_time_trial(&mut session);
@@ -1151,7 +1257,7 @@ fn three_d_view_shows_pit_box_stop_release_hud_and_damage_repair() {
     session.send(b"\r");
 
     session.wait_for_raw("first pit 3D view frame", |raw| {
-        first_frame_header(raw).is_some()
+        last_frame_header(raw, "s=960").is_some()
     });
     // Top HUD rows around the image: title, pit prompts, limiter, damage.
     session.wait_for_screen(&[
@@ -1191,7 +1297,7 @@ fn three_d_view_hud_shows_2026_controls_and_mfd_rows() {
     let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
     enter_time_trial(&mut session);
     session.wait_for_raw("first 3D view frame", |raw| {
-        first_frame_header(raw).is_some()
+        last_frame_header(raw, "s=960").is_some()
     });
     session.wait_for_screen(&[
         "Chase camera",
@@ -1312,7 +1418,7 @@ fn monaco_can_be_selected_from_the_circuit_picker_and_renders_in_the_3d_view() {
     ]);
     session.send(b"\r");
     session.wait_for_raw("first Monaco 3D view frame", |raw| {
-        first_frame_header(raw).is_some()
+        last_frame_header(raw, "s=960").is_some()
     });
     session.wait_for_screen(&[
         "130R | Monaco | Time Trial | Advanced",
@@ -1320,7 +1426,7 @@ fn monaco_can_be_selected_from_the_circuit_picker_and_renders_in_the_3d_view() {
         "Chase camera",
         "C cycles camera",
     ]);
-    let header = first_frame_header(&session.raw).expect("a full frame header was sent");
+    let header = last_frame_header(&session.raw, "s=960").expect("a session frame header was sent");
     for key in ["a=T", "f=32", "s=960", "v=540", "i=1"] {
         assert!(
             header.contains(key),
@@ -1379,7 +1485,7 @@ fn three_d_view_heavy_rain_selection_shows_wet_hud_and_wet_scene_stats() {
     session.send(b"\r");
 
     session.wait_for_raw("first Heavy rain 3D view frame", |raw| {
-        first_frame_header(raw).is_some()
+        last_frame_header(raw, "s=960").is_some()
     });
     session.wait_for_screen(&[
         "130R | Monza | Time Trial | Advanced",
@@ -1525,7 +1631,7 @@ fn three_d_view_quick_race_shows_grid_lights_twenty_cars_hud_and_results() {
     session.send(b"\r");
 
     session.wait_for_raw("first race 3D view frame", |raw| {
-        first_frame_header(raw).is_some()
+        last_frame_header(raw, "s=960").is_some()
     });
     // Top HUD rows around the image show the Quick Race title and the start
     // sequence: pre-start window, five lights one per second, launch guidance.
@@ -1714,7 +1820,7 @@ fn three_d_view_grand_prix_shows_qualifying_out_lap_flying_lap_and_results_from_
     // Qualifying in the 3D view: the first frame is a valid Kitty image and the
     // top HUD rows show the out-lap phase and the running out-lap timer.
     session.wait_for_raw("first Qualifying 3D view frame", |raw| {
-        first_frame_header(raw).is_some()
+        last_frame_header(raw, "s=960").is_some()
     });
     session.wait_for_screen(&[
         "130R | Monza | Grand Prix Qualifying | Beginner | Pro | Yash (Asterion Motorsport)",
@@ -1916,7 +2022,7 @@ fn three_d_view_career_runs_round_intro_qualifying_race_results_and_standings() 
 
     // Qualifying renders in the 3D view with the Career Qualifying title.
     session.wait_for_raw("first Career Qualifying 3D view frame", |raw| {
-        first_frame_header(raw).is_some()
+        last_frame_header(raw, "s=960").is_some()
     });
     session.wait_for_screen(&[
         "130R | Monza | Career Qualifying | Beginner | Pro | Yash (Asterion Motorsport)",
@@ -2210,7 +2316,7 @@ fn release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_
     session.wait_for_screen(&["Select starting Compound", "Weather: Dry", "Enter start"]);
     session.send(b"\r");
     session.wait_for_raw("first 3D view frame", |raw| {
-        first_frame_header(raw).is_some()
+        last_frame_header(raw, "s=960").is_some()
     });
     session.wait_for_screen(&[
         "130R | Monza | Time Trial | Beginner",
@@ -2334,7 +2440,7 @@ fn three_d_view_time_trial_ghost_and_records_survive_restarts() {
         "130R | Monza | Time Trial | Advanced | Asterion Motorsport",
     ]);
     session.wait_for_raw("ghost 3D view frames", |raw| {
-        first_frame_header(raw).is_some() && String::from_utf8_lossy(raw).contains("GHOST")
+        last_frame_header(raw, "s=960").is_some() && String::from_utf8_lossy(raw).contains("GHOST")
     });
     assert!(
         session.screen().contains("GHOST"),
@@ -2377,7 +2483,7 @@ fn three_d_view_time_trial_ghost_and_records_survive_restarts() {
     enter_time_trial(&mut second);
     second.wait_for_screen(&["GHOST", "SPEED"]);
     second.wait_for_raw("relaunched ghost 3D view frames", |raw| {
-        first_frame_header(raw).is_some() && String::from_utf8_lossy(raw).contains("GHOST")
+        last_frame_header(raw, "s=960").is_some() && String::from_utf8_lossy(raw).contains("GHOST")
     });
     second.send(b"\x1b");
     second.wait_for_screen(&["PAUSED - session clock frozen.", "Q quit session"]);
@@ -2405,7 +2511,7 @@ fn three_d_view_completed_lap_writes_the_record_and_ghost_to_the_profile() {
     enter_time_trial(&mut session);
     session.wait_for_screen(&["LAST 0:00.", "BEST 0:00."]);
     session.wait_for_raw("3D view frames before the lap", |raw| {
-        first_frame_header(raw).is_some()
+        last_frame_header(raw, "s=960").is_some()
     });
     let saved = Profile::load_from_dir(dir.path())
         .expect("load saved profile")
@@ -2436,4 +2542,795 @@ fn three_d_view_completed_lap_writes_the_record_and_ghost_to_the_profile() {
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
     session.drain_after_exit();
     session.assert_terminal_restored();
+}
+
+// ---------------------------------------------------------------------------
+// 3D showroom hero on the opening screens (first run and main menu).
+// ---------------------------------------------------------------------------
+
+/// Main-menu hero frame header at 120x30 cells: the 68x26 right column renders
+/// at 680x520 pixels and travels over shared memory by default.
+const SHOWROOM_MAIN_KEYS: [&str; 9] = [
+    "a=T", "f=32", "s=680", "v=520", "t=s", "i=1", "C=1", "c=68", "r=26",
+];
+
+#[test]
+fn showroom_hero_animates_at_a_fixed_rectangle_and_cleans_up_on_quit() {
+    let dir = TempDir::new("showroom-anim");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+
+    session.wait_for_screen(&[
+        "Terminal Formula Racing",
+        "Player profile: Yash",
+        "DRIVE",
+        "GARAGE",
+        "Press q to quit",
+    ]);
+    session.wait_for_raw("first showroom hero frame", |raw| {
+        last_frame_header(raw, "c=68,r=26").is_some()
+    });
+    let first = last_frame_header(&session.raw, "c=68,r=26").expect("a showroom frame header");
+    for key in SHOWROOM_MAIN_KEYS {
+        assert!(
+            first.contains(key),
+            "missing {key} in showroom frame header {first}"
+        );
+    }
+    assert!(
+        !first.contains("q=2"),
+        "the first frame on a medium is unquiet for the reply handshake: {first}"
+    );
+
+    // Placement: DEC 2026 sync, cursor at the right-column top-left cell (row
+    // 3, column 52), then the image escape. The info card is not drawn under
+    // the active hero; the menu text stays as terminal text.
+    let raw = session.raw_text();
+    assert!(
+        raw.contains("\x1b[?2026h\x1b[3;52H\x1b_Ga=T"),
+        "showroom frames must place the image at the showroom rectangle inside DEC 2026 sync"
+    );
+    assert!(
+        raw.contains("\x1b_Ga=q,i=31,"),
+        "the 3D-capable menu runs the active graphics probe"
+    );
+    let screen = session.screen();
+    assert!(screen.contains("Time Trial") && screen.contains("Settings"));
+    assert!(
+        !screen.contains("NEXT UP · MONZA") && !screen.contains("Controls tip"),
+        "the Textmode info card must not be drawn under the active hero:\n{screen}"
+    );
+
+    // Frames keep arriving while the menu is idle, quiet after the handshake,
+    // and never re-send the text grid.
+    let frames_before = count_occurrences(&session.raw, b"c=68,r=26");
+    let clears_before = count_occurrences(&session.raw, b"\x1b[2J");
+    session.wait_for_raw("steady-state showroom frames", |raw| {
+        count_occurrences(raw, b"c=68,r=26") >= frames_before + 6
+    });
+    let after = session.raw[session.raw.len().saturating_sub(1024)..].to_vec();
+    assert!(
+        count_occurrences(&after, b"q=2") > 0,
+        "steady-state showroom frames must be quiet (q=2)"
+    );
+    assert_eq!(
+        count_occurrences(&session.raw, b"\x1b[2J"),
+        clears_before,
+        "hero frames must not re-send the full text grid"
+    );
+
+    // Keys still work while the hero animates: Down moves the selection and
+    // redraws the text once, then the hero resumes at the same rectangle.
+    session.send(b"\x1b[B");
+    session.wait_for_screen(&[
+        "> Quick Race",
+        "Pick circuit, Race distance, AI difficulty and",
+    ]);
+    assert_eq!(
+        count_occurrences(&session.raw, b"\x1b[2J"),
+        clears_before + 1,
+        "a key redraws the text grid once, not on every hero frame"
+    );
+    let frames_after_key = count_occurrences(&session.raw, b"c=68,r=26");
+    session.wait_for_raw("hero frames continue after a key", |raw| {
+        count_occurrences(raw, b"c=68,r=26") >= frames_after_key + 4
+    });
+
+    // Quit: delete the image after the last frame and restore the terminal.
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+    let raw = session.raw_text();
+    let last_frame = raw.rfind("\x1b_Ga=T").expect("showroom frames were sent");
+    let last_delete = raw
+        .rfind("\x1b_Ga=d,d=A")
+        .expect("the showroom image must be deleted on quit");
+    assert!(
+        last_delete > last_frame,
+        "delete-all must follow the last showroom frame"
+    );
+}
+
+#[test]
+fn showroom_hero_stops_before_pickers_and_restores_on_return() {
+    let dir = TempDir::new("showroom-pickers");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.wait_for_raw("showroom frames on the main menu", |raw| {
+        count_occurrences(raw, b"c=68,r=26") >= 2
+    });
+
+    // Enter opens the Time Trial circuit picker: the image is deleted before
+    // the picker text is drawn, and no showroom frame follows it.
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "> Monza", "Esc back"]);
+    let raw = session.raw_text();
+    let last_frame = raw
+        .rfind("\x1b_Ga=T")
+        .expect("showroom frames before the picker");
+    let delete_pos = raw
+        .rfind("\x1b_Ga=d,d=A")
+        .expect("delete-all when leaving the menu for a picker");
+    let picker_text = raw.rfind("Select circuit").expect("picker text");
+    assert!(
+        delete_pos > last_frame,
+        "the showroom image must be deleted when entering the picker"
+    );
+    assert!(
+        picker_text > delete_pos,
+        "delete-all happens before the picker screen is drawn"
+    );
+    assert!(
+        !raw[delete_pos..].contains("\x1b_Ga=T"),
+        "no showroom frame may be sent while a picker is open"
+    );
+
+    // Esc returns to the main menu: a fresh hero starts and animates again.
+    let before_return = session.raw.len();
+    session.send(b"\x1b");
+    session.wait_for_screen(&["Player profile: Yash", "DRIVE", "Press q to quit"]);
+    session.wait_until("restored showroom frames", |session| {
+        frame_headers(&session.raw[before_return..])
+            .iter()
+            .filter(|header| header.contains("c=68,r=26"))
+            .count()
+            >= 3
+    });
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn showroom_livery_follows_the_team_chosen_in_time_trial() {
+    let dir = TempDir::new("showroom-livery");
+    seed_profile(dir.path(), "Yash", None);
+    let tmp = TempDir::new("showroom-livery-tmp");
+    let log_path = dir.path().join("showroom.log");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let tmp_text = tmp.path().to_str().expect("utf-8 tmp dir");
+    let log_text = log_path.to_str().expect("utf-8 log path");
+    let mut env = kitty_env(config);
+    env.extend([
+        ("TMPDIR", tmp_text),
+        ("130R_TRANSPORT", "tmpfile"),
+        ("130R_DEBUG_LOG", log_text),
+    ]);
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+    session.wait_for_screen(&["Player profile: Yash", "■ Asterion Motorsport"]);
+
+    // Team 0 (Asterion Motorsport) is red: read the newest temp-file hero
+    // frame's real RGBA pixels and count saturated livery colours.
+    session.wait_until("readable temp-file showroom frame for team 0", |session| {
+        latest_tmpfile_frame(&session.raw, "c=68,r=26").is_some()
+    });
+    let (header, before_pixels) =
+        latest_tmpfile_frame(&session.raw, "c=68,r=26").expect("team 0 hero frame");
+    assert!(header.contains("t=t,i=1,C=1,c=68,r=26"), "header {header}");
+    assert_eq!(before_pixels.len(), 680 * 520 * 4);
+    let (red_before, blue_before) = livery_pixel_counts(&before_pixels);
+    assert!(
+        red_before > blue_before * 3 + 2000,
+        "team 0 livery should be red: red={red_before} blue={blue_before}"
+    );
+
+    // Time Trial circuit picker -> scheme picker, Right cycles the team once
+    // (0 Asterion Motorsport -> 1 Boreal Racing), then Esc twice to the menu.
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "> Monza"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select scheme", "Team: Asterion Motorsport", "> Beginner"]);
+    session.send(b"\x1b[C");
+    session.wait_for_screen(&["Team: Boreal Racing", "Left/Right team"]);
+    session.send(b"\x1b");
+    session.wait_for_screen(&["Select circuit", "> Monza"]);
+    let before_return = session.raw.len();
+    session.send(b"\x1b");
+    session.wait_for_screen(&["Player profile: Yash", "Boreal Racing", "Press q to quit"]);
+
+    // The hero restarts with the new livery; its pixels are now blue/cyan.
+    session.wait_until("readable temp-file showroom frame for team 1", |session| {
+        latest_tmpfile_frame(&session.raw[before_return..], "c=68,r=26").is_some()
+    });
+    let (_, after_pixels) = latest_tmpfile_frame(&session.raw[before_return..], "c=68,r=26")
+        .expect("team 1 hero frame");
+    assert_eq!(after_pixels.len(), 680 * 520 * 4);
+    let (red_after, blue_after) = livery_pixel_counts(&after_pixels);
+    assert!(
+        blue_after > red_after * 2 + 2000 && blue_after > blue_before + 2000,
+        "team 1 livery should be blue/cyan: before red={red_before} blue={blue_before}, after red={red_after} blue={blue_after}"
+    );
+    assert!(
+        red_after * 3 < red_before,
+        "red livery pixels should drop after the team change: before red={red_before}, after red={red_after}"
+    );
+
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+    let log = fs::read_to_string(&log_path).expect("debug log written");
+    for needle in [
+        "showroom: start cell=68x26 at 51,2 px=680x520 team=0 primary=0.86,0.06,0.05",
+        "showroom: start cell=68x26 at 51,2 px=680x520 team=1 primary=0.05,0.16,0.48",
+        "showroom: stop frames=",
+    ] {
+        assert!(log.contains(needle), "missing {needle:?} in log:\n{log}");
+    }
+    assert!(
+        frame_temp_leftovers(tmp.path()).is_empty(),
+        "temp frames left behind: {:?}",
+        frame_temp_leftovers(tmp.path())
+    );
+}
+
+#[test]
+fn first_run_shows_the_showroom_hero_with_the_default_team_then_restarts_on_the_menu() {
+    let dir = TempDir::new("showroom-first-run");
+    let log_path = dir.path().join("showroom.log");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let log_text = log_path.to_str().expect("utf-8 log path");
+    let mut env = kitty_env(config);
+    env.push(("130R_DEBUG_LOG", log_text));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+
+    // First run: no Player profile yet, hero shows the default team (0) in the
+    // 54x26 right-hand column at column 66, row 3.
+    session.wait_for_screen(&["WELCOME TO 130R", "Enter your name", "Enter save"]);
+    session.wait_for_raw("first-run showroom frame", |raw| {
+        last_frame_header(raw, "c=54,r=26").is_some()
+    });
+    let raw = session.raw_text();
+    assert!(
+        raw.contains("\x1b[?2026h\x1b[3;66H\x1b_Ga=T"),
+        "first-run hero must be placed at the wide welcome right column"
+    );
+    let header = last_frame_header(&session.raw, "c=54,r=26").expect("first-run hero header");
+    for key in [
+        "a=T", "f=32", "s=540", "v=520", "i=1", "C=1", "c=54", "r=26",
+    ] {
+        assert!(
+            header.contains(key),
+            "missing {key} in first-run hero header {header}"
+        );
+    }
+    assert!(
+        !session.screen().contains("PLAYER PROFILE"),
+        "the Player profile card is not drawn under the active hero:\n{}",
+        session.screen()
+    );
+
+    // Enter saves the profile and opens the main menu: the hero restarts in
+    // the 68x26 main-menu column with the same default team.
+    let before_menu = session.raw.len();
+    session.send(b"Yash\r");
+    session.wait_for_screen(&["Player profile: Yash", "DRIVE", "Press q to quit"]);
+    session.wait_until("main-menu hero after first run", |session| {
+        frame_headers(&session.raw[before_menu..])
+            .iter()
+            .filter(|header| header.contains("c=68,r=26"))
+            .count()
+            >= 2
+    });
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+    let log = fs::read_to_string(&log_path).expect("debug log written");
+    assert!(
+        log.contains("showroom: start cell=54x26 at 65,2 px=540x520 team=0"),
+        "log:\n{log}"
+    );
+    assert!(
+        log.contains("showroom: start cell=68x26 at 51,2 px=680x520 team=0"),
+        "log:\n{log}"
+    );
+}
+
+#[test]
+fn forced_textmode_keeps_the_info_card_and_sends_no_graphics() {
+    let dir = TempDir::new("showroom-forced-textmode");
+    seed_profile(dir.path(), "Yash", Some(DisplayOverride::Textmode));
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+    session.wait_for_screen(&[
+        "Player profile: Yash",
+        "NEXT UP · MONZA",
+        "Controls tip",
+        "Press q to quit",
+    ]);
+    assert!(
+        !session.raw_text().contains("\x1b_G"),
+        "forced Textmode must neither probe nor send any graphics escape"
+    );
+    session.send(b"\x1b[B");
+    session.wait_for_screen(&["> Quick Race"]);
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn unsupported_terminal_keeps_the_info_card_with_no_graphics_and_stays_usable() {
+    let dir = TempDir::new("showroom-unsupported");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let env = [
+        ("130R_CONFIG_DIR", config),
+        ("TERM", "xterm-256color"),
+        ("TERM_PROGRAM", "Apple_Terminal"),
+        ("TERM_PROGRAM_VERSION", "470"),
+        ("COLORTERM", ""),
+    ];
+    let mut session = PtyTerminal::spawn(&[], &env, TerminalKind::Silent, 30, 120);
+    session.wait_for_screen(&[
+        "Player profile: Yash",
+        "NEXT UP · MONZA",
+        "5.793 km · 8 corners · clockwise",
+        "Controls tip",
+        "Press q to quit",
+    ]);
+    assert_eq!(
+        count_occurrences(&session.raw, b"\x1b_G"),
+        0,
+        "an unsupported terminal must not receive any Kitty graphics escape"
+    );
+    session.send(b"\x1b[B");
+    session.wait_for_screen(&["> Quick Race"]);
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn narrow_and_short_terminals_skip_the_hero_and_show_the_single_column_menu() {
+    for (label, rows, cols) in [("narrow", 24u16, 80u16), ("short", 20, 120)] {
+        let dir = TempDir::new(&format!("showroom-{label}"));
+        seed_profile(dir.path(), "Yash", None);
+        let config = dir.path().to_str().expect("utf-8 config dir");
+        let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), rows, cols);
+        session.wait_for_screen(&[
+            "Asterion Motorsport  Sound: On",
+            "Next up: Time Trial at Monza",
+            "Press q to quit",
+        ]);
+        assert_eq!(
+            count_occurrences(&session.raw, b"\x1b_G"),
+            0,
+            "{label} {cols}x{rows} must not probe or send hero frames"
+        );
+        session.send(b"q");
+        assert_eq!(session.wait_for_exit().exit_code(), 0);
+        session.drain_after_exit();
+        session.assert_terminal_restored();
+    }
+}
+
+#[test]
+fn renderer_failure_falls_back_to_the_info_card_with_no_error_exit() {
+    let dir = TempDir::new("showroom-no-gpu");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config);
+    env.push(("130R_SHOWROOM_NO_GPU", "1"));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+    session.wait_for_screen(&[
+        "Player profile: Yash",
+        "NEXT UP · MONZA",
+        "Controls tip",
+        "Press q to quit",
+    ]);
+    let raw = session.raw_text();
+    assert!(
+        raw.contains("\x1b_Ga=q,i=31,"),
+        "the graphics probe still classifies the terminal before the renderer fails"
+    );
+    assert!(
+        frame_headers(&session.raw).is_empty(),
+        "no showroom frame may be sent when the renderer fails"
+    );
+    assert!(
+        !raw.contains("\x1b_Ga=d,d=A"),
+        "no image was placed, so nothing needs deleting while the menu runs"
+    );
+    // The menu stays fully usable.
+    session.send(b"\x1b[B");
+    session.wait_for_screen(&["> Quick Race"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn all_frame_media_refused_falls_back_to_the_info_card() {
+    let dir = TempDir::new("showroom-all-refused");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config);
+    env.push(("130R_TRANSPORT", "inline"));
+    let kind = TerminalKind::FakeKitty {
+        keyboard_replies: true,
+        reject_shm: false,
+        reject_frames: true,
+    };
+    let mut session = PtyTerminal::spawn(&[], &env, kind, 30, 120);
+    session.wait_for_screen(&[
+        "Player profile: Yash",
+        "NEXT UP · MONZA",
+        "Controls tip",
+        "Press q to quit",
+    ]);
+    let raw = session.raw_text();
+    let frame = raw
+        .find("\x1b_Ga=T")
+        .expect("the inline first frame was tried");
+    assert!(
+        raw[frame..].contains("t=d") && raw[frame..].contains("c=68,r=26"),
+        "the forced inline medium was tried with the showroom rectangle"
+    );
+    let delete_pos = raw
+        .rfind("\x1b_Ga=d,d=A")
+        .expect("the refused frame is deleted before falling back");
+    assert!(
+        delete_pos > frame,
+        "delete-all must follow the refused first frame"
+    );
+    assert_eq!(
+        count_occurrences(&session.raw, b"\x1b_Ga=T"),
+        1,
+        "a refused presenter is not retried on every key press"
+    );
+    session.send(b"\x1b[B");
+    session.wait_for_screen(&["> Quick Race"]);
+    assert_eq!(
+        count_occurrences(&session.raw, b"\x1b_Ga=T"),
+        1,
+        "the menu keeps the info card after navigation"
+    );
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn showroom_refused_shared_memory_steps_to_temp_files_and_cleans_up() {
+    let dir = TempDir::new("showroom-tmpfile");
+    seed_profile(dir.path(), "Yash", None);
+    let tmp = TempDir::new("showroom-tmpfile-root");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let tmp_text = tmp.path().to_str().expect("utf-8 tmp dir");
+    let mut env = kitty_env(config);
+    env.push(("TMPDIR", tmp_text));
+    let kind = TerminalKind::FakeKitty {
+        keyboard_replies: true,
+        reject_shm: true,
+        reject_frames: false,
+    };
+    let mut session = PtyTerminal::spawn(&[], &env, kind, 30, 120);
+    session.wait_until(
+        "temp-file showroom frame after shared memory refusal",
+        |session| {
+            let headers = frame_headers(&session.raw);
+            headers
+                .iter()
+                .any(|h| h.contains("t=s,i=1") && h.contains("c=68,r=26"))
+                && headers
+                    .iter()
+                    .any(|h| h.contains("t=t,i=1") && h.contains("c=68,r=26"))
+        },
+    );
+    let raw = session.raw_text();
+    assert!(raw.contains("t=s,i=1"), "shared memory is tried first");
+    assert!(raw.contains("t=t,i=1"), "then temp files");
+    session.wait_until("steady-state showroom frames on temp files", |session| {
+        frame_headers(&session.raw)
+            .iter()
+            .filter(|h| h.contains("t=t,i=1") && h.contains("c=68,r=26") && h.contains("q=2"))
+            .count()
+            >= 4
+    });
+    assert!(
+        !frame_temp_leftovers(tmp.path()).is_empty(),
+        "temp-file frames should exist while the hero runs"
+    );
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+    let raw = session.raw_text();
+    let last_frame = raw.rfind("\x1b_Ga=T").expect("showroom frames were sent");
+    let last_delete = raw.rfind("\x1b_Ga=d,d=A").expect("image deleted on quit");
+    assert!(last_delete > last_frame);
+    let leftovers = frame_temp_leftovers(tmp.path());
+    assert!(
+        leftovers.is_empty(),
+        "temp frame directory left behind: {leftovers:?}"
+    );
+}
+
+#[test]
+fn ctrl_c_with_the_showroom_active_cleans_up_temp_frames_and_restores_the_terminal() {
+    let dir = TempDir::new("showroom-ctrl-c");
+    seed_profile(dir.path(), "Yash", None);
+    let tmp = TempDir::new("showroom-ctrl-c-tmp");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let tmp_text = tmp.path().to_str().expect("utf-8 tmp dir");
+    let mut env = kitty_env(config);
+    env.extend([("TMPDIR", tmp_text), ("130R_TRANSPORT", "tmpfile")]);
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+    session.wait_until("temp-file showroom frames", |session| {
+        frame_headers(&session.raw)
+            .iter()
+            .filter(|h| h.contains("t=t,i=1") && h.contains("c=68,r=26"))
+            .count()
+            >= 2
+    });
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+    let raw = session.raw_text();
+    let last_frame = raw.rfind("\x1b_Ga=T").expect("showroom frames were sent");
+    let last_delete = raw
+        .rfind("\x1b_Ga=d,d=A")
+        .expect("images deleted on Ctrl-C");
+    assert!(
+        last_delete > last_frame,
+        "images must be deleted after the last showroom frame on Ctrl-C"
+    );
+    let leftovers = frame_temp_leftovers(tmp.path());
+    assert!(
+        leftovers.is_empty(),
+        "temp frames left behind: {leftovers:?}"
+    );
+}
+
+#[test]
+fn panic_after_title_with_the_showroom_active_deletes_images_and_restores_the_terminal() {
+    let dir = TempDir::new("showroom-panic");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config);
+    env.push(("130R_PANIC_AFTER_TITLE", "1"));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 101, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+    let raw = session.raw_text();
+    let last_frame = raw
+        .rfind("\x1b_Ga=T")
+        .expect("the showroom rendered before panicking");
+    let last_delete = raw
+        .rfind("\x1b_Ga=d,d=A")
+        .expect("the panic hook must delete the showroom image");
+    assert!(
+        last_delete > last_frame,
+        "delete-all must come after the last showroom frame"
+    );
+    let header = last_frame_header(&session.raw, "c=68,r=26").expect("showroom frame header");
+    assert!(header.contains("i=1") && header.contains("C=1"));
+}
+
+#[test]
+fn resizing_wide_to_narrow_to_wide_stops_and_restarts_the_showroom_hero() {
+    let dir = TempDir::new("showroom-resize");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.wait_for_raw("wide showroom frames", |raw| {
+        frame_headers(raw)
+            .iter()
+            .filter(|h| h.contains("c=68,r=26"))
+            .count()
+            >= 2
+    });
+
+    // Shrink to 80x24: the hero stops, deletes its image and the narrow menu
+    // takes over with the single-column text.
+    let before_shrink = session.raw.len();
+    session.resize(24, 80);
+    session.wait_for_screen(&[
+        "Next up: Time Trial at Monza",
+        "Tip: Esc pauses a session; Q then Y returns to the Paddock.",
+    ]);
+    let narrow = session.raw_text();
+    let narrow_tail = &narrow[before_shrink.min(narrow.len())..];
+    let delete_pos = narrow_tail
+        .rfind("\x1b_Ga=d,d=A")
+        .expect("leaving the wide layout must delete the hero image");
+    assert!(
+        !narrow_tail[delete_pos..].contains("\x1b_Ga=T"),
+        "no hero frames may follow the delete when the terminal is too narrow"
+    );
+
+    // Grow back to 120x30: the hero restarts at the fixed 68x26 rectangle.
+    let before_widen = session.raw.len();
+    session.resize(30, 120);
+    session.wait_until("hero restarts after growing wide again", |session| {
+        frame_headers(&session.raw[before_widen.min(session.raw.len())..])
+            .iter()
+            .filter(|h| h.contains("c=68,r=26"))
+            .count()
+            >= 2
+    });
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn display_override_changes_in_settings_take_effect_on_return_to_the_menu() {
+    let dir = TempDir::new("showroom-display-override");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.wait_for_raw("showroom frames before settings", |raw| {
+        frame_headers(raw)
+            .iter()
+            .filter(|h| h.contains("c=68,r=26"))
+            .count()
+            >= 2
+    });
+    let probe_count = count_occurrences(&session.raw, b"\x1b_Ga=q,i=31");
+
+    // Enter Settings (sixth row) and open the Display row (fourth row).
+    for _ in 0..5 {
+        session.send(b"\x1b[B");
+    }
+    session.wait_for_screen(&["> Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Settings", "Display: Auto", "Back"]);
+    // The hero stops while Settings is open: the image is deleted and no
+    // showroom frame arrives.
+    let settings_opened = session.raw.len();
+    for _ in 0..3 {
+        session.send(b"\x1b[B");
+    }
+    session.wait_for_screen(&["> Display: Auto"]);
+    // Auto -> 3D view -> Textmode.
+    session.send(b"\x1b[C");
+    session.wait_for_screen(&["Display: 3D view", "Display set to 3D view."]);
+    session.send(b"\x1b[C");
+    session.wait_for_screen(&["Display: Textmode", "Display set to Textmode."]);
+    assert!(
+        frame_headers(&session.raw[settings_opened.min(session.raw.len())..]).is_empty(),
+        "no showroom frame may be sent while Settings is open"
+    );
+    assert!(
+        session.raw_text().contains("\x1b_Ga=d,d=A"),
+        "the showroom image is deleted when Settings opens"
+    );
+
+    // Esc back to the menu: forced Textmode keeps the info card, no hero.
+    let before_textmode_menu = session.raw.len();
+    session.send(b"\x1b");
+    session.wait_for_screen(&[
+        "Player profile: Yash",
+        "NEXT UP · MONZA",
+        "Controls tip",
+        "Press q to quit",
+    ]);
+    assert!(
+        frame_headers(&session.raw[before_textmode_menu.min(session.raw.len())..]).is_empty(),
+        "forced Textmode from Settings must not start the hero"
+    );
+
+    // Back to Settings (still highlighted on the menu), Display Textmode ->
+    // Auto, Esc: the hero returns at the fixed rectangle without probing again.
+    session.wait_for_screen(&["> Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Settings", "Display: Textmode", "Back"]);
+    for _ in 0..3 {
+        session.send(b"\x1b[B");
+    }
+    session.wait_for_screen(&["> Display: Textmode"]);
+    session.send(b"\x1b[C");
+    session.wait_for_screen(&["Display: Auto", "Display set to Auto."]);
+    let before_auto_menu = session.raw.len();
+    session.send(b"\x1b");
+    session.wait_for_screen(&["Player profile: Yash", "DRIVE", "GARAGE", "Press q to quit"]);
+    session.wait_until(
+        "hero returns after Display is set back to Auto",
+        |session| {
+            frame_headers(&session.raw[before_auto_menu.min(session.raw.len())..])
+                .iter()
+                .filter(|h| h.contains("c=68,r=26"))
+                .count()
+                >= 3
+        },
+    );
+    assert_eq!(
+        count_occurrences(&session.raw, b"\x1b_Ga=q,i=31"),
+        probe_count,
+        "returning to the menu reuses the cached graphics capability without re-probing"
+    );
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+/// Measured probe (not a pass/fail test): leaves the showroom hero running in
+/// the main menu for a few seconds in the fake-Kitty PTY and prints its
+/// sustained frame rate from the debug log. Run with:
+/// `cargo test --release -p cli --test view3d measured_probe_showroom_frame_rate -- --ignored --nocapture`
+#[test]
+#[ignore = "measured probe: run explicitly with --release --ignored --nocapture"]
+fn measured_probe_showroom_frame_rate() {
+    let dir = TempDir::new("showroom-probe");
+    seed_profile(dir.path(), "Yash", None);
+    let log_path = dir.path().join("showroom.log");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let log_text = log_path.to_str().expect("utf-8 log path");
+    let mut env = kitty_env(config);
+    env.extend([("130R_DEBUG_LOG", log_text), ("130R_TRANSPORT", "shm")]);
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+    session.wait_for_raw("first showroom frame", |raw| {
+        last_frame_header(raw, "c=68,r=26").is_some()
+    });
+    // Let the first frame handshake settle, then count frames over 4 seconds.
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(4);
+    let frames_start = count_occurrences(&session.raw, b"c=68,r=26");
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let _ = session.pump(remaining.min(Duration::from_millis(20)));
+    }
+    let frames_end = count_occurrences(&session.raw, b"c=68,r=26");
+    let wall_s = started.elapsed().as_secs_f64();
+    let measured_fps = (frames_end - frames_start) as f64 / wall_s;
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    assert!(
+        measured_fps >= 20.0,
+        "measured hero frame rate {measured_fps:.1} fps"
+    );
+    println!("measured_showroom_fps: {measured_fps:.1} over {wall_s:.2} s");
+    let log = fs::read_to_string(&log_path).expect("debug log written");
+    for line in log.lines().filter(|line| line.starts_with("showroom:")) {
+        println!("{line}");
+    }
 }

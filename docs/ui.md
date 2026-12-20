@@ -48,9 +48,12 @@ fallback), the same rule as the Textmode session view.
 
 - **Wide layout:** at least 108 columns and at least 22 rows
   (`WIDE_MIN_COLS`, `WIDE_MIN_ROWS`). The body is split into a left menu column
-  and a right-hand info card with a 2-column gap. Setup and Career lists size
-  the left column to their widest row (up to 66 columns for the 17-character
-  labels) and give the rest to the card.
+  and a right-hand info card with a 2-column gap. The main menu reserves a
+  48-column left column and first run a 62-column welcome panel; on a
+  3D-view capable terminal the right column shows the live showroom hero in
+  place of the info card. Setup and Career lists size the left column to their
+  widest row (up to 66 columns for the 17-character labels) and give the rest
+  to the card.
 - **Narrow layout:** every other size, including 80×24 and short terminals.
   Everything is one column: list panel, description, notes, message, then the
   info card if at least four rows remain. In the main menu the right-hand card
@@ -98,9 +101,10 @@ tagline, "Welcome to 130R.", the helper text
 block cursor), the inline validation error
 `Name must be 1-16 printable characters.` in red, and `Enter saves. Ctrl-C
 quits.` A `PLAYER PROFILE` card on the right (wide) or below (narrow) explains
-what the Player profile stores. Enter saves and goes to the main menu; Ctrl-C
-quits. The same name rules apply; Settings → Rename uses the same panel with a
-`RENAME` card and Esc cancels.
+what the Player profile stores; on a 3D-view capable terminal with the wide
+layout the showroom hero fills the right-hand column instead of the card. Enter
+saves and goes to the main menu; Ctrl-C quits. The same name rules apply;
+Settings → Rename uses the same panel with a `RENAME` card and Esc cancels.
 
 ## Main-menu hub
 
@@ -119,20 +123,77 @@ The main menu is the Paddock hub:
     audio is unavailable.
   - Narrow layouts add `Next up: ...` with circuit length and corner count and
     a controls tip.
-- **Info card (wide/Textmode):** `NEXT UP · <CIRCUIT>` with a mini track map
+- **Showroom hero (wide 3D view):** the live 3D showroom in the right-hand
+  column, replacing the Info card (see below).
+- **Info card (wide/Textmode, or when the hero is unavailable):** `NEXT UP · <CIRCUIT>` with a mini track map
   drawn from the shipped track pack (road, pit lane, sector gates, start line
   and bridges; wet weather draws wet asphalt and rain marks), circuit stats
   (length in km, corners, direction, official race distance), the next-up line
   and a controls tip. The next circuit is the active Career's next round when a
   season is under way, otherwise Time Trial at Monza.
 
-### Showroom hook for the 3D hero
+### 3D showroom hero
 
-`paddock::showroom_rect(&shell)` returns the right-hand card rectangle of the
-wide main menu. Today the Textmode info card is drawn in that rectangle and no
-Kitty graphics are sent from any Paddock screen. The 3D showroom hero replaces
-the card in the same rectangle on 3D-capable wide terminals; narrow terminals,
-Textmode and forced Textmode keep the info card.
+On a 3D-view capable terminal with a wide enough window, the opening screens
+(first run and main menu) show a live 3D showroom hero in the right-hand
+column instead of the Textmode info card. Everything else stays terminal text:
+the header, menu panel, descriptions, live context lines and footer hints are
+unchanged, and the hero covers only the right column's cell rectangle.
+
+- **Scene:** the procedural Spec car in the player's chosen team livery (with
+  the bright yellow player marker) on a clean dark slate studio floor and navy
+  backdrop, with a thin racing-red accent ring, a soft shadow and a slow
+  key-light sweep. The car turns gently on a 24 s turntable; the key light
+  sweeps back and forth over 20 s. Details in
+  [3d-view.md](3d-view.md#showroom-hero-paddock-opening-screens).
+- **Placement:** the main menu uses `paddock::showroom_rect(&shell)` (after
+  the 48-column menu plus the 2-column gap); first run uses
+  `paddock::first_run_rect(&shell)` (after the 62-column welcome panel plus
+  the 2-column gap, over the full body height). At 120×30 the main-menu hero
+  occupies 68×26 cells at column 51, row 2 (rendered at 680×520 px) and the
+  first-run hero 54×26 cells at column 65, row 2 (540×520 px). The pixel size
+  follows the cell rectangle's 1:2 cell aspect so the image is not stretched.
+  The Textmode info card (`NEXT UP · ...` on the main menu, `PLAYER PROFILE`
+  on first run) is not drawn under an active hero.
+- **Size gates and fallbacks:** the hero needs the wide layout (at least 108
+  columns and 22 rows) and a right column of at least 38 columns × 16 rows
+  (`showroom::MIN_COLS` / `MIN_ROWS`; the wide layout always meets this).
+  Narrow or short terminals keep the single-column menu with the `Next up`
+  line and no graphics. Forced Textmode (Settings → Display → Textmode), an
+  unsupported terminal, a failed graphics probe, a renderer that cannot be
+  created, or a presenter whose every medium is refused all silently keep the
+  Textmode info card; the menu stays fully usable and the exit code stays 0.
+- **Livery source:** `profile.settings.team` (0..10), the team chosen in the
+  Time Trial scheme picker (Left/Right) and the setup team rows. The hero
+  reads it live and restarts with the new livery after returning to the menu.
+  On first run no Player profile exists yet, so the hero shows the default
+  team (team 0, Asterion Motorsport).
+- **Animation and input:** while the hero is live the opening-screen loop
+  polls crossterm events with a deadline to the next frame (target 30 fps,
+  `showroom::TARGET_FPS`). Idle frames send only the hero image inside DEC
+  2026 synchronized output; the text grid is redrawn only when a key changes
+  the screen, the terminal is resized, or the hero starts or stops. Keys are
+  read between frame deadlines and are never blocked by animation; first-run
+  typing, menu navigation, display override changes and quit behave exactly as
+  before. With the hero inactive the loop blocks on input as before.
+- **Lifecycle:** entering any picker, Settings, Records, Career screen or a
+  session deletes the hero image (`ESC_Ga=d,d=A`), closes its presenter
+  (cleaning shared-memory objects and temp files) and drops its renderer before
+  the new screen draws; returning to the main menu starts a fresh hero.
+  Resizing out of the wide layout or changing its rectangle stops the hero and
+  restores the Textmode layout; growing back wide starts it again. Leaving
+  Settings with Display changed applies the new override on the menu. Quit,
+  Ctrl-C and panics delete images, clean up presenter resources and restore the
+  terminal through the same `TerminalGuard` / panic-hook path as the 3D view.
+  `130R_PANIC_AFTER_TITLE` (debug builds) panics with the hero active after
+  the first draw.
+- **Test hooks:** no new hook is needed for normal operation; tests reuse
+  `130R_DEBUG_LOG` (logs `showroom: start ... team=... primary=...`,
+  `showroom: livery ...`, `showroom: first frame OK on ...` and
+  `showroom: stop frames=... elapsed=... fps=... work_p50_ms=... work_p95_ms=...`),
+  `130R_TRANSPORT` and `TMPDIR`. The debug-build hook
+  `130R_SHOWROOM_NO_GPU=1` makes showroom renderer creation fail so a PTY test
+  can cover the renderer-failure fallback.
 
 ## Screen-by-screen context
 
@@ -162,15 +223,26 @@ app everywhere.
 
 - Unit tests in `paddock.rs` cover wide/narrow layout thresholds, the red
   selection bar in 24-bit and 256-colour modes, header contents at 120 and 80
-  columns, a narrow selection page at 80×24, word wrapping, splash frames and
-  panel clearing. `textmode.rs` tests keep the palette and mini-map reuse
-  covered.
+  columns, the showroom/first-run right-column rectangles, a narrow selection
+  page at 80×24, word wrapping, splash frames and panel clearing. `textmode.rs`
+  tests keep the palette and mini-map reuse covered. Headless showroom tests in
+  `showroom.rs` cover the frame layout, size gates and capability/fallback
+  decisions; `render/showroom.rs` tests cover the studio mesh, camera framing
+  through a full turntable turn, turntable and light-sweep math, and the frame
+  look.
 - PTY tests in `crates/cli/tests/terminal.rs` cover the splash (visible, any key
   skips, auto-advance, `130R_SKIP_SPLASH=1`), the main-menu hub (groups,
   descriptions, live context, mini map and info card, Career next-up), narrow
   80×24 menus/pickers/settings/records/career tables, 24-bit and 256-colour
   menu output, and keep every existing first-run, rename, settings, records,
   Time Trial, Quick Race, Grand Prix and Career flow. Fake-Kitty PTY tests in
-  `crates/cli/tests/view3d.rs` check that the Paddock hub stays terminal text
-  with no graphics escapes before a session and run every 3D-view menu flow on
-  the new layout.
+  `crates/cli/tests/view3d.rs` cover the showroom hero: fixed rectangle and
+  cell placement, idle animation frames with no text-grid resends, key input
+  while animating, livery change through the Time Trial team picker (checked
+  on real frame pixels and the debug log), first run with the default team,
+  stop before pickers and restore on return, display override changes in
+  Settings, wide → narrow → wide resize, cleanup on quit / Ctrl-C / panic, and
+  the fallback paths (forced Textmode, unsupported terminal, narrow and short
+  terminals, renderer failure hook, refused shared memory → temp file, all
+  media refused → info card). They also run every 3D-view menu flow on the new
+  layout.
