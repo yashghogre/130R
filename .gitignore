@@ -1,0 +1,8 @@
+# Local agent workspace: specs, tickets, research
+.devlocal/
+
+# Rust build output
+/target/
+
+# macOS
+.DS_Store
