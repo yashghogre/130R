@@ -2,12 +2,17 @@
 //! emitted bytes with a terminal screen model, and checks what the player sees.
 #![cfg(unix)]
 
+use std::fs;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use one30r_core::input::{Action, Key, Layout};
+use one30r_core::profile::{Camera, DisplayOverride, Profile, ResolutionTier, profile_path};
 use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
 use vt100::Parser;
 
@@ -15,7 +20,55 @@ const ROWS: u16 = 24;
 const COLS: u16 = 120;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-const TITLE: &[&str] = &["Terminal F1 Racing", "Press q to quit"];
+const TITLE: &[&str] = &["Terminal F1 Racing", "Enter your name"];
+const NAME_ERROR: &str = "Name must be 1-16 printable characters.";
+const DOWN: &[u8] = b"\x1b[B";
+const UP: &[u8] = b"\x1b[A";
+const RIGHT: &[u8] = b"\x1b[C";
+const LEFT: &[u8] = b"\x1b[D";
+const ESC: &[u8] = b"\x1b";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let number = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "one30r-cli-{}-{label}-{number}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp config dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn seed_profile(dir: &Path, name: &str) {
+    Profile::new(name)
+        .expect("valid name")
+        .save_to_dir(dir)
+        .expect("save the seeded Player profile");
+}
+
+fn open_settings(session: &mut TerminalSession) {
+    // Main menu rows: Time Trial, Quick Race, Grand Prix, Career, Settings, Quit.
+    for _ in 0..4 {
+        session.send(DOWN);
+    }
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Settings", "Rename"]);
+}
 
 enum Pumped {
     Data,
@@ -37,6 +90,14 @@ impl TerminalSession {
             command.env(key, value);
         }
         Self::spawn_command(command)
+    }
+
+    /// Spawns 130r with `130R_CONFIG_DIR` pointing at `dir`.
+    fn spawn_in(dir: &Path) -> Self {
+        Self::spawn(&[(
+            "130R_CONFIG_DIR",
+            dir.to_str().expect("utf-8 temp config dir"),
+        )])
     }
 
     fn spawn_command(command: CommandBuilder) -> Self {
@@ -164,7 +225,8 @@ impl TerminalSession {
 
 #[test]
 fn title_screen_shows_and_q_quits_with_the_terminal_restored() {
-    let mut session = TerminalSession::spawn(&[]);
+    let dir = TempDir::new("title-quit");
+    let mut session = TerminalSession::spawn_in(dir.path());
 
     session.wait_for_screen(TITLE);
     assert!(
@@ -176,6 +238,8 @@ fn title_screen_shows_and_q_quits_with_the_terminal_restored() {
         "the title screen should hide the cursor"
     );
 
+    session.send(b"Yash\r");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
     session.send(b"q");
     let status = session.wait_for_exit();
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
@@ -188,14 +252,18 @@ fn title_screen_shows_and_q_quits_with_the_terminal_restored() {
 fn quitting_puts_the_terminal_back_into_cooked_mode() {
     // Run the binary under a shell that prints the pty's termios flags after
     // 130r exits, so raw-mode leftovers show up in the parsed screen.
+    let dir = TempDir::new("cooked");
     let mut command = CommandBuilder::new("sh");
     command.arg("-c");
     command.arg(r#""$1"; status=$?; stty -a; exit $status"#);
     command.arg("sh");
     command.arg(env!("CARGO_BIN_EXE_130r"));
+    command.env("130R_CONFIG_DIR", dir.path());
     let mut session = TerminalSession::spawn_command(command);
 
     session.wait_for_screen(TITLE);
+    session.send(b"Yash\r");
+    session.wait_for_screen(&["Press q to quit"]);
     session.send(b"q");
     let status = session.wait_for_exit();
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
@@ -216,7 +284,8 @@ fn quitting_puts_the_terminal_back_into_cooked_mode() {
 
 #[test]
 fn ctrl_c_quits_and_restores_the_terminal() {
-    let mut session = TerminalSession::spawn(&[]);
+    let dir = TempDir::new("ctrl-c");
+    let mut session = TerminalSession::spawn_in(dir.path());
 
     session.wait_for_screen(TITLE);
     session.send(&[0x03]);
@@ -230,11 +299,328 @@ fn ctrl_c_quits_and_restores_the_terminal() {
 
 #[test]
 fn a_panic_inside_the_terminal_ui_restores_the_terminal() {
-    let mut session = TerminalSession::spawn(&[("130R_PANIC_AFTER_TITLE", "1")]);
+    let dir = TempDir::new("panic");
+    let config_dir = dir.path().to_str().expect("utf-8 temp config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_PANIC_AFTER_TITLE", "1"),
+        ("130R_CONFIG_DIR", config_dir),
+    ]);
 
     let status = session.wait_for_exit();
     assert_eq!(status.exit_code(), 101, "exit status: {status:?}");
 
     session.drain_output();
     session.assert_terminal_restored();
+}
+
+#[test]
+fn first_run_refuses_invalid_names_saves_the_profile_and_shows_the_name() {
+    let dir = TempDir::new("first-run");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    session.wait_for_screen(TITLE);
+
+    // An empty name is refused.
+    session.send(b"\r");
+    session.wait_for_screen(&[NAME_ERROR]);
+
+    // A 17-character name is refused and stays in the prompt.
+    session.send(b"abcdefghijklmnopq\r");
+    session.wait_for_screen(&["> abcdefghijklmnopq", NAME_ERROR]);
+    assert!(
+        !profile_path(dir.path()).exists(),
+        "an invalid name must not create a Player profile"
+    );
+
+    // Clear the refused input and enter a valid name.
+    let mut clear = vec![0x7f; 17];
+    clear.extend_from_slice(b"Yash\r");
+    session.send(&clear);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit", "Settings"]);
+
+    let saved = Profile::load_from_dir(dir.path())
+        .expect("load the saved Player profile")
+        .expect("the profile file exists");
+    assert_eq!(saved.name, "Yash");
+
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn relaunch_loads_the_saved_name_and_rename_in_settings_persists() {
+    let dir = TempDir::new("rename");
+    seed_profile(dir.path(), "Yash");
+
+    let mut session = TerminalSession::spawn_in(dir.path());
+    session.wait_for_screen(&["Player profile: Yash", "Settings"]);
+    assert!(
+        !session
+            .parser
+            .screen()
+            .contents()
+            .contains("Enter your name"),
+        "relaunch must skip the name prompt"
+    );
+    open_settings(&mut session);
+
+    // Rename is the first Settings row.
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Current name: Yash",
+        "New name (1-16 printable characters):",
+    ]);
+
+    // An invalid new name is refused.
+    session.send(b"\r");
+    session.wait_for_screen(&[NAME_ERROR]);
+    session.send(b"  \r");
+    session.wait_for_screen(&[NAME_ERROR, ">   "]);
+
+    session.send(b"\x7f\x7fNewName\r");
+    session.wait_for_screen(&["Name changed to NewName.", "Player profile: NewName"]);
+
+    session.send(ESC);
+    session.wait_for_screen(&["Player profile: NewName", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    let saved = Profile::load_from_dir(dir.path())
+        .expect("load the saved Player profile")
+        .expect("the profile file exists");
+    assert_eq!(saved.name, "NewName");
+
+    // A second launch starts on the main menu with the new name.
+    let mut second = TerminalSession::spawn_in(dir.path());
+    second.wait_for_screen(&["Player profile: NewName", "Press q to quit"]);
+    assert!(
+        !second
+            .parser
+            .screen()
+            .contents()
+            .contains("Enter your name")
+    );
+    second.send(b"q");
+    assert_eq!(second.wait_for_exit().exit_code(), 0);
+}
+
+#[test]
+fn settings_rebinds_keys_persists_them_and_refuses_conflicts() {
+    let dir = TempDir::new("rebind");
+    seed_profile(dir.path(), "Yash");
+
+    let mut session = TerminalSession::spawn_in(dir.path());
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    open_settings(&mut session);
+
+    // Second row: Key bindings.
+    session.send(DOWN);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Settings - Key bindings",
+        "Column: Beginner",
+        "Throttle",
+        "Beginner",
+        "Advanced",
+        "Arrow layout",
+        "Actions 1-18 of 24",
+    ]);
+
+    // Throttle is the first row: move to the Advanced column and bind it to K.
+    session.send(RIGHT);
+    session.wait_for_screen(&["Column: Advanced"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Press a new key for Throttle (Advanced). Esc cancels."]);
+    session.send(b"k");
+    session.wait_for_screen(&["Throttle is now K in Advanced."]);
+    assert!(
+        session
+            .parser
+            .screen()
+            .contents()
+            .lines()
+            .any(|line| line.contains("Throttle") && line.contains("[K]") && line.contains("Up")),
+        "Throttle row should show [K] in Advanced; screen:\n{}",
+        session.parser.screen().contents()
+    );
+    let saved = Profile::load_from_dir(dir.path()).unwrap().unwrap();
+    assert_eq!(
+        saved
+            .settings
+            .bindings
+            .get(Layout::Advanced, Action::Throttle),
+        Some(Key::Char('K'))
+    );
+
+    // Brake already uses S; binding it to K is refused and S stays in place.
+    session.send(DOWN);
+    session.send(b"\r");
+    session.wait_for_screen(&["Press a new key for Brake (Advanced). Esc cancels."]);
+    session.send(b"k");
+    session.wait_for_screen(&["K is already bound to Throttle in Advanced. Binding not changed."]);
+    let screen = session.parser.screen().contents();
+    let brake_row = screen
+        .lines()
+        .find(|line| line.contains("Brake") && !line.contains("bias") && line.contains("[S]"))
+        .unwrap_or_else(|| panic!("Brake row not on screen:\n{screen}"));
+    assert!(brake_row.contains("[S]"), "Brake row: {brake_row}");
+    let saved = Profile::load_from_dir(dir.path()).unwrap().unwrap();
+    assert_eq!(
+        saved.settings.bindings.get(Layout::Advanced, Action::Brake),
+        Some(Key::Char('S'))
+    );
+    assert_eq!(
+        saved
+            .settings
+            .bindings
+            .get(Layout::Advanced, Action::Throttle),
+        Some(Key::Char('K'))
+    );
+
+    // Up moves back to Throttle, Left selects Beginner; bind Throttle to I there.
+    session.send(UP);
+    session.send(LEFT);
+    session.wait_for_screen(&["Column: Beginner"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Press a new key for Throttle (Beginner). Esc cancels."]);
+    session.send(b"i");
+    session.wait_for_screen(&["Throttle is now I in Beginner."]);
+    assert!(
+        session.parser.screen().contents().lines().any(|line| {
+            line.contains("Throttle") && line.contains("[I]") && line.contains(" K ")
+        }),
+        "Throttle row should show [I] in Beginner and K in Advanced; screen:\n{}",
+        session.parser.screen().contents()
+    );
+    let saved = Profile::load_from_dir(dir.path()).unwrap().unwrap();
+    assert_eq!(
+        saved
+            .settings
+            .bindings
+            .get(Layout::Beginner, Action::Throttle),
+        Some(Key::Char('I'))
+    );
+    assert_eq!(
+        saved
+            .settings
+            .bindings
+            .get(Layout::Advanced, Action::Throttle),
+        Some(Key::Char('K'))
+    );
+
+    // Scroll to the last action to show the list reaches every canonical action.
+    for _ in 0..(Action::ALL.len() - 1) {
+        session.send(DOWN);
+    }
+    session.wait_for_screen(&[
+        "Actions 7-24 of 24",
+        "Camera cycle",
+        "Pause",
+        "Arrow layout",
+    ]);
+
+    session.send(ESC);
+    session.wait_for_screen(&["Camera: Chase camera"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    // Relaunch: the rebound keys are loaded from the Player profile.
+    let mut second = TerminalSession::spawn_in(dir.path());
+    second.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    open_settings(&mut second);
+    second.send(DOWN);
+    second.send(b"\r");
+    second.wait_for_screen(&["130R - Settings - Key bindings", "Throttle"]);
+    assert!(
+        second.parser.screen().contents().lines().any(|line| {
+            line.contains("Throttle") && line.contains("[I]") && line.contains(" K ")
+        }),
+        "Throttle row should load Beginner [I] and Advanced K; screen:\n{}",
+        second.parser.screen().contents()
+    );
+    second.send(ESC);
+    second.wait_for_screen(&["Camera: Chase camera"]);
+    second.send(ESC);
+    second.wait_for_screen(&["Press q to quit"]);
+    second.send(b"q");
+    assert_eq!(second.wait_for_exit().exit_code(), 0);
+}
+
+#[test]
+fn settings_camera_display_and_resolution_cycle_and_persist() {
+    let dir = TempDir::new("display-settings");
+    seed_profile(dir.path(), "Yash");
+
+    let mut session = TerminalSession::spawn_in(dir.path());
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    open_settings(&mut session);
+
+    // Rows: Rename, Key bindings, Camera, Display, Resolution, Back.
+    session.send(DOWN);
+    session.send(DOWN);
+    session.send(b"\r");
+    session.wait_for_screen(&["Camera: T-cam", "Camera set to T-cam."]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Camera: Cockpit camera", "Camera set to Cockpit camera."]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Camera: Chase camera", "Camera set to Chase camera."]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Camera: T-cam"]);
+
+    session.send(DOWN);
+    session.send(b"\r");
+    session.wait_for_screen(&["Display: 3D view", "Display set to 3D view."]);
+    session.send(DOWN);
+    session.send(b"\r");
+    session.wait_for_screen(&["Resolution: 1280×720", "Resolution set to 1280×720."]);
+
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    let saved = Profile::load_from_dir(dir.path())
+        .expect("load the saved Player profile")
+        .expect("the profile file exists");
+    assert_eq!(saved.settings.camera, Camera::Tcam);
+    assert_eq!(saved.settings.display_override, DisplayOverride::ThreeD);
+    assert_eq!(saved.settings.resolution_tier, ResolutionTier::R720);
+
+    // Relaunch shows the saved choices in Settings.
+    let mut second = TerminalSession::spawn_in(dir.path());
+    second.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    open_settings(&mut second);
+    second.wait_for_screen(&["Camera: T-cam", "Display: 3D view", "Resolution: 1280×720"]);
+    second.send(ESC);
+    second.wait_for_screen(&["Press q to quit"]);
+    second.send(b"q");
+    assert_eq!(second.wait_for_exit().exit_code(), 0);
+}
+
+#[test]
+fn a_newer_schema_profile_refuses_to_start_and_is_left_untouched() {
+    let dir = TempDir::new("newer-schema");
+    let path = profile_path(dir.path());
+    let future = "{\n  \"schema_version\": 99,\n  \"name\": \"Future\",\n  \"settings\": {}\n}\n";
+    fs::write(&path, future).unwrap();
+
+    let mut session = TerminalSession::spawn_in(dir.path());
+    let status = session.wait_for_exit();
+    assert!(!status.success(), "exit status: {status:?}");
+    session.drain_output();
+    assert!(!session.parser.screen().alternate_screen());
+    assert_eq!(fs::read_to_string(&path).unwrap(), future);
 }
