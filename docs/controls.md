@@ -27,7 +27,10 @@ Quick Race start on **Beginner**, and Grand Prix setup uses the same defaults;
 **Settings → Key bindings** across the Beginner, Advanced and Arrow layout
 columns. **Settings → Driving keys** (`WASD` default, or `Arrows`) selects the
 driving keys for every session and view (see
-[Driving keys: WASD or Arrows](#driving-keys-wasd-or-arrows)).
+[Driving keys: WASD or Arrows](#driving-keys-wasd-or-arrows)). **Settings →
+Steering** chooses the solo steering response, **Calm** (default; calibration
+Y) or **Normal** (calibration X); multiplayer keeps the X/Y picker in the Join
+lobby (see [Steering: Normal or Calm](#steering-normal-or-calm)).
 The simulation stays deterministic: all of these controls are canonical
 `ActionState` bits logged per tick (`130RLOG4`, four bytes per tick, plus the
 Weather preset and starting Compound in the header). Compounds, Tyre wear and
@@ -176,6 +179,27 @@ Textmode and the 3D view:
   `Left` and `Right`.
 - The default stays `WASD`, so existing play and Player profiles are unchanged;
   a profile without `driving_keys` loads as `WASD` at schema 3.
+
+## Steering: Normal or Calm
+
+**Settings → Steering** selects the solo steering response; **Calm** is the
+default (including for profiles without `steering_response`) and **Normal** is
+one Enter or Left/Right press away.
+
+- **Calm** uses steering calibration Y: slower turn-in at every speed and
+  slightly less maximum lock (0.90× grip limit in Beginner, 1.15× in
+  Advanced). It is the default for new drivers.
+- **Normal** uses calibration X: the quicker reference ramp and the higher
+  Advanced lock (0.92× in Beginner, 1.25× in Advanced).
+- The setting applies to Time Trial, Quick Race, Grand Prix and Career; it
+  saves in the Player profile at once. Multiplayer lobbies still let each
+  player choose calibration X (Normal) or Y (Calm).
+
+In Beginner, `steering_assist` still limits the lock below the grip limit and
+slows turn-in. In Advanced, `steering_assist` is off, so steering lock can
+slightly exceed the grip limit and the driver manages oversteer and slides.
+Steering calibration remains distinct from `steering_assist`: calibration
+changes the base steering response in both schemes.
 
 ## Held keys and terminal key-release support
 

@@ -77,7 +77,7 @@ shares a ticket and the client pastes it.
    path is known). Five rows are yours to change:
    - **Team**: any of the 10 fictional teams; duplicates are allowed.
    - **Scheme**: Beginner or Advanced.
-   - **Steering calibration**: X or Y (same meaning as in solo play).
+   - **Steering calibration**: X or Y (X is Normal and Y is Calm in the solo Steering setting; the lobby keeps the X/Y labels).
    - **Starting compound**: Soft, Medium or Hard in dry Weather presets; wet
      presets force Intermediate or Wet tyres in the race.
    - **Ready**: `No` / `Yes`.
