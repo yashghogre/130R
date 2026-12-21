@@ -254,3 +254,64 @@ fn audio_demo_writes_a_pcm_wav_without_a_device() {
         "unknown option fails"
     );
 }
+
+#[test]
+fn npm_package_metadata_matches_the_workspace_version() {
+    let package = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../npm/package.json"
+    ));
+    assert!(
+        package.contains("\"name\": \"130r\","),
+        "package: {package}"
+    );
+    let version = format!("\"version\": \"{}\",", env!("CARGO_PKG_VERSION"));
+    assert!(package.contains(version.as_str()), "package: {package}");
+    assert!(
+        package.contains("\"description\": \"130R — Terminal Formula Racing\","),
+        "package: {package}"
+    );
+    assert!(
+        package.contains("\"license\": \"MIT OR Apache-2.0\","),
+        "package: {package}"
+    );
+    assert!(package.contains("\"130r\": \"130r\""), "package: {package}");
+    let files = concat!(
+        "\"files\": [\n",
+        "    \"130r\",\n",
+        "    \"README.md\",\n",
+        "    \"LICENSE-MIT\",\n",
+        "    \"LICENSE-APACHE\",\n",
+        "    \"ODbL-1.0.txt\"\n",
+        "  ],"
+    );
+    assert!(package.contains(files), "package: {package}");
+    assert!(
+        package.contains("\"os\": [\n    \"darwin\"\n  ],"),
+        "package: {package}"
+    );
+    assert!(
+        package.contains("\"cpu\": [\n    \"arm64\"\n  ],"),
+        "package: {package}"
+    );
+    assert!(
+        package.contains("\"url\": \"git+https://github.com/yashghogre/130r.git\","),
+        "package: {package}"
+    );
+    assert!(
+        package.contains("\"directory\": \"npm\""),
+        "package: {package}"
+    );
+
+    let odbl = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../npm/ODbL-1.0.txt"
+    ));
+    assert!(odbl.starts_with("## ODC Open Database License (ODbL)\n"));
+    assert!(odbl.contains("10.4 Choice of law."));
+    assert!(odbl.len() > 20_000, "full ODbL text is present");
+
+    let readme = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"));
+    assert!(readme.contains("© OpenStreetMap contributors"));
+    assert!(readme.contains("Open Database License"));
+}
