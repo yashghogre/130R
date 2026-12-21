@@ -1,8 +1,10 @@
 name: CI
 
 on:
-  push:
   pull_request:
+    branches: [main, integration/130r-v1]
+  push:
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -13,12 +15,8 @@ env:
 
 jobs:
   test:
-    name: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: macOS
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

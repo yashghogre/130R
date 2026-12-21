@@ -890,11 +890,11 @@ probes and the release build builds `net` and `cli` together.
 
 ### Linux and Windows
 
-Not verified locally: only `aarch64-apple-darwin` is installed on this machine.
-The crate uses no OS-specific APIs, and iroh uses rustls + ring (no system
-OpenSSL), so no extra system package is expected. The CI matrix
-(`ubuntu-latest`, `windows-latest`) must confirm compilation and default tests
-for both; the ignored probes stay skipped there.
+Not verified locally or in v1 CI: only `aarch64-apple-darwin` is installed
+on this machine and CI tests on macOS only. The crate uses no OS-specific
+APIs, and iroh uses rustls + ring (no system OpenSSL), so no extra system
+package is expected. Linux and Windows compilation and the default tests
+remain unverified for v1; the ignored probes stay skipped there.
 
 ## What is verified and what is pending
 
@@ -957,9 +957,9 @@ Not verified locally or still pending:
 - **Prediction over real internet latency/loss:** prediction runs in the CLI
   two-process Direct and relayed runs, but its reaction, correction and CPU
   numbers were measured on the simulated in-memory network and offline.
-- **Linux and Windows:** only `aarch64-apple-darwin` is installed here. CI
-  must confirm compilation and the offline tests for both; the ignored probes
-  stay skipped there.
+- **Linux and Windows:** only `aarch64-apple-darwin` is installed here and v1
+  CI tests on macOS only, so Linux and Windows compilation and the offline
+  tests remain unverified; the ignored probes stay skipped there.
 
 Intentionally out of scope in v1: authentication and anti-cheat beyond host
 authority, rejoin or spectator mode, mid-race kick, AI cars in live races and
