@@ -35,9 +35,18 @@ cargo run -p track-import
 `*.json` directly in this folder (currently `monza.json`, `suzuka.json`,
 `buddh.json`, `cota.json` and `monaco.json`) are shipped track packs
 (`130r.track-pack/1`). They are loaded and validated through the public
-library API (`engine::track::TrackPack::load`), and the CI test
+library API (`engine::track::TrackPack::load` for files and
+`TrackPack::from_json` for embedded JSON), and the CI test
 `every_shipped_track_pack_passes_validation` in
 `crates/engine/tests/track.rs` validates every shipped pack.
+
+The five shipped packs are compiled into the `130r` binary at build time
+(`include_str!` in `crates/cli/src/session_ui.rs`), so a copied or installed
+binary needs no files from this folder at run time. Each embedded pack keeps
+its ODbL provenance and attribution fields, and the attribution and ODbL
+terms above apply wherever the pack is distributed. `130R_TRACK_PATH=<file>`
+loads a specific pack file (a custom pack or a development copy) instead of
+the embedded shipped pack.
 
 Each pack is generated from its reviewed draft plus curated metadata (`monza`
 from `crates/track-author/src/monza.rs`, `suzuka` from

@@ -575,7 +575,7 @@ per-frame loop-start-to-terminal-flush measure as the table above.
 | --- | --- |
 | `130R_AUTOSTART=1` | Skip the menu and Player profile and start the Monza Time Trial directly (used for real-terminal measurements); add `130R_CIRCUIT=monaco` (or any shipped circuit key) to start another circuit instead, and `130R_WEATHER=dry\|light\|heavy` to pick a Weather preset (Dry default; wet presets force their Compound). |
 | `130R_AUTOSTART_RACE=1` | Skip the menu and Player profile and start the Monza Quick Race with the default config (Advanced, Short, Pro, Dry, team 0, grid slot 20, player parked) in the 3D view; used with `130R_BENCH_FRAMES`/`130R_FRAME_STATS` for the 20-car frame probe. |
-| `130R_TRACK_PATH=<file>` | Load a specific track pack file instead of `data/tracks/<circuit>.json` (for tests and authoring checks). |
+| `130R_TRACK_PATH=<file>` | Load a specific track pack file instead of the embedded shipped pack (for tests, custom packs and authoring checks). |
 | `130R_BENCH_FRAMES=<n>` | Leave the 3D view cleanly after presenting `n` frames. |
 | `130R_FRAME_STATS=<file>` | On exit, write adapter, Weather preset and scene wetness, transport, frame count, work p50/p95/max, start/end tier and tier changes. |
 | `130R_TRANSPORT=shm\|tmpfile\|inline` | Force one frame medium instead of the preference ladder (3D view and showroom hero). |
