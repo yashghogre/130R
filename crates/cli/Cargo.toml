@@ -16,12 +16,17 @@ path = "src/main.rs"
 # - wgpu: offscreen GPU renderer for the 3D view (Metal on macOS, Vulkan on Linux).
 # - base64 + flate2: Kitty graphics protocol payload framing and inline zlib fallback.
 # - crossterm + engine: existing terminal and simulation crates.
+# - net: multiplayer protocol, lobby and host/client loops (the CLI owns the
+#   tokio runtime for the transport backend).
+# - tokio: runtime created when multiplayer is opened and dropped on exit.
 audio = { path = "../audio" }
 base64 = "0.22"
 cpal = "0.18.2"
 crossterm = "0.29"
 engine = { path = "../engine" }
 flate2 = { version = "1", features = ["zlib-rs"] }
+net = { path = "../net" }
+tokio = { workspace = true }
 wgpu = "31"
 
 [target.'cfg(unix)'.dependencies]

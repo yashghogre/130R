@@ -27,6 +27,11 @@ use engine::roster::{TEAMS, selected_team};
 use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
 use vt100::Parser;
 
+mod common;
+use common::{
+    MENU_CAREER, MENU_GRAND_PRIX, MENU_MULTIPLAYER, MENU_QUICK_RACE, MENU_RECORDS, MENU_SETTINGS,
+};
+
 const ROWS: u16 = 24;
 const COLS: u16 = 120;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -82,8 +87,9 @@ fn seed_profile(dir: &Path, name: &str) {
 }
 
 fn open_settings(session: &mut TerminalSession) {
-    // Main menu rows: Time Trial, Quick Race, Grand Prix, Career, Records, Settings, Quit.
-    for _ in 0..5 {
+    // Main menu rows: Time Trial, Quick Race, Grand Prix, Career, Multiplayer,
+    // Records, Settings, Quit.
+    for _ in 0..MENU_SETTINGS {
         session.send(DOWN);
     }
     session.send(b"\r");
@@ -2331,7 +2337,7 @@ fn audio_disabled_runs_silently_and_settings_reports_it() {
     session.send(ESC);
     session.wait_for_screen(&["Press q to quit"]);
     // Settings returns to its own menu row; move back to Time Trial.
-    for _ in 0..5 {
+    for _ in 0..MENU_SETTINGS {
         session.send(UP);
     }
     session.wait_until("Time Trial highlighted", |screen| {
@@ -2382,7 +2388,7 @@ fn audio_thread_does_not_block_the_session_or_quit() {
     session.send(ESC);
     session.wait_for_screen(&["Press q to quit"]);
     // Settings returns to its own menu row; move back to Time Trial.
-    for _ in 0..5 {
+    for _ in 0..MENU_SETTINGS {
         session.send(UP);
     }
     session.wait_until("Time Trial highlighted", |screen| {
@@ -2479,7 +2485,9 @@ fn open_quick_race_setup(session: &mut TerminalSession) {
         "Quick Race",
         "Settings",
     ]);
-    session.send(DOWN);
+    for _ in 0..MENU_QUICK_RACE {
+        session.send(DOWN);
+    }
     session.wait_until("Quick Race highlighted on the main menu", |screen| {
         screen
             .lines()
@@ -3224,7 +3232,9 @@ fn narrow_256_colour_results_are_readable_and_use_the_colour_fallback() {
         80,
     );
     session.wait_for_screen(&["Terminal Formula Racing", "Quick Race", "Press q to quit"]);
-    session.send(DOWN);
+    for _ in 0..MENU_QUICK_RACE {
+        session.send(DOWN);
+    }
     session.wait_until("Quick Race highlighted on the main menu", |screen| {
         screen
             .lines()
@@ -3350,7 +3360,7 @@ fn seed_records_profile(dir: &Path, name: &str) {
 
 fn open_records(session: &mut TerminalSession) {
     session.wait_for_screen(&["Player profile: Yash", "Records", "Settings"]);
-    for _ in 0..4 {
+    for _ in 0..MENU_RECORDS {
         session.send(DOWN);
     }
     session.wait_until("Records highlighted on the main menu", |screen| {
@@ -3476,7 +3486,7 @@ fn records_and_ghost_persist_across_restarts_in_textmode() {
     first.send(ESC);
     first.wait_for_screen(&["Press q to quit"]);
     // Records stays selected after Esc; move back up to Time Trial.
-    for _ in 0..4 {
+    for _ in 0..MENU_RECORDS {
         first.send(UP);
     }
     first.wait_until("Time Trial highlighted", |screen| {
@@ -3523,7 +3533,7 @@ fn records_and_ghost_persist_across_restarts_in_textmode() {
     assert!(screen.contains("1:32.500"), "{screen}");
     second.send(ESC);
     second.wait_for_screen(&["Press q to quit"]);
-    for _ in 0..4 {
+    for _ in 0..MENU_RECORDS {
         second.send(UP);
     }
     second.wait_until("Time Trial highlighted", |screen| {
@@ -3700,7 +3710,7 @@ fn completed_valid_lap_writes_the_record_and_ghost_to_the_profile_for_the_next_r
     );
     second.send(ESC);
     second.wait_for_screen(&["Press q to quit"]);
-    for _ in 0..4 {
+    for _ in 0..MENU_RECORDS {
         second.send(UP);
     }
     second.wait_until("Time Trial highlighted", |screen| {
@@ -3736,8 +3746,9 @@ fn open_grand_prix_setup(session: &mut TerminalSession) {
         "Grand Prix",
         "Settings",
     ]);
-    session.send(DOWN);
-    session.send(DOWN);
+    for _ in 0..MENU_GRAND_PRIX {
+        session.send(DOWN);
+    }
     session.wait_until("Grand Prix highlighted on the main menu", |screen| {
         screen
             .lines()
@@ -4249,7 +4260,7 @@ fn highlight_career_menu(session: &mut TerminalSession) {
         "Settings",
         "Quit",
     ]);
-    for _ in 0..3 {
+    for _ in 0..MENU_CAREER {
         session.send(DOWN);
     }
     session.wait_until("Career highlighted on the main menu", |screen| {
@@ -5289,6 +5300,11 @@ fn paddock_main_menu_shows_groups_descriptions_live_context_and_info_card() {
     ]);
     session.send(DOWN);
     session.wait_for_screen(&[
+        "> Multiplayer",
+        "Host or join a live race with 2 to 8 human",
+    ]);
+    session.send(DOWN);
+    session.wait_for_screen(&[
         "> Records",
         "Best laps and sector times for every circuit",
         "Weather preset.",
@@ -5413,7 +5429,9 @@ fn narrow_80x24_menus_keep_every_essential_line_and_use_the_colour_fallback() {
     session.wait_for_screen(&["Select circuit", "> Monaco"]);
     session.send(ESC);
     session.wait_for_screen(&["Terminal Formula Racing", "Press q to quit"]);
-    session.send(DOWN);
+    for _ in 0..MENU_QUICK_RACE {
+        session.send(DOWN);
+    }
     session.wait_for_screen(&["> Quick Race"]);
     session.send(b"\r");
     session.wait_for_screen(&[
@@ -5428,7 +5446,7 @@ fn narrow_80x24_menus_keep_every_essential_line_and_use_the_colour_fallback() {
     ]);
     session.send(ESC);
     session.wait_for_screen(&["> Quick Race"]);
-    for _ in 0..4 {
+    for _ in 0..(MENU_SETTINGS - MENU_QUICK_RACE) {
         session.send(DOWN);
     }
     session.wait_for_screen(&["> Settings"]);
@@ -5498,7 +5516,7 @@ fn narrow_first_run_records_and_career_tables_fit_80x24() {
     let rec_config = rec_dir.path().to_str().expect("utf-8 temp config dir");
     let mut records = TerminalSession::spawn_sized(&[("130R_CONFIG_DIR", rec_config)], 24, 80);
     records.wait_for_screen(&["Terminal Formula Racing", "Records"]);
-    for _ in 0..4 {
+    for _ in 0..MENU_RECORDS {
         records.send(DOWN);
     }
     records.wait_for_screen(&["> Records"]);
@@ -5556,7 +5574,7 @@ fn narrow_first_run_records_and_career_tables_fit_80x24() {
     let career_config = career_dir.path().to_str().expect("utf-8 temp config dir");
     let mut hub = TerminalSession::spawn_sized(&[("130R_CONFIG_DIR", career_config)], 24, 80);
     hub.wait_for_screen(&["Terminal Formula Racing", "DRIVE", "GARAGE"]);
-    for _ in 0..3 {
+    for _ in 0..MENU_CAREER {
         hub.send(DOWN);
     }
     hub.wait_for_screen(&["> Career"]);
@@ -5639,7 +5657,7 @@ fn narrow_completed_season_end_shows_champion_rows_and_tabs_at_80x24() {
     let config = dir.path().to_str().expect("utf-8 temp config dir");
     let mut session = TerminalSession::spawn_sized(&[("130R_CONFIG_DIR", config)], 24, 80);
     session.wait_for_screen(&["Terminal Formula Racing", "DRIVE", "GARAGE"]);
-    for _ in 0..3 {
+    for _ in 0..MENU_CAREER {
         session.send(DOWN);
     }
     session.wait_for_screen(&["> Career"]);
@@ -5674,6 +5692,712 @@ fn narrow_completed_season_end_shows_champion_rows_and_tabs_at_80x24() {
     session.wait_for_screen(&["> Career", "Press q to quit"]);
     session.send(b"q");
     assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+// ---------------------------------------------------------------------------
+// Multiplayer: menu and 80x24 layout, host flow, client flow, join errors,
+// live leave confirmation and live link tags (Textmode, in-memory test
+// transport; no sockets).
+// ---------------------------------------------------------------------------
+
+/// Opens the Multiplayer hub from the main menu (Time Trial is highlighted on
+/// entry).
+fn open_multiplayer_hub(session: &mut TerminalSession) {
+    session.wait_for_screen(&[
+        "Terminal Formula Racing",
+        "Time Trial",
+        "Quick Race",
+        "Grand Prix",
+        "Career",
+        "Multiplayer",
+        "Records",
+        "Settings",
+        "Quit",
+        "Press q to quit",
+    ]);
+    for _ in 0..MENU_MULTIPLAYER {
+        session.send(DOWN);
+    }
+    session.wait_until("Multiplayer highlighted on the main menu", |screen| {
+        screen
+            .lines()
+            .any(|line| row_text(line).starts_with("> Multiplayer"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer", "Host race", "Join race"]);
+}
+
+#[test]
+fn multiplayer_menu_host_setup_and_lobby_fit_80x24_with_256_colours() {
+    let dir = TempDir::new("mp-narrow-menu");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn_sized(
+        &[
+            ("130R_CONFIG_DIR", config),
+            ("COLORTERM", ""),
+            ("130R_MP_TEST", "host"),
+            ("130R_MP_TEST_BOTS", "1"),
+            ("130R_MP_TEST_PATH", "direct"),
+        ],
+        24,
+        80,
+    );
+    session.wait_for_screen(&[
+        "Terminal Formula Racing",
+        "DRIVE",
+        "GARAGE",
+        "Time Trial",
+        "Quick Race",
+        "Grand Prix",
+        "Career",
+        "Multiplayer",
+        "Records",
+        "Settings",
+        "Quit",
+        "Press q to quit",
+    ]);
+    let menu = session.screen();
+    let line_of = |needle: &str| {
+        menu.lines()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("main menu is missing {needle:?}:\n{menu}"))
+    };
+    assert!(
+        line_of("DRIVE") < line_of("Time Trial")
+            && line_of("Career") < line_of("Multiplayer")
+            && line_of("Multiplayer") < line_of("GARAGE")
+            && line_of("GARAGE") < line_of("Records"),
+        "Multiplayer sits under DRIVE after Career and before GARAGE:\n{menu}"
+    );
+    for _ in 0..MENU_MULTIPLAYER {
+        session.send(DOWN);
+    }
+    session.wait_for_screen(&["> Multiplayer"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Multiplayer",
+        "> Host race",
+        "Join race",
+        "Live races have 2 to 8 human drivers and no AI cars.",
+        "Esc back",
+    ]);
+    assert!(
+        session.raw_text().contains("\x1b[48;5;"),
+        "256-colour fallback uses the xterm-256 selection bar"
+    );
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Multiplayer - Host setup",
+        "HOST SETUP",
+        "Circuit",
+        "Monza",
+        "Race distance",
+        "Short (3 laps)",
+        "Weather preset",
+        "Dry",
+        "Enter open lobby",
+    ]);
+    let setup = session.screen();
+    assert!(
+        setup.contains("5.793 km") || setup.contains("CIRCUIT · MONZA"),
+        "host setup keeps its circuit card visible at 80x24:\n{setup}"
+    );
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Multiplayer - Host lobby",
+        "TICKET inmem:1",
+        "PLAYERS 2/8",
+        "Yash",
+        "Guest One",
+        "All ready. Press Enter to start the race.",
+    ]);
+    let lobby = session.screen();
+    assert!(
+        lobby.contains("Direct"),
+        "host lobby shows the client path when reported:\n{lobby}"
+    );
+    // Esc leaves the lobby (sends Bye to the clients) and returns to the hub.
+    session.send(ESC);
+    session.wait_for_screen(&["130R - Multiplayer", "> Host race", "Join race"]);
+    session.send(ESC);
+    session.wait_for_screen(&[
+        "Terminal Formula Racing",
+        "> Multiplayer",
+        "Press q to quit",
+    ]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn multiplayer_join_screen_validates_inline_and_tail_scrolls_long_tickets() {
+    let dir = TempDir::new("mp-join-input");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn_sized(
+        &[("130R_CONFIG_DIR", config), ("130R_MP_TEST", "client")],
+        24,
+        80,
+    );
+    open_multiplayer_hub(&mut session);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Join race"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Multiplayer - Join race",
+        "JOIN A LIVE RACE",
+        "Paste the host's ticket or Direct address",
+        "Enter join",
+        "Esc back",
+    ]);
+
+    // Empty input: inline error, stays on the join screen.
+    session.send(b"\r");
+    session.wait_for_screen(&["Paste the host's ticket first."]);
+    // Whitespace inside a ticket is rejected.
+    session.send(b"bad ticket");
+    session.wait_for_screen(&["> bad ticket"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["A ticket cannot contain spaces."]);
+    for _ in 0..10 {
+        session.send(b"\x7f");
+    }
+    session.wait_until("typing clears the inline error", |screen| {
+        !screen.contains("A ticket cannot contain spaces.")
+    });
+
+    // A long ticket keeps its latest characters visible (tail scroll).
+    let mut long_ticket = String::from("endpoint");
+    long_ticket.push_str(&"a".repeat(260));
+    long_ticket.push_str("TAILMARK");
+    session.send(long_ticket.as_bytes());
+    session.wait_for_screen(&["TAILMARK"]);
+    let screen = session.screen();
+    assert!(
+        !screen.contains("endpoint"),
+        "the start of a long ticket scrolls off the input field:\n{screen}"
+    );
+    assert!(
+        screen.contains(&"a".repeat(20)),
+        "the tail of the ticket is visible:\n{screen}"
+    );
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Multiplayer - Join race",
+        "That is not a valid ticket or Direct address.",
+    ]);
+    session.send(ESC);
+    session.wait_for_screen(&["130R - Multiplayer", "Host race", "Join race"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn multiplayer_host_setup_lobby_race_and_results_textmode() {
+    let dir = TempDir::new("mp-host-textmode");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let profile_path = dir.path().join("profile.json");
+    let profile_before = fs::read(&profile_path).expect("seeded profile file");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_MP_TEST", "host"),
+        ("130R_MP_TEST_BOTS", "1"),
+        ("130R_MP_FAST_START", "1"),
+        ("130R_RACE_SEED", "130"),
+        ("130R_MP_TEST_PATH", "direct"),
+    ]);
+    open_multiplayer_hub(&mut session);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Multiplayer - Host setup",
+        "Circuit",
+        "Race distance",
+        "Short (3 laps)",
+        "Weather preset",
+        "Dry",
+        "Enter open lobby",
+    ]);
+    // Race distance: Short -> Standard.
+    session.send(DOWN);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Standard (5 laps)"]);
+    session.send(b"\r");
+
+    // Host lobby: ticket, joined simulated client, ready and the start hint.
+    session.wait_for_screen(&[
+        "130R - Multiplayer - Host lobby",
+        "TICKET",
+        "inmem:1",
+        "PLAYERS 2/8",
+        "Yash",
+        "Guest One",
+        "Standard (5 laps)",
+    ]);
+    session.wait_until("host lobby shows the joined client ready", |screen| {
+        screen.contains("Guest One") && screen.contains("All ready. Press Enter to start the race.")
+    });
+    let lobby = session.screen();
+    assert!(
+        lobby.contains("Direct") && lobby.contains("ms"),
+        "wide host lobby shows the client path and ping:\n{lobby}"
+    );
+    assert!(
+        lobby.lines().any(|line| line.contains("Guest One")
+            && line.contains("Helios Racing")
+            && line.contains("Yes")),
+        "lobby row shows name, team, ready flag and ping:\n{lobby}"
+    );
+
+    // Enter starts the race from a fresh live RaceSession: same race screen
+    // as Quick Race, live title + own seat name/team.
+    session.send(b"\r");
+    session.wait_for_screen_within(
+        Duration::from_secs(5),
+        &[
+            "130R | Monza | Multiplayer | Beginner | Yash (Asterion Motorsport)",
+            "POS",
+            "LAP 5/5",
+            "FINAL LAP",
+        ],
+    );
+    assert!(
+        session.screen().contains("DIRECT"),
+        "live HUD shows the DIRECT link tag:\n{}",
+        session.screen()
+    );
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(12),
+        &[
+            "Multiplayer · Results · Monza",
+            "Press Enter to return to the main menu.",
+        ],
+    );
+    let results = session.screen();
+    for needle in [
+        "Multiplayer · Results · Monza",
+        "RACE SUMMARY",
+        "Yash",
+        "Guest One",
+        "Helios Racing",
+        "Weather preset: Dry",
+    ] {
+        assert!(
+            results.contains(needle),
+            "live results are missing {needle:?}; screen:\n{results}"
+        );
+    }
+    assert!(
+        !results.contains("AI difficulty"),
+        "live results hide the AI difficulty line:\n{results}"
+    );
+    assert!(
+        !results.contains("Points:"),
+        "live results show no Career points:\n{results}"
+    );
+    session.send(b"\r");
+    session.wait_for_screen(&["Player profile: Yash", "> Multiplayer", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    let profile_after = fs::read(&profile_path).expect("profile still exists");
+    assert_eq!(
+        profile_before, profile_after,
+        "a live race writes nothing to Records, Ghosts or Career"
+    );
+}
+
+#[test]
+fn multiplayer_host_kicks_a_waiting_client_from_the_lobby() {
+    let dir = TempDir::new("mp-host-kick");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn_sized(
+        &[
+            ("130R_CONFIG_DIR", config),
+            ("130R_MP_TEST", "host"),
+            ("130R_MP_TEST_BOTS", "2"),
+            ("130R_MP_FAST_START", "1"),
+            ("130R_RACE_SEED", "130"),
+        ],
+        24,
+        80,
+    );
+    open_multiplayer_hub(&mut session);
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer - Host setup"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Multiplayer - Host lobby",
+        "PLAYERS 3/8",
+        "Guest One",
+        "Guest Two",
+    ]);
+    session.wait_until("both clients are ready", |screen| {
+        screen.contains("All ready. Press Enter to start the race.")
+    });
+    // The first client row is selected by default; K removes it and seats
+    // renumber.
+    session.wait_for_screen(&["> 1 ■ Guest One"]);
+    session.send(b"k");
+    session.wait_until("first client removed and lobby updated", |screen| {
+        screen.contains("Removed Guest One.")
+            && screen.contains("PLAYERS 2/8")
+            && screen.contains("Guest Two")
+    });
+    let lobby = session.screen();
+    assert!(
+        !lobby
+            .lines()
+            .any(|line| line.contains("Guest One") && !line.contains("Removed Guest One.")),
+        "the kicked client is gone from the player list:\n{lobby}"
+    );
+    session.wait_until("remaining client is ready to start", |screen| {
+        screen.contains("All ready. Press Enter to start the race.")
+    });
+    session.send(b"\r");
+    session.wait_for_screen_within(
+        Duration::from_secs(5),
+        &[
+            "130R | Monza | Multiplayer | Beginner | Yash (Asterion Motorsport)",
+            "POS",
+            "FINAL LAP",
+        ],
+    );
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(12),
+        &[
+            "Multiplayer · Results · Monza",
+            "Press Enter to return to the main menu.",
+        ],
+    );
+    let results = session.screen();
+    assert!(
+        results.contains("Guest Two") && !results.contains("Guest One"),
+        "results list the remaining client only:\n{results}"
+    );
+    session.send(b"\r");
+    session.wait_for_screen(&["Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn multiplayer_join_rejections_show_the_reason_back_on_the_join_screen() {
+    for (scenario, reason) in [
+        ("racing", "The race is already in progress."),
+        ("full", "The lobby is full."),
+    ] {
+        let dir = TempDir::new(&format!("mp-reject-{scenario}"));
+        seed_profile(dir.path(), "Yash");
+        let config = dir.path().to_str().expect("utf-8 config dir");
+        let mut session = TerminalSession::spawn(&[
+            ("130R_CONFIG_DIR", config),
+            ("130R_MP_TEST", "client"),
+            ("130R_MP_TEST_HOST", scenario),
+        ]);
+        open_multiplayer_hub(&mut session);
+        session.send(DOWN);
+        session.wait_for_screen(&["> Join race"]);
+        session.send(b"\r");
+        session.wait_for_screen(&["130R - Multiplayer - Join race"]);
+        session.send(b"inmem:1");
+        session.wait_for_screen(&["> inmem:1"]);
+        session.send(b"\r");
+        session.wait_for_screen(&["130R - Multiplayer - Join race", reason, "Enter join"]);
+        // The join screen is clean: Esc goes back to the hub, then the menu.
+        session.send(ESC);
+        session.wait_for_screen(&["130R - Multiplayer", "Host race", "Join race"]);
+        session.send(ESC);
+        session.wait_for_screen(&["Press q to quit"]);
+        session.send(b"q");
+        let status = session.wait_for_exit();
+        assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+        session.drain_output();
+        session.assert_terminal_restored();
+    }
+}
+
+#[test]
+fn multiplayer_client_lobby_choices_direct_tag_race_and_results_80x24() {
+    let dir = TempDir::new("mp-client-direct");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let profile_path = dir.path().join("profile.json");
+    let profile_before = fs::read(&profile_path).expect("seeded profile file");
+    let mut session = TerminalSession::spawn_sized(
+        &[
+            ("130R_CONFIG_DIR", config),
+            ("130R_MP_TEST", "client"),
+            ("130R_MP_TEST_HOST", "ok"),
+            ("130R_MP_TEST_PATH", "direct"),
+            ("130R_MP_FAST_START", "1"),
+            ("130R_RACE_SEED", "130"),
+        ],
+        24,
+        80,
+    );
+    open_multiplayer_hub(&mut session);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Join race"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer - Join race"]);
+    session.send(b"inmem:1");
+    session.wait_for_screen(&["> inmem:1"]);
+    session.send(b"\r");
+
+    // Client lobby: host config, players, ticket, ping and path at 80x24.
+    session.wait_for_screen(&[
+        "130R - Multiplayer - Join lobby",
+        "TICKET inmem:1",
+        "PLAYERS 2/8",
+        "Host",
+        "Yash",
+        "Monza · Short (3 laps) · Dry · DIRECT",
+        "Steering calibration",
+        "Starting compound",
+    ]);
+    session.wait_until("client measures its DIRECT ping", |screen| {
+        screen.contains("DIRECT") && screen.contains(" ms")
+    });
+    // Pick team (Right), scheme (Down, Right), calibration (Down, Right) and
+    // starting Compound (Down, Right): Boreal, Advanced, Y, Hard.
+    session.send(RIGHT);
+    session.wait_for_screen(&["Boreal Racing"]);
+    session.send(DOWN);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Advanced"]);
+    session.send(DOWN);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Steering calibration Y"]);
+    session.send(DOWN);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Hard"]);
+    // R toggles Ready; the host starts the race shortly after.
+    session.send(b"r");
+    session.wait_for_screen(&["Ready. Waiting for the host to start."]);
+
+    session.wait_for_screen_within(
+        Duration::from_secs(5),
+        &[
+            "130R | Monza | Multiplayer | Advanced | Yash (Boreal Racing)",
+            "DIRECT",
+            "POS",
+            "LAP 3/3",
+            "FINAL LAP",
+        ],
+    );
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(12),
+        &[
+            "Multiplayer · Results · Monza",
+            "Press Enter to return to the main menu.",
+        ],
+    );
+    let results = session.screen();
+    for needle in [
+        "Multiplayer · Results · Monza",
+        "Yash",
+        "Host",
+        "Boreal Racing",
+        "YOUR RACE",
+    ] {
+        assert!(
+            results.contains(needle),
+            "client live results are missing {needle:?}; screen:\n{results}"
+        );
+    }
+    assert!(
+        !results.contains("AI difficulty") && !results.contains("Points:"),
+        "live results hide AI difficulty and Career points:\n{results}"
+    );
+    assert!(
+        results.lines().any(|line| row_text(line).starts_with('>')
+            && line.contains("Yash")
+            && line.contains("Boreal Racing")),
+        "the client's own row is highlighted with its chosen live team:\n{results}"
+    );
+    session.send(b"\r");
+    session.wait_for_screen(&["Terminal Formula Racing", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+    let profile_after = fs::read(&profile_path).expect("profile still exists");
+    assert_eq!(
+        profile_before, profile_after,
+        "a client live race writes nothing to Records, Ghosts or Career"
+    );
+}
+
+#[test]
+fn multiplayer_client_shows_relay_tag_and_handles_host_closed_messages() {
+    // Relay path tag in the lobby; Esc leaves the lobby without a race.
+    let dir = TempDir::new("mp-client-relay");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_MP_TEST", "client"),
+        ("130R_MP_TEST_HOST", "ok"),
+        ("130R_MP_TEST_PATH", "relay"),
+    ]);
+    open_multiplayer_hub(&mut session);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Join race"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer - Join race"]);
+    session.send(b"inmem:1\r");
+    session.wait_until("client lobby shows the RELAY tag", |screen| {
+        screen.contains("130R - Multiplayer - Join lobby")
+            && screen.contains("RELAY")
+            && screen.contains(" ms")
+    });
+    session.send(ESC);
+    session.wait_for_screen(&["130R - Multiplayer", "Host race", "Join race"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    // The host closes the lobby: clear message and back on the main menu.
+    let dir = TempDir::new("mp-client-host-leaves");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_MP_TEST", "client"),
+        ("130R_MP_TEST_HOST", "host-leaves"),
+    ]);
+    open_multiplayer_hub(&mut session);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Join race"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer - Join race"]);
+    session.send(b"inmem:1\r");
+    session.wait_for_screen(&["130R - Multiplayer - Join lobby", "Host"]);
+    session.wait_for_screen(&["The host closed the lobby.", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    // The host closes the race mid-race: clean exit to the menu with message.
+    let dir = TempDir::new("mp-client-race-host-leaves");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_MP_TEST", "client"),
+        ("130R_MP_TEST_HOST", "race-host-leaves"),
+        ("130R_MP_FAST_START", "1"),
+        ("130R_RACE_SEED", "130"),
+    ]);
+    open_multiplayer_hub(&mut session);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Join race"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer - Join race"]);
+    session.send(b"inmem:1\r");
+    session.wait_for_screen(&["130R - Multiplayer - Join lobby", "PLAYERS 2/8", "Host"]);
+    session.wait_until("client seat is in the lobby", |screen| {
+        screen.contains("Steering calibration")
+    });
+    session.send(b"r");
+    session.wait_for_screen_within(
+        Duration::from_secs(5),
+        &["130R | Monza | Multiplayer | Beginner | Yash (Asterion Motorsport)"],
+    );
+    session.wait_for_screen(&["The host closed the race.", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn multiplayer_leave_confirmation_keeps_the_host_race_running() {
+    let dir = TempDir::new("mp-leave-confirm");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_MP_TEST", "host"),
+        ("130R_MP_TEST_BOTS", "1"),
+        ("130R_RACE_SEED", "130"),
+    ]);
+    open_multiplayer_hub(&mut session);
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer - Host setup"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer - Host lobby"]);
+    session.wait_until("host lobby is ready to start", |screen| {
+        screen.contains("All ready. Press Enter to start the race.")
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&["130R | Monza | Multiplayer", "PRE-START"]);
+
+    // Esc opens the leave confirmation; the race keeps ticking and sampling
+    // while it is open, so the pre-start countdown keeps moving.
+    session.send(ESC);
+    session.wait_for_screen(&["Leave race? Y/N", "Y    Leave race", "N    Keep racing"]);
+    let before = session.screen();
+    assert!(
+        before.contains("PRE-START"),
+        "start HUD stays live:\n{before}"
+    );
+    session.pump_for(Duration::from_millis(700));
+    let after = session.screen();
+    assert!(
+        after.contains("Leave race? Y/N"),
+        "the dialog stays open:\n{after}"
+    );
+    assert!(
+        after.contains("PRE-START"),
+        "the HUD is still drawn while leaving is confirmed:\n{after}"
+    );
+    assert_ne!(
+        before, after,
+        "the host race keeps ticking while the leave dialog is open"
+    );
+
+    // N resumes the race; Esc then Y leaves and ends the race for everyone.
+    session.send(b"n");
+    session.wait_until("leave dialog closes on N", |screen| {
+        !screen.contains("Leave race? Y/N") && screen.contains("PRE-START")
+    });
+    session.send(ESC);
+    session.wait_for_screen(&["Leave race? Y/N"]);
+    session.send(b"y");
+    session.wait_for_screen(&["You left the live race.", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
     session.drain_output();
     session.assert_terminal_restored();
 }

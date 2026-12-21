@@ -61,14 +61,53 @@ validation error, Enter to save and Ctrl-C to quit, keeping the 1–16 printable
 character rule.
 
 The main menu is the Paddock hub: **Drive** groups Time Trial, Quick Race,
-Grand Prix and Career; **Garage** groups Records, Settings and Quit. The
-highlighted item shows a one-line description, live context lines show the
+Grand Prix, Career and Multiplayer; **Garage** groups Records, Settings and
+Quit. The highlighted item shows a one-line description, live context lines show the
 Career next round (or "Start a season"), the Records count (`n/15 records`) and
 sound status, and on wide layouts the right-hand info card shows a mini track
 map from the track pack with circuit stats, next-up info and a controls tip.
 All menu keys and flows are unchanged: Up/Down move, Left/Right change a value
 or tab, Enter confirms, Esc backs out, Q quits from the main menu, and Ctrl-C
 quits the app.
+
+## Multiplayer lobby and live race controls
+
+The Multiplayer hub (`Host race`, `Join race`) uses Up/Down, Enter and Esc.
+Host setup uses Up/Down, Left/Right and Enter (Esc back). In the host lobby,
+Up/Down selects a waiting client row, `K` (or Backspace) removes it, Enter
+starts the race once at least two players are connected and every client is
+ready, and Esc leaves the lobby (sending `Bye`). On the Join race screen,
+type or paste the ticket or Direct address, Enter joins, Esc goes back; long
+inputs scroll horizontally to show the latest characters. In the client
+lobby, Up/Down selects Team, Scheme, Steering calibration, Starting compound
+or Ready, Left/Right changes the value (or toggles Ready), Enter on Ready or
+`R` toggles Ready, and Esc leaves the lobby with `Bye`. Lobby and join
+screens update from a 25 ms poll-driven idle tick, so joins, ready flags, ping
+and path changes, host closing and rejections appear without pressing a key.
+
+In a live race the driving keys are the same as the chosen scheme, in Beginner
+and Advanced, in Textmode and the 3D view. **There is no pause.** Instead:
+
+- `Esc` (or the Pause action if rebound) opens `Leave race? Y/N`. The dialog
+  does not freeze anything: the host keeps ticking and pumping the network and
+  the client keeps sampling inputs and reading snapshots while it is open.
+  Driving input is cleared while the dialog is open.
+- `Y` leaves the race. As host, leaving sends `Bye { HostLeft }` and ends the
+  race for everyone; as a client, leaving sends `Bye { Leaving }` and your seat
+  becomes DNF on the host while the host race continues.
+- `N` or `Esc` closes the dialog and keeps racing.
+- `C` still cycles the 3D view camera (`Z`/`X`/other Advanced keys work as
+  usual); Ctrl-C still quits the app at any time with terminal, image and
+  network cleanup (a leaving `Bye` is sent).
+- The HUD title shows `Multiplayer`, your own live seat name and your own team
+  (from the car you picked in the lobby), and the live link tag
+  `DIRECT 8 ms` / `RELAY 41 ms` (or `8 ms` before the path is known) sits at
+  the right of the HUD title row. The host's tag uses the highest client ping,
+  the client's its own RTT.
+
+Live races have no Records, Ghosts or Career writes. When the race ends, the
+Paddock results screen uses the same keys as other results (Enter/Esc/Q return
+to the main menu, Ctrl-C quits the app).
 
 ## Default Advanced keys
 
@@ -92,7 +131,7 @@ quits the app.
 | `\` | Pit limiter | Advanced: toggles the limiter on/off; caps throttle at the circuit's pit speed limit (80 km/h). Beginner: ignored (Pit Assist engages it automatically in the pit lane). |
 | `N` | Neutral | Canonical action. |
 | `C` | Camera cycle | 3D view only: Chase camera → T-cam → Cockpit camera. |
-| `Esc` | Pause | Freezes the session clock; `Q` then `Y` confirms quitting. |
+| `Esc` | Pause | Solo sessions: freezes the session clock; `Q` then `Y` confirms quitting. Live multiplayer races have no pause: `Esc` opens `Leave race? Y/N` instead (see above). |
 
 ## Held keys and terminal key-release support
 
@@ -115,9 +154,9 @@ terminal that does not answer adds no noticeable delay.
   that reports key releases such as Ghostty 1.4+ or kitty; `130r doctor`
   reports which method the terminal uses and gives the same recommendation.
 
-This applies in Time Trial, Quick Race and Grand Prix, in Beginner and
-Advanced, in Textmode and the 3D view. The prototype `130r drive` command uses
-the same probe and modes.
+This applies in Time Trial, Quick Race, Grand Prix, Career and live
+Multiplayer races, in Beginner and Advanced, in Textmode and the 3D view. The
+prototype `130r drive` command uses the same probe and modes.
 
 ## Beginner scheme
 

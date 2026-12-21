@@ -71,6 +71,53 @@ session starts (inside the menu's raw-mode terminal guard):
   memory names are tracked and unlinked on exit after a 40 ms grace period so
   the terminal can consume the last frame.
 
+## Live multiplayer in the 3D view
+
+The 3D view is one of two independent display paths for a live multiplayer
+race: each player's terminal picks the 3D view or Textmode on its own, and
+both read the same shared `RaceSource` (`crates/cli/src/race_source.rs`) while
+keeping their own renderer, camera, presenter and animation loops. The host
+pumps `HostSession` once per rendered frame and the client polls
+`ClientSession` (sampling inputs at its fixed rate and reading the snapshot
+buffer on the render clock); `(prev, current, alpha)` frames are interpolated
+exactly like Quick Race.
+
+- **Cars and camera:** the 3D instance arrays are sized to the live seat count
+  N (2 to 8) instead of 20, and the renderer draws all N cars with their team
+  liveries; the bright player marker sits on the viewer's own seat. The
+  camera, wheel spin, aero flaps and HUD follow the viewer's own seat from
+  `RaceSnapshot::player` / `player_car()`; there are no AI cars in a live
+  race.
+- **HUD and tag:** the top HUD rows use the live title
+  `130R | <Circuit> | Multiplayer | <Scheme> | <own seat name> (<own team>)`
+  (no AI difficulty) and right-align the live link tag `DIRECT 8 ms` /
+  `RELAY 41 ms` (RTT only before the path is known) on the title row.
+- **No pause and the leave dialog:** live races never use `PauseState`. Esc
+  opens the leave confirmation without freezing the scene or network; the
+  bottom status row shows `Leave race? Y/N   Y leave race   N keep racing`
+  while the image keeps animating. `Y` leaves (host ends the race, client
+  withdraws as DNF), `N`/Esc closes the dialog, and Ctrl-C quits cleanly.
+- **Mid-race fallback:** if the 3D view cannot start (terminal too small, no
+  GPU, every frame medium refused) the Textmode loop runs the live race from
+  the same source, as before. If the 3D loop fails mid-race (renderer error,
+  presenter/terminal failure, simulated by the debug hook
+  `130R_VIEW3D_FAIL_AFTER_FRAMES`), the `ImageGuard` deletes the terminal
+  image and the race returns `FallbackToTextmode` while the source keeps the
+  host's ticking `HostSession` or the client's snapshot buffer. The Textmode
+  loop then continues the same live race from the latest frames instead of
+  constructing a new `RaceSession`.
+- **Results:** when the host finalises the race or the client receives
+  `RaceOver`, the image is deleted and the Paddock results screen draws the
+  final authoritative `RaceSnapshot` with mode title `Multiplayer`, N seats,
+  `DNF` for withdrawn cars, no AI difficulty line and no Career points.
+- **Test hooks:** the debug-build `130R_VIEW3D_FAIL_AFTER_FRAMES=<n>` hook makes
+  the 3D loop return a failure after `n` presented frames so the fake-Kitty PTY
+  test can check the mid-race fallback; `130R_MP_TEST*`, `130R_MP_FAST_START`
+  and the showroom hero stop/restore are documented in [ui.md](ui.md).
+  Measured fake-Kitty PTY times: 1.8 s for a two-seat live 3D host race to
+  results (HUD tag `DIRECT 0 ms`), and 1.8 s for the 4-frame mid-race fallback
+  continuing to results in Textmode.
+
 ## Renderer (`src/render/`)
 
 - **wgpu 31 offscreen** (Metal on macOS, Vulkan elsewhere through
@@ -504,6 +551,8 @@ per-frame loop-start-to-terminal-flush measure as the table above.
 | `130R_PANIC_AFTER_FRAMES=<n>` (debug builds) | Test seam: panic after `n` presented frames to check image and terminal cleanup. |
 | `130R_PANIC_AFTER_TITLE` (debug builds) | Test seam: panic right after the first opening draw, with the showroom hero active when available, to check image cleanup and terminal restore. |
 | `130R_SHOWROOM_NO_GPU=1` (debug builds) | Test seam: makes showroom renderer creation fail so a PTY test checks the Textmode info card fallback. |
+| `130R_VIEW3D_FAIL_AFTER_FRAMES=<n>` (debug builds) | Test seam: the 3D view fails after `n` presented frames so a live race falls back to Textmode continuing the same race. |
+| `130R_MP_TEST=host\|client`, `130R_MP_TEST_BOTS`, `130R_MP_TEST_HOST`, `130R_MP_TEST_PATH`, `130R_MP_FAST_START=1` (debug builds) | Offline in-memory multiplayer test transport and fast-start hook; see [ui.md](ui.md#transport-seam-and-test-hooks). |
 
 ## Dependencies added to `cli`
 

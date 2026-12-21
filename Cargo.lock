@@ -367,7 +367,9 @@ dependencies = [
  "engine",
  "flate2",
  "libc",
+ "net",
  "portable-pty",
+ "tokio",
  "vt100",
  "wgpu",
 ]
