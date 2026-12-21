@@ -264,6 +264,8 @@ These rules cover what the Google digest does not: deterministic simulation, uni
 ## Testing
 
 - Test at the two agreed seams: the headless session boundary (public library API, scripted canonical inputs, seeds, snapshots and events) and the terminal boundary (the real `130r` binary in a PTY with a screen model). Do not assert private helpers.
+- While developing and in parallel worktrees, run focused tests (`cargo nextest run -p <crate>` or `-E` filters). Serialize full workspace runs one at a time with `./scripts/test-full.sh`; rerun a failed PTY test alone before calling it a real failure.
+- Keep full-race golden tests to a small representative set: a one-off parity matrix belongs in the evidence, not the default suite.
 - Name tests after the behaviour they protect, for example `overtake_mode_unlocks_at_one_second`.
 - Tests never touch the real user config directory or the network: use temporary directories and cached fixtures. Simulation tests use fixed seeds.
 - No bare `sleep` for synchronisation in PTY tests; wait for expected screen text or output with a timeout.
