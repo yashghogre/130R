@@ -6876,6 +6876,7 @@ fn multiplayer_client_shows_relay_tag_and_handles_host_closed_messages() {
         ("130R_MP_TEST", "client"),
         ("130R_MP_TEST_HOST", "race-host-leaves"),
         ("130R_MP_FAST_START", "1"),
+        ("130R_MP_FAST_START_LEAD_M", "300"),
         ("130R_RACE_SEED", "130"),
     ]);
     open_multiplayer_hub(&mut session);
