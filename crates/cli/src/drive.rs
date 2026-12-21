@@ -2,7 +2,7 @@
 //!
 //! Plain text HUD plus a small text map, drawn at 60 fps from a reused string
 //! buffer. It reads snapshots and feeds canonical actions into `DriveSim`; the
-//! real Textmode cell-grid presenter arrives in ticket 08.
+//! production Textmode cell-grid presenter is separate.
 
 use std::io;
 use std::path::PathBuf;

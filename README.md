@@ -14,7 +14,7 @@ More screenshots: [the full 54-image 3D view gallery](docs/screenshots/3d-view/)
 
 ## Install
 
-130R v0.1.0 ships an official prebuilt binary for **macOS on Apple Silicon** only. Linux and Windows are not officially supported in v1 ([deferred](docs/deferred.md)), though CI builds and tests the code on all three systems.
+130R v0.1.0 ships an official prebuilt binary for **macOS on Apple Silicon** only. Linux and Windows are not officially supported in v1, though CI builds and tests the code on all three systems.
 
 ### One-line installer (macOS, Apple Silicon)
 
@@ -191,13 +191,14 @@ Every sound is synthesized in code from the session state at your output device'
 
 Settings has **Sound** (On/Off, default On) and **Volume** (0–100%, default 50%, step 10%). Both save in the Player profile and apply to the next session started from the menu. With Sound off or Volume 0, no output device is opened. If there is no audio device or the stream cannot open, the game runs silently without an error and Settings shows `(audio unavailable)`.
 
-To hear the sound without driving, render the demo WAV:
+To hear the sound without driving, render the demo WAV and play it:
 
 ```sh
-130r audio-demo --out engine-check.wav
+130r audio-demo --out target/engine-check.wav
+afplay target/engine-check.wav
 ```
 
-The committed demo is [docs/sound/engine-check.wav](docs/sound/engine-check.wav) (8.63 s, mono, 48 kHz, 16-bit PCM). The listening check is described in [docs/sound.md](docs/sound.md#manual-listening-check); its status is recorded in [docs/release-evidence.md](docs/release-evidence.md).
+No demo WAV is committed; the command above generates it (8.63 s, mono, 48 kHz, 16-bit PCM). The listening check is described in [docs/sound.md](docs/sound.md#manual-listening-check).
 
 ## Multiplayer
 
@@ -259,12 +260,11 @@ Start `130r` directly inside that terminal window, not through a terminal multip
 | `130r` says my profile is from a newer version | Keep the newer binary, or set `130R_CONFIG_DIR` to a fresh directory. 130R never overwrites a newer profile. |
 | A key seems stuck on a terminal without key-release reporting | Release the key and pause (`Esc`); pausing clears held keys. Terminals with key-release reporting also clear all held keys on pause, quit and focus loss. |
 
-## Documentation and evidence
+## Documentation
 
-- [Final release evidence](docs/release-evidence.md): measured frame times, replay determinism, track validation, control checks, screenshot gallery, audio check status, multiplayer validation and what is still pending.
 - [Controls](docs/controls.md), [Sound](docs/sound.md), [3D view](docs/3d-view.md), [Multiplayer](docs/multiplayer.md), [Paddock UI](docs/ui.md)
 - [Quick Race and AI drivers](docs/race.md), [Grand Prix and Qualifying](docs/grand-prix.md), [Career](docs/career.md), [Time Trial, Ghosts and records](docs/time-trial.md), [Compounds, Tyre wear and Weather](docs/tyres-weather.md), [Pit stops and Aero damage](docs/pit-damage.md)
-- [Track data and provenance](data/tracks/README.md), [architecture decisions](docs/adr/), [deferred beyond v1](docs/deferred.md), [glossary](GLOSSARY.md), [style guide](STYLEGUIDE.md)
+- [Track data and provenance](data/tracks/README.md), [architecture decisions](docs/adr/), [glossary](GLOSSARY.md), [style guide](STYLEGUIDE.md)
 
 ## Licences and attributions
 
@@ -290,6 +290,4 @@ Each track pack also contains hand-authored or computed metadata marked `estimat
 
 130R uses entirely fictional teams, drivers, liveries and sponsors: ten teams and twenty named drivers live in `crates/engine/src/roster.rs`. The game contains no real-world motorsport series or governing-body marks, no real team or driver names, and no official maps or satellite imagery. No official motorsport maps or satellite imagery were used, traced or consulted for the track data. All 3D cars, tracks and scenery are generated procedurally in code from the track packs; there are no external model, texture, font or audio asset files.
 
-## Deferred beyond v1
-
-Everything agreed to be out of scope for v1 is listed in [docs/deferred.md](docs/deferred.md). Examples include official Linux and Windows support, Sixel and iTerm2 image paths, 1080p and higher 3D resolutions, gamepad and steering wheel input, multi-season careers, several Player profiles, AI cars or spectators in live races, and a dedicated hosted server. The architecture decisions are recorded in [docs/adr/](docs/adr/).
+130R is an independent fan project and is not affiliated with or endorsed by Formula 1, the FIA, Suzuka Circuit, any real racing series, team or driver.

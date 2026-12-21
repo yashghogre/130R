@@ -18,7 +18,7 @@ use crate::NetError;
 use crate::transport::{ConnId, NetTransport, TransportEvent};
 
 /// Largest datagram payload the in-memory transport sends, in bytes. Matches
-/// the measured direct QUIC datagram limit from the ticket 33 gate (1351).
+/// the measured direct QUIC datagram limit of 1351 bytes.
 pub const IN_MEMORY_MAX_DATAGRAM_SIZE: usize = 1351;
 
 /// Link conditions applied to both directions of one client connection.

@@ -850,7 +850,7 @@ struct App {
     /// screen; moved into the race source when the race starts.
     mp: Option<MpSession>,
     /// Tokio runtime owned by the CLI from opening Multiplayer until leaving
-    /// it (ADR 0003); ticket 36's transport tasks run on it.
+    /// it (ADR 0003); the network transport tasks run on it.
     mp_runtime: Option<multiplayer::MpRuntime>,
 }
 

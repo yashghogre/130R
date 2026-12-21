@@ -3788,7 +3788,7 @@ fn host_player_path_reports_client_path_and_none_for_host_seat() {
 }
 
 // ---------------------------------------------------------------------------
-// Ticket 38: own-car prediction, checkpoints, reconciliation, host fairness
+// Own-car prediction, checkpoints, reconciliation, host fairness
 // ---------------------------------------------------------------------------
 
 fn mask_delta(mut snapshot: SessionSnapshot) -> SessionSnapshot {

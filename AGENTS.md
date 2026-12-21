@@ -7,8 +7,8 @@ This repository builds **130R**, a terminal formula racing game. Its Rust worksp
 - **`STYLEGUIDE.md`** — mandatory for every line of Rust code. It holds the Google Rust Style Guide digest plus 130R-specific rules (determinism, units, hot paths, errors, testing, vocabulary). Read it before writing or reviewing code.
 - **`GLOSSARY.md`** — canonical domain words. Use them in code, UI text and tests, and avoid the listed synonyms.
 - **`docs/adr/`** — architecture decisions (Kitty graphics 3D view with Textmode fallback; deterministic simulation for future multiplayer).
-- **`docs/deferred.md`** — agreed out-of-scope list for v1. Do not build these unless asked.
-- In the main checkout only (git-ignored, absent from worktrees): the spec and tickets live under `.devlocal/specs/130r-v1/`, and research reports under `.devlocal/research/`.
+- **`.devlocal/deferred.md`** — agreed out-of-scope list for v1. Do not build these unless asked. Internal and untracked; kept in the main checkout's git-ignored `.devlocal/` workspace.
+- In the main checkout only (git-ignored, untracked, absent from worktrees): the spec and tickets live under `.devlocal/specs/130r-v1/`, and research reports under `.devlocal/research/`.
 
 ## Commit messages
 

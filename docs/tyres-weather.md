@@ -4,13 +4,13 @@ This note lists the five Compounds, how Tyre wear builds and lowers grip, and
 the three Weather presets (Dry, Light rain, Heavy rain) that are chosen in
 Time Trial setup and stay fixed for the whole session.
 
-The research report (`.devlocal/research/terminal-f1-game-design.md`, §3.2 and
-§5.3) gives the qualitative model — dry slick peak friction 1.6–2.0, wet/damp
-about 0.82 of dry, and three dry Compounds with simple pace and wear — but no
-per-Compound table. **Every number below is tuned game balance**, defined with
-a doc comment beside the constant in `crates/engine/src/car.rs` or
-`crates/engine/src/sim.rs`. The measured columns come from the headless tests
-in `crates/engine/tests/tyres_weather.rs` (scripted Beginner driver on Monza,
+The design research report (§3.2 and §5.3) gives the qualitative model — dry
+slick peak friction 1.6–2.0, wet/damp about 0.82 of dry, and three dry
+Compounds with simple pace and wear — but no per-Compound table. **Every
+number below is tuned game balance**, defined with a doc comment beside the
+constant in `crates/engine/src/car.rs` or `crates/engine/src/sim.rs`. The
+measured columns come from the headless tests in
+`crates/engine/tests/tyres_weather.rs` (scripted Beginner driver on Monza,
 fixed seed 130, 4 substeps).
 
 ## Session setup

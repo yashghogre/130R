@@ -1266,8 +1266,9 @@ fn committed_draft_packs_validate_and_declare_provenance() {
 }
 
 #[test]
-fn committed_report_lists_elements_and_licence_notes() {
-    let path = repo_path("docs/spikes/03a-track-import-report.md");
+fn fixture_report_lists_elements_and_licence_notes() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/03a-track-import-report.md");
     let report = fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
     for needle in [
@@ -1291,8 +1292,9 @@ fn committed_report_lists_elements_and_licence_notes() {
 }
 
 #[test]
-fn committed_spike_3b_report_lists_repairs_and_licence_notes() {
-    let path = repo_path("docs/spikes/03b-track-import-report.md");
+fn fixture_report_3b_lists_repairs_and_licence_notes() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/03b-track-import-report.md");
     let report = fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
     for needle in [

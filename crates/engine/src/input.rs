@@ -594,7 +594,7 @@ impl Preset {
 }
 
 /// Blind A/B steering calibrations. The player sees only "X" or "Y"; the
-/// mapping to parameter sets is documented in `docs/spikes/02-car-feel.md`.
+/// mapping to parameter sets is documented beside the constants below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SteeringCalibration {
     X,

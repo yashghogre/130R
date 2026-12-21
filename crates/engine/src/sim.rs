@@ -17,8 +17,7 @@ use crate::track::{TrackModel, TrackPoint};
 use crate::wall::resolve_wall_contact;
 
 /// Tyre-force substeps per tick (4 x 0.5 ms = 2 kHz), chosen from the
-/// step-halving study in `docs/spikes/02-car-feel.md` (research §3.4 suggests
-/// 2-4 substeps).
+/// car-feel step-halving study (research §3.4 suggests 2-4 substeps).
 pub const DEFAULT_SUBSTEPS: u32 = 4;
 /// Grip multiplier off the tarmac (grass), tuned in Spike 2.
 pub const OFF_TRACK_GRIP: f64 = 0.45;

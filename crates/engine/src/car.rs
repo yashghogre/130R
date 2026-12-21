@@ -37,10 +37,9 @@ pub const WHEEL_RR: usize = 3;
 pub const GRAVITY: f64 = 9.81;
 
 // ---------------------------------------------------------------------------
-// Spec car constants. Sources: FIA 2026 figures compiled in
-// `.devlocal/research/terminal-f1-game-design.md` (§3.2, §3.5, §4.1) and the
-// Spike 2 measurements in `docs/spikes/02-car-feel.md`. Values marked "tuned"
-// were fitted to the research anchors during Spike 2.
+// Spec car constants. Sources: FIA 2026 figures compiled in the design
+// research report (§3.2, §3.5, §4.1) and the Spike 2 measurements. Values
+// marked "tuned" were fitted to the research anchors during Spike 2.
 // ---------------------------------------------------------------------------
 
 /// Minimum 2026 car mass including driver and tyres, kg (research §3.5: 768 kg).

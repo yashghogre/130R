@@ -181,7 +181,7 @@ fn restore_human_state_rebuilds_the_seat_in_a_fresh_race() {
         host_session.session().state_hash()
     );
 
-    // The original ticket 34 in-memory seam still round-trips.
+    // The original in-memory seam still round-trips.
     let mut legacy = RaceSession::new_live(track, live_config(), &seats);
     assert!(legacy.restore_human(0, &checkpoint));
     assert_eq!(legacy.export_human(0), Some(exported));

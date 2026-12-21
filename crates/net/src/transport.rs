@@ -1,5 +1,5 @@
 //! Minimal non-blocking transport contract shared by the in-memory test
-//! network, the iroh backend (ticket 36) and the host/client loops.
+//! network, the iroh backend and the host/client loops.
 //!
 //! A transport is created already bound as a host (accepting incoming
 //! connections) or as a client (calling [`NetTransport::dial`]). It never

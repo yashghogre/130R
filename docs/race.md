@@ -14,15 +14,15 @@ Quick Race, Grand Prix and Career keep the solo 1-human + 19-AI composition
 documented here; live race rules belong to the multiplayer documentation.
 
 Rules come from the spec's Simulation contract and Sessions/rules sections and
-the design research report (`.devlocal/research/terminal-f1-game-design.md`
-§1.3 and §5.2: 5 s pre-start rev window, five red lights one per second,
-seeded hold, jump start for moving after the third light, grid slots behind the
-line). **Every number marked tuned below is game balance and is defined beside
-its constant in `crates/engine/src/race.rs`, `crates/engine/src/ai.rs`,
-`crates/engine/src/car.rs`, `crates/engine/src/roster.rs` or
-`crates/engine/src/session.rs`.** Measured values come from the headless tests
-in `crates/engine/tests/race.rs` and the same scripted probes on Monza, seed
-130, 4 substeps (2 ms ticks), unless a row says otherwise. Career rounds run
+the design research report (§1.3 and §5.2: 5 s pre-start rev window, five red
+lights one per second, seeded hold, jump start for moving after the third
+light, grid slots behind the line). **Every number marked tuned below is game
+balance and is defined beside its constant in `crates/engine/src/race.rs`,
+`crates/engine/src/ai.rs`, `crates/engine/src/car.rs`,
+`crates/engine/src/roster.rs` or `crates/engine/src/session.rs`.** Measured
+values come from the headless tests in `crates/engine/tests/race.rs` and the
+same scripted probes on Monza, seed 130, 4 substeps (2 ms ticks), unless a row
+says otherwise. Career rounds run
 this same 20-car race, Qualifying shootout, penalties and results table with
 the Career's locked settings and drawn weather preset; see
 [career.md](career.md).

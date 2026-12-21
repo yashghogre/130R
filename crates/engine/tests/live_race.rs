@@ -1211,7 +1211,7 @@ fn checkpoint_and_restore_replays_one_human_car_for_prediction() {
     );
     // Restoring the T-state checkpoint puts seat 1 back at the start of the
     // window; replaying the unacked inputs into the checkpoint Session brings
-    // it to the current tick (the prediction loop for ticket 38).
+    // it to the current tick (the own-car prediction loop).
     assert!(corrupted.restore_human(1, &checkpoint));
     assert!(!corrupted.restore_human(9, &checkpoint));
     assert_eq!(

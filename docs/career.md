@@ -42,8 +42,8 @@ from any row and Esc backs out without creating or changing anything.
 
 **Locked for the season:** Team, Scheme, Race distance, AI difficulty and
 Starting Compound are copied into the Career when setup is confirmed and never
-change afterwards. The ticket left Scheme and the dry starting Compound as a
-choice between per-round and locked; both are **locked for the season** here so
+change afterwards. Scheme and the dry starting Compound could have been chosen
+per round or locked for the season; both are **locked for the season** here so
 every Career round is fully determined by the Career save. Starting Compound is
 the dry choice: Dry rounds fit it, Light rain forces Intermediate and Heavy
 rain forces Wet for every car (the Grand Prix Compound rule). Full Race
@@ -394,9 +394,8 @@ saved Career.
 ## Known limits in this version
 
 - One Career season only (five rounds); there is no second season, contracts,
-  team switching, car development, practice or sprint rounds (deferred in
-  `docs/deferred.md`). Starting a new Career overwrites the active one after
-  confirmation.
+  team switching, car development, practice or sprint rounds. Starting a new
+  Career overwrites the active one after confirmation.
 - AI points follow the classified running order when the race ends at the
   player's final-lap crossing (unfinished AI cars are classified by running
   order and can score if in the top ten); there is no separate retirement

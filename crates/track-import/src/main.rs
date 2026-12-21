@@ -25,8 +25,8 @@ reports: 03a (Monza, Suzuka, COTA) and 03b (Monaco, Buddh).
 Options:
   --cache-dir <DIR>   Overpass response cache (default: .cache/overpass)
   --out-dir <DIR>     Draft pack output directory (default: data/tracks/drafts)
-  --report <FILE>     Markdown report for Spike 3a (default: docs/spikes/03a-track-import-report.md)
-  --report-3b <FILE>  Markdown report for Spike 3b (default: docs/spikes/03b-track-import-report.md)
+  --report <FILE>     Markdown import report 03a (default: target/track-import/03a-track-import-report.md)
+  --report-3b <FILE>  Markdown import report 03b (default: target/track-import/03b-track-import-report.md)
   --refresh           Ignore cached responses and fetch fresh from Overpass
   -h, --help          Print this help
 ";
@@ -44,8 +44,8 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
     let mut options = Options {
         cache_dir: PathBuf::from(".cache/overpass"),
         out_dir: PathBuf::from("data/tracks/drafts"),
-        report: PathBuf::from("docs/spikes/03a-track-import-report.md"),
-        report_3b: PathBuf::from("docs/spikes/03b-track-import-report.md"),
+        report: PathBuf::from("target/track-import/03a-track-import-report.md"),
+        report_3b: PathBuf::from("target/track-import/03b-track-import-report.md"),
         refresh: false,
     };
     while let Some(arg) = args.next() {

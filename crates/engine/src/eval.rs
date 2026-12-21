@@ -836,7 +836,7 @@ fn fmt_ms(value: Option<u64>) -> String {
 }
 
 /// Runs the full Spike 2 evidence suite and returns a text report. Used by
-/// `130r spike2`; the numbers in `docs/spikes/02-car-feel.md` come from this.
+/// `130r spike2`; the car-feel tuning notes cite these numbers.
 pub fn spike2_evidence() -> String {
     use std::fmt::Write;
     let mut out = String::new();

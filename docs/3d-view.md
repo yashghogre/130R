@@ -7,7 +7,8 @@ showroom hero in the right-hand column (see [Showroom hero](#showroom-hero-paddo
 The same code runs everywhere else in **Textmode**. Both paths drive the
 same fixed 500 Hz simulation and produce the same session input log. Decision
 record: [ADR 0001](adr/0001-kitty-graphics-3d-primary.md); transport and
-resolution evidence: [Spike 1](spikes/spike-01-frame-pipeline.md).
+resolution measurements are in
+[Frame measurements in real terminals](#frame-measurements-in-real-terminals).
 
 ## Display selection
 
@@ -477,10 +478,11 @@ recoloured blue-grey.
 ## Frame measurements in real terminals
 
 **Measured** on 2026-12-20, release build (`cargo build --release`), the same
-Apple M5 / macOS 27.2.1 (26B131) machine as Spike 1, on battery (28%,
-discharging), 130×42-cell windows, font size 10 (kitty) / 11 (Ghostty), zero
-padding. Terminals: **kitty 0.51.1** and **Ghostty 1.4.0**, both installed
-locally. Method: the release binary was launched inside the real terminal with
+Apple M5 / macOS 27.2.1 (26B131) machine as the frame-pipeline benchmark, on
+battery (28%, discharging), 130×42-cell windows, font size 10 (kitty) / 11
+(Ghostty), zero padding. Terminals: **kitty 0.51.1** and **Ghostty 1.4.0**,
+both installed locally. Method: the release binary was launched inside the real
+terminal with
 `130R_AUTOSTART=1 130R_BENCH_FRAMES=<n> 130R_FRAME_STATS=<file>` and the
 production shared-memory / temp-file / inline-zlib transports. The session
 ran the real Monza scene, player Spec car, shadows, HUD updates every frame
@@ -517,15 +519,15 @@ is frames presented ÷ wall seconds.
 **Not measured / inferred:**
 
 - Display-side cadence (screen-recorder frame counting) was not repeated for
-  this ticket; presented fps is app-side. Spike 1's recorder observation
-  (54–57 displayed fps at a ~57 fps recorder ceiling, no tearing with shared
-  memory) is the related evidence.
+  this measurement pass; presented fps is app-side. The frame-pipeline
+  benchmark's recorder observation (54–57 displayed fps at a ~57 fps recorder
+  ceiling, no tearing with shared memory) is the related evidence.
 - Adaptive **step-down** in a real terminal was not forced; the threshold
   behaviour is covered by headless controller tests. Real step-down would need
   an artificially slow frame source.
 - Temp file and inline zlib were only run for ~3.3 s at 960×540; long-run
-  inline zlib cost on kitty (Spike 1 showed ~57% terminal CPU at 960×540) was
-  not re-measured here.
+  inline zlib cost on kitty (the frame-pipeline benchmark showed ~57% terminal
+  CPU at 960×540) was not re-measured here.
 - tmux passthrough, SSH links and the inline-zlib remote cap were not tested
   end to end; only the framing has unit tests. They are best effort.
 - Linux/Vulkan and Windows were not run. Windows starts on Textmode because
@@ -590,7 +592,8 @@ per-frame loop-start-to-terminal-flush measure as the table above.
 
 All MIT OR Apache-2.0 compatible; `Cargo.lock` is committed.
 
-- `wgpu 31` — offscreen GPU rendering; already the renderer proven in Spike 1.
+- `wgpu 31` — offscreen GPU rendering; already the renderer proven in the
+  frame-pipeline benchmark.
 - `base64 0.22` — Kitty payload encoding.
 - `flate2 1` with `zlib-rs` — zlib for the inline fallback transport and PNG
   gallery frames.
