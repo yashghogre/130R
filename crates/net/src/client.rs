@@ -12,6 +12,7 @@ use engine::car::Compound;
 use engine::input::{ActionState, Preset, SteeringCalibration};
 use engine::race::RaceSnapshot;
 
+use crate::PathInfo;
 use crate::buffer::{SnapshotBuffer, SnapshotFrame};
 use crate::codec::{
     Bye, ByeReason, Hello, InputFrame, Lobby, LobbyConfig, MAX_INPUT_FRAME_TICKS, MAX_TICKET_BYTES,
@@ -327,6 +328,14 @@ impl ClientSession {
         self.clock.rtt_ms()
     }
 
+    /// Selected network path to the host, when connected and the transport
+    /// reports path stats (`None` for transports without path stats such as
+    /// the in-memory transport).
+    #[must_use]
+    pub fn host_path(&self) -> Option<PathInfo> {
+        self.conn.and_then(|conn| self.transport.path_info(conn))
+    }
+
     /// Authoritative final snapshot once `RaceOver` arrived.
     #[must_use]
     pub fn result(&self) -> Option<&RaceSnapshot> {
@@ -463,6 +472,16 @@ impl ClientSession {
                 }
             }
             TransportEvent::Closed(conn) => {
+                if self.conn.is_none()
+                    && matches!(
+                        self.phase,
+                        ClientPhase::Connecting | ClientPhase::Handshaking
+                    )
+                {
+                    self.phase = ClientPhase::Closed;
+                    self.pending_events.push_back(ClientEvent::Disconnected);
+                    return;
+                }
                 if self.conn != Some(conn) {
                     return;
                 }

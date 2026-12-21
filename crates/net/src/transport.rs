@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use crate::NetError;
+use crate::{NetError, PathInfo};
 
 /// Identifier of one connection inside a transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,6 +57,14 @@ pub trait NetTransport {
 
     /// Largest datagram payload this transport can send, in bytes.
     fn max_datagram_size(&self) -> usize;
+
+    /// The selected network path of `conn` (relayed or direct, with its RTT),
+    /// or `None` when unknown or unsupported. Transports without path stats
+    /// keep the default `None`.
+    fn path_info(&self, conn: ConnId) -> Option<PathInfo> {
+        let _ = conn;
+        None
+    }
 
     /// Closes `conn`, notifying the peer.
     fn close(&mut self, now: Duration, conn: ConnId, reason: &str);

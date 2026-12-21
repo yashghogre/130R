@@ -84,6 +84,7 @@ struct ProbeTransport {
     log: WireLog,
     release_start: Option<Rc<Cell<bool>>>,
     held: Vec<(ConnId, Vec<u8>)>,
+    path: Option<net::PathInfo>,
 }
 
 impl ProbeTransport {
@@ -93,7 +94,12 @@ impl ProbeTransport {
             log,
             release_start,
             held: Vec::new(),
+            path: None,
         }
+    }
+
+    fn set_path_info(&mut self, path: Option<net::PathInfo>) {
+        self.path = path;
     }
 }
 
@@ -149,6 +155,10 @@ impl NetTransport for ProbeTransport {
         self.inner.max_datagram_size()
     }
 
+    fn path_info(&self, conn: ConnId) -> Option<net::PathInfo> {
+        self.path.or_else(|| self.inner.path_info(conn))
+    }
+
     fn close(&mut self, now: Duration, conn: ConnId, reason: &str) {
         self.inner.close(now, conn, reason);
     }
@@ -159,6 +169,7 @@ struct ScriptedTransport {
     inbox: Rc<RefCell<VecDeque<TransportEvent>>>,
     log: WireLog,
     dialed: bool,
+    path: Option<net::PathInfo>,
 }
 
 impl ScriptedTransport {
@@ -170,10 +181,15 @@ impl ScriptedTransport {
                 inbox: Rc::clone(&inbox),
                 log: log.clone(),
                 dialed: false,
+                path: None,
             },
             inbox,
             log,
         )
+    }
+
+    fn set_path_info(&mut self, path: Option<net::PathInfo>) {
+        self.path = path;
     }
 }
 
@@ -217,6 +233,10 @@ impl NetTransport for ScriptedTransport {
 
     fn max_datagram_size(&self) -> usize {
         net::in_memory::IN_MEMORY_MAX_DATAGRAM_SIZE
+    }
+
+    fn path_info(&self, _conn: ConnId) -> Option<net::PathInfo> {
+        self.path
     }
 
     fn close(&mut self, _now: Duration, _conn: ConnId, _reason: &str) {}
@@ -3627,4 +3647,110 @@ fn lossy_network_replay_is_deterministic() {
         second.host_events.len(),
         "event count is deterministic"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Real-transport-facing session behaviour (no sockets)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn client_reports_disconnected_when_dial_fails_before_connected() {
+    let (transport, inbox, _log) = ScriptedTransport::new();
+    let mut client =
+        ClientSession::new(Box::new(transport), ClientConfig::new("ticket-1", "Guest")).unwrap();
+    let mut now = Duration::ZERO;
+    let _ = client.poll(now, ActionState::default);
+    assert_eq!(client.phase(), ClientPhase::Handshaking);
+
+    inbox
+        .borrow_mut()
+        .push_back(TransportEvent::Closed(ConnId(1)));
+    now += TICK;
+    let events = client.poll(now, ActionState::default);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ClientEvent::Disconnected)),
+        "a failed dial before Connected is reported as Disconnected"
+    );
+    assert_eq!(client.phase(), ClientPhase::Closed);
+}
+
+#[test]
+fn client_host_path_exposes_transport_path_info() {
+    let (mut transport, inbox, _log) = ScriptedTransport::new();
+    let path = net::PathInfo {
+        is_relay: true,
+        is_selected: true,
+        rtt: Duration::from_millis(185),
+    };
+    transport.set_path_info(Some(path));
+    let mut client =
+        ClientSession::new(Box::new(transport), ClientConfig::new("ticket-1", "Guest")).unwrap();
+    let mut now = Duration::ZERO;
+    assert_eq!(client.host_path(), None, "no connection yet");
+    let _ = client.poll(now, ActionState::default);
+
+    inbox
+        .borrow_mut()
+        .push_back(TransportEvent::Connected(ConnId(1)));
+    now += TICK;
+    let _ = client.poll(now, ActionState::default);
+    assert_eq!(
+        client.host_path(),
+        Some(path),
+        "path shown while handshaking"
+    );
+
+    let welcome = encode_message(&Message::Welcome(Welcome {
+        seat: 1,
+        config: setup(),
+        players: test_players(),
+        host_app_version: "0.1.0".to_string(),
+    }))
+    .unwrap();
+    inbox
+        .borrow_mut()
+        .push_back(TransportEvent::Control(ConnId(1), welcome));
+    now += TICK;
+    let _ = client.poll(now, ActionState::default);
+    assert_eq!(client.phase(), ClientPhase::Lobby);
+    assert_eq!(client.host_path(), Some(path));
+}
+
+#[test]
+fn host_player_path_reports_client_path_and_none_for_host_seat() {
+    let network = InMemoryNetwork::new();
+    let (inner, ticket) = network.host(42);
+    let path = net::PathInfo {
+        is_relay: false,
+        is_selected: true,
+        rtt: Duration::from_millis(7),
+    };
+    let mut host_transport = ProbeTransport::new(inner, WireLog::default(), None);
+    host_transport.set_path_info(Some(path));
+    let config = HostConfig::new(load_track("monza"), setup(), "Host", 130);
+    let mut host = HostSession::new(Box::new(host_transport), config).unwrap();
+    let mut raw = network.client(NetworkProfile::clean(), 7);
+    raw.dial(&ticket).unwrap();
+    let mut now = Duration::ZERO;
+    for _ in 0..400 {
+        let _ = host.poll(now, ActionState::default);
+        let mut events = Vec::new();
+        raw.poll(now, &mut events);
+        for event in events {
+            if let TransportEvent::Connected(conn) = event {
+                raw.send_control(now, conn, &hello_bytes("Guest", 1))
+                    .unwrap();
+            }
+        }
+        if host.lobby().players.len() == 2 {
+            break;
+        }
+        now += TICK;
+    }
+    assert_eq!(host.lobby().players.len(), 2, "client joined the lobby");
+    assert_eq!(host.player_path(0), None, "host has no remote path");
+    assert_eq!(host.player_path(1), Some(path));
+    assert_eq!(host.player_path(2), None, "unknown seat");
 }
