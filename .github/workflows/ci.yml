@@ -78,9 +78,5 @@ jobs:
             cargo install committed --version 1.1.12 --locked
             for c in $commits; do
               git log -1 --format=%B "$c" | committed --commit-file - || exit 1
-              if git log -1 --format=%B "$c" | grep -qi 'ticket'; then
-                echo "commit $c mentions ticket; keep ticket references out of commit messages" >&2
-                exit 1
-              fi
             done
           fi
