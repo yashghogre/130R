@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use engine::car::WeatherPreset;
 use engine::career::{CAREER_ROUND_COUNT, points_for_position};
-use engine::input::{Action, ActionState, Bindings, Layout, Preset};
+use engine::input::{Action, ActionState, Bindings, Preset};
 use engine::log::TrackId;
 use engine::profile::Settings;
 use engine::qualifying::{
@@ -32,8 +32,8 @@ use crate::multiplayer::PathReporter;
 use crate::paddock::{self, HeaderProfile, Rect};
 use crate::race_source::RaceSource;
 use crate::session_ui::{
-    self, LiveKey, PauseState, SessionOutcome, View, circuit_title, draw_panel, key_label,
-    layout_for, load_track,
+    self, Keys, LiveKey, PauseState, SessionOutcome, View, circuit_title, draw_panel, key_label,
+    load_track,
 };
 use crate::textmode::{
     ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DIM, INK_LABEL, INK_VALUE, Ink, team_ink,
@@ -64,7 +64,6 @@ pub fn run(
     let hold_mode = HoldMode::from_release_reporting(capability.reports_key_release());
     let path = caps::chosen_display(&capability, settings.display_override);
     let keyboard = KeyboardEnhancement::enable();
-    let layout = layout_for(config.preset);
     let outcome = match race_phase(
         &track,
         None,
@@ -76,7 +75,6 @@ pub fn run(
         path,
         &capability,
         hold_mode,
-        layout,
     ) {
         Ok(PhaseEnd::Finished(snapshot)) => {
             let profile = results_profile(settings, player_name, config.team);
@@ -153,7 +151,6 @@ fn grand_prix_flow(
     capability: &Capability,
     hold_mode: HoldMode,
 ) -> Result<SessionOutcome, String> {
-    let layout = layout_for(config.preset);
     // 1. Qualifying: one out-lap and one timed flying lap.
     let qualifying = match qualifying_phase(
         track,
@@ -199,7 +196,6 @@ fn grand_prix_flow(
         path,
         capability,
         hold_mode,
-        layout,
     )? {
         PhaseEnd::Quit(outcome) => return Ok(outcome),
         PhaseEnd::Finished(snapshot) => snapshot,
@@ -306,7 +302,6 @@ fn career_round_flow(
     hold_mode: HoldMode,
     record: &mut dyn FnMut(&RaceSnapshot) -> Result<(), String>,
 ) -> Result<CareerRoundOutcome, String> {
-    let layout = layout_for(config.preset);
     // 1. Qualifying: one out-lap and one timed flying lap.
     let qualifying = match qualifying_phase(
         track,
@@ -354,7 +349,6 @@ fn career_round_flow(
         path,
         capability,
         hold_mode,
-        layout,
     )? {
         PhaseEnd::Quit(SessionOutcome::QuitToMenu) => return Ok(CareerRoundOutcome::QuitToMenu),
         PhaseEnd::Quit(SessionOutcome::QuitApp) => return Ok(CareerRoundOutcome::QuitApp),
@@ -418,7 +412,6 @@ fn qualifying_phase(
                     config,
                     bindings,
                     settings,
-                    layout_for(config.preset),
                     player_name,
                     mode_title,
                     hold_mode,
@@ -431,7 +424,6 @@ fn qualifying_phase(
             config,
             bindings,
             settings,
-            layout_for(config.preset),
             player_name,
             mode_title,
             hold_mode,
@@ -443,7 +435,7 @@ fn qualifying_phase(
 /// Prix or Career race from the Qualifying grid) in the 3D view or Textmode.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the race phase needs the track, optional Qualifying grid, config, controls, settings, player name, HUD title, display path, capability, hold mode and layout"
+    reason = "the race phase needs the track, optional Qualifying grid, config, controls, settings, player name, HUD title, display path, capability and hold mode"
 )]
 fn race_phase(
     track: &TrackGeometry,
@@ -456,7 +448,6 @@ fn race_phase(
     path: DisplayPath,
     capability: &Capability,
     hold_mode: HoldMode,
-    layout: Layout,
 ) -> Result<PhaseEnd<RaceSnapshot>, String> {
     match path {
         DisplayPath::ThreeDView => {
@@ -478,7 +469,6 @@ fn race_phase(
                     config,
                     bindings,
                     settings,
-                    layout,
                     player_name,
                     mode_title,
                     hold_mode,
@@ -492,7 +482,6 @@ fn race_phase(
             config,
             bindings,
             settings,
-            layout,
             player_name,
             mode_title,
             hold_mode,
@@ -615,7 +604,7 @@ enum TextmodeEnd {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "the Textmode race runner needs the track, Qualifying grid, config, controls, settings, layout, player name, HUD title and hold mode"
+    reason = "the Textmode race runner needs the track, Qualifying grid, config, controls, settings, player name, HUD title and hold mode"
 )]
 fn run_race_textmode(
     track: &TrackGeometry,
@@ -623,7 +612,6 @@ fn run_race_textmode(
     config: RaceConfig,
     bindings: &Bindings,
     settings: &Settings,
-    _layout: Layout,
     player_name: &str,
     mode_title: &str,
     hold_mode: HoldMode,
@@ -910,19 +898,12 @@ fn run_text_loop(
 ) -> Result<TextmodeEnd, String> {
     let live = source.is_live();
     let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 30));
-    let mut view = View::new(
-        track,
-        cols as usize,
-        rows as usize,
-        bindings,
-        preset,
-        weather,
-    );
+    let keys = Keys::new(preset, settings.driving_keys);
+    let mut view = View::new(track, cols as usize, rows as usize, bindings, keys, weather);
     view.set_title(title.to_string());
     if live {
-        view.hints = session_ui::live_hints(preset, layout_for(preset), bindings);
+        view.hints = session_ui::live_hints(keys, bindings);
     }
-    let layout = layout_for(preset);
     let mut state = PauseState::Running;
     let mut leave_dialog = false;
     let mut held = HeldKeys::new(hold_mode);
@@ -949,7 +930,7 @@ fn run_text_loop(
                             &key,
                             &mut leave_dialog,
                             bindings,
-                            layout,
+                            keys,
                             &mut held,
                             &mut pending,
                             &mut || {},
@@ -963,7 +944,7 @@ fn run_text_loop(
                         &key,
                         &mut state,
                         bindings,
-                        layout,
+                        keys,
                         &mut held,
                         &mut pending,
                         &mut || {},
@@ -1045,7 +1026,7 @@ fn run_text_loop(
                 state,
                 leave_dialog,
                 bindings,
-                layout,
+                keys,
             )
             .map_err(|err| format!("terminal error: {err}"))?;
         }
@@ -1063,14 +1044,13 @@ fn run_text_loop(
 /// or the player quits.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the Textmode Qualifying runner needs the track, config, controls, settings, layout, player name, HUD title and hold mode"
+    reason = "the Textmode Qualifying runner needs the track, config, controls, settings, player name, HUD title and hold mode"
 )]
 fn run_qualifying_textmode(
     track: &TrackGeometry,
     config: RaceConfig,
     bindings: &Bindings,
     settings: &Settings,
-    layout: Layout,
     player_name: &str,
     mode_title: &str,
     hold_mode: HoldMode,
@@ -1079,12 +1059,13 @@ fn run_qualifying_textmode(
     let mut hook = QualifyingTestHook::from_env();
     hook.start(&mut qualifying);
     let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 30));
+    let keys = Keys::new(config.preset, settings.driving_keys);
     let mut view = View::new(
         track,
         cols as usize,
         rows as usize,
         bindings,
-        config.preset,
+        keys,
         config.weather,
     );
     view.set_title(format!(
@@ -1124,7 +1105,7 @@ fn run_qualifying_textmode(
                         &key,
                         &mut state,
                         bindings,
-                        layout,
+                        keys,
                         &mut held,
                         &mut pending,
                         &mut || {},
@@ -1176,7 +1157,7 @@ fn run_qualifying_textmode(
         } else {
             0.0
         };
-        draw_qualifying_textmode(&mut view, &prev, &current, alpha, state, bindings, layout)
+        draw_qualifying_textmode(&mut view, &prev, &current, alpha, state, bindings, keys)
             .map_err(|err| format!("terminal error: {err}"))?;
 
         let spent = frame_start.elapsed();
@@ -1197,7 +1178,7 @@ fn draw_qualifying_textmode(
     alpha: f64,
     state: PauseState,
     bindings: &Bindings,
-    layout: Layout,
+    keys: Keys,
 ) -> io::Result<()> {
     view.grid.clear();
     view.map.blit(&mut view.grid);
@@ -1214,7 +1195,7 @@ fn draw_qualifying_textmode(
             let lines = [
                 "Qualifying clock frozen.".to_string(),
                 String::new(),
-                format!("{}  Resume", key_label(bindings, layout, Action::Pause)),
+                format!("{}  Resume", key_label(bindings, keys, Action::Pause)),
                 "Q    Quit session".to_string(),
             ];
             draw_panel(&mut view.grid, " PAUSED ", &lines);
@@ -1262,7 +1243,7 @@ pub(crate) fn interpolate_car_pose(
 /// confirmation.
 #[allow(
     clippy::too_many_arguments,
-    reason = "a Textmode frame carries the view, two snapshots, blend factor, pause state, leave dialog, bindings and layout"
+    reason = "a Textmode frame carries the view, two snapshots, blend factor, pause state, leave dialog, bindings and keys"
 )]
 fn draw_textmode(
     view: &mut View,
@@ -1272,7 +1253,7 @@ fn draw_textmode(
     state: PauseState,
     leave_dialog: bool,
     bindings: &Bindings,
-    layout: Layout,
+    keys: Keys,
 ) -> io::Result<()> {
     view.grid.clear();
     view.map.blit(&mut view.grid);
@@ -1314,7 +1295,7 @@ fn draw_textmode(
                 let lines = [
                     "Race clock frozen.".to_string(),
                     String::new(),
-                    format!("{}  Resume", key_label(bindings, layout, Action::Pause)),
+                    format!("{}  Resume", key_label(bindings, keys, Action::Pause)),
                     "Q    Quit session".to_string(),
                 ];
                 draw_panel(&mut view.grid, " PAUSED ", &lines);

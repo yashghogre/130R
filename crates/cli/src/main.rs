@@ -10,7 +10,8 @@ use engine::career::{CAREER_CALENDAR, CAREER_ROUND_COUNT, Career};
 use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
 use engine::log::TrackId;
 use engine::profile::{
-    DisplayOverride, MAX_VOLUME, Profile, VOLUME_STEP, default_config_dir, validate_name,
+    DisplayOverride, DrivingKeys, MAX_VOLUME, Profile, VOLUME_STEP, default_config_dir,
+    validate_name,
 };
 use engine::race::{AiDifficulty, RaceConfig, RaceDistance, official_lap_count};
 use engine::roster::{TEAMS, selected_team};
@@ -100,7 +101,7 @@ const MAIN_DESCRIPTIONS: [&str; 8] = [
     "One season of five Grand Prix rounds with your team.",
     "Host or join a live race with 2 to 8 human drivers. No AI cars.",
     "Best laps and sector times for every circuit and Weather preset.",
-    "Rename driver, rebind keys, camera, display, sound and volume.",
+    "Rename driver, rebind keys, driving keys, camera, display, sound and volume.",
     "Leave the Paddock and return to the terminal.",
 ];
 /// Footer hints for the main menu; `Press q to quit` is part of the product
@@ -235,7 +236,7 @@ impl HostSetupChoices {
         }
     }
 }
-const SETTINGS_ITEMS: usize = 8;
+const SETTINGS_ITEMS: usize = 9;
 /// Tabs on the Career calendar/standings screen between rounds.
 const CAREER_HUB_TABS: usize = 3;
 /// Standings tabs on the Career season end screen.
@@ -1728,6 +1729,16 @@ impl App {
                             };
                         }
                         2 => {
+                            profile.settings.driving_keys = profile.settings.driving_keys.next();
+                            profile
+                                .save_to_dir(&self.dir)
+                                .map_err(|err| err.to_string())?;
+                            *message = Some(format!(
+                                "Driving keys set to {}.",
+                                profile.settings.driving_keys.label()
+                            ));
+                        }
+                        3 => {
                             profile.settings.camera = profile.settings.camera.next();
                             profile
                                 .save_to_dir(&self.dir)
@@ -1737,7 +1748,7 @@ impl App {
                                 profile.settings.camera.label()
                             ));
                         }
-                        3 => {
+                        4 => {
                             profile.settings.display_override =
                                 profile.settings.display_override.next();
                             profile
@@ -1748,7 +1759,7 @@ impl App {
                                 profile.settings.display_override.label()
                             ));
                         }
-                        4 => {
+                        5 => {
                             profile.settings.resolution_tier =
                                 profile.settings.resolution_tier.next();
                             profile
@@ -1759,7 +1770,7 @@ impl App {
                                 profile.settings.resolution_tier.label()
                             ));
                         }
-                        5 => {
+                        6 => {
                             profile.settings.sound_on = !profile.settings.sound_on;
                             profile
                                 .save_to_dir(&self.dir)
@@ -1773,7 +1784,7 @@ impl App {
                                 }
                             ));
                         }
-                        6 => {
+                        7 => {
                             let volume = profile.settings.volume.min(MAX_VOLUME);
                             profile.settings.volume = if key.code == KeyCode::Left {
                                 volume.saturating_sub(VOLUME_STEP)
@@ -1785,7 +1796,7 @@ impl App {
                                 .map_err(|err| err.to_string())?;
                             *message = Some(format!("Volume set to {}%.", profile.settings.volume));
                         }
-                        7 if key.code == KeyCode::Enter => {
+                        8 if key.code == KeyCode::Enter => {
                             self.screen = Screen::MainMenu {
                                 selected: MENU_SETTINGS,
                                 message: None,
@@ -5103,6 +5114,7 @@ impl App {
         let rows_text = [
             "Rename".to_string(),
             "Key bindings".to_string(),
+            format!("Driving keys: {}", profile.settings.driving_keys.label()),
             format!("Camera: {}", profile.settings.camera.label()),
             format!("Display: {}", profile.settings.display_override.label()),
             format!("Resolution: {}", profile.settings.resolution_tier.label()),
@@ -5406,11 +5418,12 @@ fn settings_description(selected: usize) -> &'static str {
     match selected {
         0 => "Change your driver name.",
         1 => "Rebind keys for every layout.",
-        2 => "Choose the 3D view camera.",
-        3 => "Pick 3D view, Textmode or Auto.",
-        4 => "Choose the 3D view image size.",
-        5 => "Turn sound on or off.",
-        6 => "Set the audio volume.",
+        2 => "Drive with WASD or the arrow keys.",
+        3 => "Choose the 3D view camera.",
+        4 => "Pick 3D view, Textmode or Auto.",
+        5 => "Choose the 3D view image size.",
+        6 => "Turn sound on or off.",
+        7 => "Set the audio volume.",
         _ => "Return to the Paddock main menu.",
     }
 }
@@ -5431,10 +5444,35 @@ fn settings_card(profile: &Profile, selected: usize, audio_available: bool) -> S
             "KEY BINDINGS",
             vec![
                 TextLine::new("Rebind every action for the Beginner, Advanced and Arrow layouts."),
+                TextLine::new(
+                    "The Arrow layout drives when Driving keys is Arrows and supplies Beginner's arrow driving keys.",
+                ),
                 TextLine::new("Enter captures a new key; Esc cancels; conflicts are refused."),
             ],
         ),
         2 => SideCard::new(
+            format!(
+                "DRIVING KEYS · {}",
+                profile.settings.driving_keys.label().to_uppercase()
+            ),
+            vec![
+                TextLine::new(match profile.settings.driving_keys {
+                    DrivingKeys::Wasd => {
+                        "W/S throttle and brake and A/D steer from the chosen scheme layout."
+                    }
+                    DrivingKeys::Arrows => {
+                        "↑/↓ throttle and brake and ←/→ steer from the Arrow layout."
+                    }
+                }),
+                TextLine::new(
+                    "Advanced uses the whole Arrow layout; Beginner keeps Boost, Pause and Camera plus the Arrow driving keys.",
+                ),
+                TextLine::new(
+                    "Enter or Left/Right switches Driving keys; edit it in Key bindings.",
+                ),
+            ],
+        ),
+        3 => SideCard::new(
             format!(
                 "CAMERA · {}",
                 profile.settings.camera.label().to_uppercase()
@@ -5444,7 +5482,7 @@ fn settings_card(profile: &Profile, selected: usize, audio_available: bool) -> S
                 TextLine::new("Enter or Left/Right cycles Chase camera, T-cam and Cockpit camera."),
             ],
         ),
-        3 => SideCard::new(
+        4 => SideCard::new(
             format!(
                 "DISPLAY · {}",
                 profile.settings.display_override.label().to_uppercase()
@@ -5458,14 +5496,14 @@ fn settings_card(profile: &Profile, selected: usize, audio_available: bool) -> S
                 ),
             ],
         ),
-        4 => SideCard::new(
+        5 => SideCard::new(
             format!("RESOLUTION · {}", profile.settings.resolution_tier.label()),
             vec![
                 TextLine::new("Image size for 3D view frames."),
                 TextLine::new("Textmode scales to the terminal size."),
             ],
         ),
-        5 => {
+        6 => {
             let mut lines = vec![TextLine::new(if profile.settings.sound_on {
                 "Sound is On."
             } else {
@@ -5481,7 +5519,7 @@ fn settings_card(profile: &Profile, selected: usize, audio_available: bool) -> S
             ));
             SideCard::new("SOUND", lines)
         }
-        6 => SideCard::new(
+        7 => SideCard::new(
             format!("VOLUME · {}%", profile.settings.volume),
             vec![
                 TextLine::new("Left/Right lowers or raises Volume in 10% steps (0-100%)."),

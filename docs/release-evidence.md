@@ -300,6 +300,13 @@ Beginner keys (`W`, `S`, `A`/`D`, `Space`, `Esc`, `C`) and every Beginner aid
 are covered by `crates/engine/tests/beginner.rs` (14 tests) and the measured
 tables in [controls.md](controls.md#beginner-scheme).
 
+Driving keys (`WASD` / `Arrows`) are covered by the mapping and profile tests in
+`crates/engine/tests/profile.rs` and the PTY tests
+`settings_driving_keys_toggle_persists_and_arrow_keys_drive_in_textmode`,
+`quick_race_arrow_driving_keeps_start_guidance_and_hints_on_arrows`,
+`multiplayer_live_arrows_hints_follow_driving_keys` and
+`three_d_view_arrow_driving_shows_arrow_hints_and_holds_and_releases_arrows`.
+
 ## 3D screenshot gallery
 
 - 54 PNG frames, 960×540, in [`docs/screenshots/3d-view/`](screenshots/3d-view/):
@@ -465,6 +472,7 @@ for the final playtest.
 | Results screens (ticket 31) | Race and Qualifying results were plain full-screen text, unlike the new Paddock menus. | Paddock-styled results and classification screens with the red player highlight, team swatches, 20-car table plus summary card (`RACE SUMMARY` / `QUALIFYING SUMMARY`), wide and 80×24 narrow layouts, 24-bit and 256-colour modes, no Kitty graphics on results. |
 | Buddh Turn 3 grandstand (ticket 32) | The Buddh Turn 3 grandstand was drawn on top of the track. | `t3_grandstand` moved to the outside of Turn 3 (20.13 m clear, roof included); `t8_grandstand` moved from −28 m to −24 m (9.20 m from T13); validator rule enforces 2.0 m clearance for all 51 grandstands; tightest is Monaco Tabac at 2.27 m. |
 | Multiplayer plan and docs (ticket 39) | Multiplayer was still planned for after v1 in early documents, and the release scope needed finalising once multiplayer moved into v1. | Scope updated to v1 live multiplayer (2–8 humans, no AI cars, iroh Online and Direct modes); ADR 0003 added; multiplayer guide, deferred list and README updated; end-to-end validation recorded. |
+| Driving keys (ticket 43) | The player reported that the arrow keys could not drive the car; only WASD worked without hand-rebinding keys. | Settings → Driving keys (`WASD` / `Arrows`) wired into every session and view: Advanced uses the editable Arrow layout, Beginner keeps its reduced keys plus the Arrow driving keys, HUD hints/prompts/start guidance and the 3D status line show `↑ ↓ ← →`, and old Player profiles load as `WASD` at schema 3. Covered by engine mapping/profile tests and Textmode, Quick Race, live Multiplayer and 3D view PTY tests. |
 
 Still pending: a **final-build human playtest** (driving feel with real keys on
 Ghostty/kitty, sound by ear, menu readability on the player's own terminal,

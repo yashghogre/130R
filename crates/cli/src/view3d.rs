@@ -625,12 +625,13 @@ fn run_loop(
     audio.publish(current);
 
     let weather = mode.weather();
+    let input_keys = session_ui::Keys::new(mode.preset(), settings.driving_keys);
     let mut view = View::new(
         track,
         layout.cols,
         layout.rows,
         bindings,
-        mode.preset(),
+        input_keys,
         weather,
     );
     match mode {
@@ -687,9 +688,8 @@ fn run_loop(
             ));
         }
     }
-    let input_layout = session_ui::layout_for(mode.preset());
     if live {
-        view.hints = session_ui::live_hints(mode.preset(), input_layout, bindings);
+        view.hints = session_ui::live_hints(input_keys, bindings);
         if let Some(source) = race_source.as_deref() {
             view.set_link_tag(source.link_tag());
         }
@@ -843,7 +843,7 @@ fn run_loop(
                             &key,
                             &mut leave_dialog,
                             bindings,
-                            input_layout,
+                            input_keys,
                             &mut held,
                             &mut actions_pending,
                             &mut || {
@@ -861,7 +861,7 @@ fn run_loop(
                         &key,
                         &mut state,
                         bindings,
-                        input_layout,
+                        input_keys,
                         &mut held,
                         &mut actions_pending,
                         &mut || {
@@ -1606,7 +1606,7 @@ fn compose_hud(
         let status = if live_leave {
             " Leave race? Y/N   Y leave race   N keep racing".to_string()
         } else {
-            session_ui::status_line(state, camera, bindings, view.layout)
+            session_ui::status_line(state, camera, bindings, view.keys)
         };
         let status_ink = if state == PauseState::Running && !live_leave {
             INK_DIM

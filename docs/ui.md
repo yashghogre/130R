@@ -553,13 +553,28 @@ flag saves nothing.
 | Career calendar / standings / season end | Tabs and table | Tab strip, colour-coded rows, full standings; compact title on narrow season end |
 | Career new-Career confirm | Y/N choices | Active Career summary with team swatch |
 | Records | 15-row circuit × Weather preset table | Wide card with records count, best lap and Ghost note; narrow summary lines |
-| Settings | 8 rows | Per-row explanation (rename rules, bindings, camera, display, resolution, sound status, Volume) |
-| Key bindings | 26 actions, 3 layouts | Header title carries column and visible range; capture prompt and messages stay on the last inner row |
+| Settings | 9 rows | Per-row explanation (rename rules, key bindings, Driving keys, camera, display, resolution, sound status, Volume) |
+| Key bindings | 26 actions, 3 layouts | Header title carries column and visible range; capture prompt and messages stay on the last inner row; the Arrow layout column drives when Driving keys is Arrows and supplies Beginner's arrow driving keys |
 | Multiplayer hub | Host race, Join race | Live race summary (2–8 human drivers, no AI cars) and key steps |
 | Host setup | Circuit, Race distance, Weather preset | Circuit stats/map, lap rule for the distance, weather effect/map |
 | Host lobby | Players table; Up/Down selects a client | Ticket (wrapped), setup, start-rule status, ping/path per player, message line; `K` removes the selected client |
 | Join race | Ticket/address input | Inline validation errors, tail-scroll tip, how-to-join card |
 | Join lobby | Players table and five own-car rows | Host config, ticket, link tag, ready status, message line |
+
+**Settings → Driving keys** sits right after Key bindings and shows `Driving
+keys: WASD` or `Driving keys: Arrows`. Enter or Left/Right toggles the choice,
+saves the Player profile at once and shows `Driving keys set to Arrows.` or
+`Driving keys set to WASD.` The card explains the active choice: `WASD` drives
+from the chosen scheme layout, while `Arrows` drives with `↑`/`↓` throttle and
+brake and `←`/`→` steering from the Arrow layout. Advanced uses the whole Arrow
+layout; Beginner keeps its reduced Boost (`Space`), Pause (`Esc`) and Camera
+cycle (`C`) keys plus the Arrow driving keys. The setting applies to every
+session — Time Trial, Quick Race, Grand Prix, Career and live Multiplayer — in
+Textmode and the 3D view, and HUD hints, start guidance, pause/quit prompts and
+the 3D status line show `↑ ↓ ← →` for arrow keys. The key binding screen still
+edits all three layouts (Beginner, Advanced and Arrow layout), and its Arrow
+layout column supplies the driving keys when Driving keys is Arrows. All nine
+rows, the description and the change messages fit 80×24.
 
 All keys and flows are unchanged: Up/Down moves, Left/Right changes values or
 tabs, Enter confirms or starts, Esc goes back (and cancels rebinding/rename),

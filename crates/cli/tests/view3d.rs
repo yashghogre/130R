@@ -18,7 +18,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use engine::profile::{DisplayOverride, Profile};
+use engine::profile::{DisplayOverride, DrivingKeys, Profile};
 use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
 use vt100::Parser;
 
@@ -82,6 +82,12 @@ fn seed_profile(dir: &Path, name: &str, override_display: Option<DisplayOverride
     if let Some(display) = override_display {
         profile.settings.display_override = display;
     }
+    profile.save_to_dir(dir).expect("save seeded profile");
+}
+
+fn seed_profile_with_arrows(dir: &Path, name: &str) {
+    let mut profile = Profile::new(name).expect("valid name");
+    profile.settings.driving_keys = DrivingKeys::Arrows;
     profile.save_to_dir(dir).expect("save seeded profile");
 }
 
@@ -489,6 +495,20 @@ fn kitty_release(c: u8) -> Vec<u8> {
     kitty_key(c, 3)
 }
 
+/// Kitty keyboard protocol press or release for an arrow key (`A` Up, `B`
+/// Down, `C` Right, `D` Left) with no modifiers.
+fn kitty_arrow(code: u8, kind: u8) -> Vec<u8> {
+    format!("\x1b[1;1:{kind}{}", char::from(code)).into_bytes()
+}
+
+fn kitty_arrow_press(code: u8) -> Vec<u8> {
+    kitty_arrow(code, 1)
+}
+
+fn kitty_arrow_release(code: u8) -> Vec<u8> {
+    kitty_arrow(code, 3)
+}
+
 /// True when the HUD throttle bar (between the `THR` label and `BRK` label on
 /// the speed row) has at least one filled cell.
 fn throttle_bar_filled(screen: &str) -> bool {
@@ -775,6 +795,127 @@ fn three_d_view_beginner_scheme_shows_racing_line_hud_and_reduced_keys() {
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
     session.drain_after_exit();
     session.assert_terminal_restored();
+}
+
+#[test]
+fn three_d_view_arrow_driving_shows_arrow_hints_and_holds_and_releases_arrows() {
+    let dir = TempDir::new("3d-arrows");
+    seed_profile_with_arrows(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let log = dir.path().join("arrows-3d.bin");
+    let log_text = log.to_str().expect("utf-8 log path").to_string();
+    let mut env = kitty_env(config);
+    env.push(("130R_SESSION_LOG", &log_text));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select circuit", "Monza", "Buddh", "Esc back"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select scheme", "Circuit: Monza", "Beginner", "Enter next"]);
+    session.wait_until("Beginner highlighted by default", |session| {
+        session
+            .screen()
+            .lines()
+            .any(|line| row_text(line).starts_with("> Beginner"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&["Select weather", "Scheme: Beginner", "Enter next"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["Select starting Compound", "Enter start"]);
+    session.send(b"\r");
+    session.wait_for_raw("first Beginner 3D view frame", |raw| {
+        last_frame_header(raw, "s=960").is_some()
+    });
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Beginner",
+        "RACING LINE ON",
+        "Camera: Chase camera   C cycles camera",
+        "↑ throttle",
+        "↓ brake",
+        "←/→ steer",
+        "Space Boost",
+        "Esc pause",
+        "C camera",
+    ]);
+    let screen = session.screen();
+    for absent in ["W throttle", "S brake", "A/D steer"] {
+        assert!(
+            !screen.contains(absent),
+            "Beginner 3D view Arrows hints must not show {absent:?}; screen:\n{screen}"
+        );
+    }
+
+    // W does not throttle in Arrows mode.
+    session.send(&kitty_press(b'w'));
+    let until = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < until {
+        session.pump(Duration::from_millis(20));
+    }
+    assert!(
+        !throttle_bar_filled(&session.screen()),
+        "W must not fill the throttle bar in Arrows mode:\n{}",
+        session.screen()
+    );
+    session.send(&kitty_release(b'w'));
+
+    // Up arrow holds throttle until its release event arrives.
+    session.send(&kitty_arrow_press(b'A'));
+    session.wait_until("throttle bar filled by arrow Up", |session| {
+        throttle_bar_filled(&session.screen())
+    });
+    session.send(&kitty_arrow_press(b'D'));
+    let until = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < until {
+        session.pump(Duration::from_millis(20));
+    }
+    assert!(
+        throttle_bar_filled(&session.screen()),
+        "arrow Up throttle must stay held until its release:\n{}",
+        session.screen()
+    );
+    session.send(&kitty_arrow_release(b'A'));
+    session.wait_until("throttle bar empty after arrow Up release", |session| {
+        !throttle_bar_filled(&session.screen())
+    });
+    session.send(&kitty_arrow_release(b'D'));
+
+    // Pause and resume status lines follow the active keys.
+    session.send(b"\x1b");
+    session.wait_for_screen(&[
+        "PAUSED - session clock frozen.",
+        "Esc resume",
+        "Q quit session",
+    ]);
+    session.send(b"\x1b");
+    session.wait_until("resumed from pause", |session| {
+        session.screen().contains("Camera: Chase camera")
+    });
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED", "session clock frozen"]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?", "Y quit to main menu"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+
+    let saved = engine::InputLog::load(&log).expect("load the session log");
+    let throttle = bit_blocks(&saved.actions, engine::ActionState::THROTTLE);
+    assert_eq!(
+        throttle.len(),
+        1,
+        "arrow Up should record exactly one throttle hold, got {throttle:?}"
+    );
+    let steer = bit_blocks(&saved.actions, engine::ActionState::STEER_LEFT);
+    assert_eq!(
+        steer.len(),
+        1,
+        "arrow Left should record one steer-left hold, got {steer:?}"
+    );
+    assert!(bit_blocks(&saved.actions, engine::ActionState::SHIFT_UP).is_empty());
 }
 
 #[test]
@@ -3269,7 +3410,8 @@ fn display_override_changes_in_settings_take_effect_on_return_to_the_menu() {
     });
     let probe_count = count_occurrences(&session.raw, b"\x1b_Ga=q,i=31");
 
-    // Enter Settings and open the Display row (fourth row).
+    // Enter Settings and open the Display row (fifth row, after Rename, Key
+    // bindings, Driving keys and Camera).
     for _ in 0..MENU_SETTINGS {
         session.send(b"\x1b[B");
     }
@@ -3279,7 +3421,7 @@ fn display_override_changes_in_settings_take_effect_on_return_to_the_menu() {
     // The hero stops while Settings is open: the image is deleted and no
     // showroom frame arrives.
     let settings_opened = session.raw.len();
-    for _ in 0..3 {
+    for _ in 0..4 {
         session.send(b"\x1b[B");
     }
     session.wait_for_screen(&["> Display: Auto"]);
@@ -3316,7 +3458,7 @@ fn display_override_changes_in_settings_take_effect_on_return_to_the_menu() {
     session.wait_for_screen(&["> Settings"]);
     session.send(b"\r");
     session.wait_for_screen(&["130R - Settings", "Display: Textmode", "Back"]);
-    for _ in 0..3 {
+    for _ in 0..4 {
         session.send(b"\x1b[B");
     }
     session.wait_for_screen(&["> Display: Textmode"]);

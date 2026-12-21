@@ -108,7 +108,7 @@ The game opens on the Paddock: a short launch splash (any key skips it, or set `
 | **Career** | One season of five Grand Prix rounds: Monza, Suzuka, Monaco, COTA, Buddh. Pick a fictional team, scheme, Race distance, AI difficulty and dry starting Compound; they are locked for the season. Each round draws its Weather preset before Qualifying (Dry 60%, Light rain 20%, Heavy rain 20%), and points go to the top 10 (25-18-15-12-10-8-6-4-2-1, no fastest-lap point, ties broken by countback). Each finished round is saved and locked; a new Career asks before replacing the active one. [Details](docs/career.md) |
 | **Multiplayer** | Live races for 2 to 8 human players with no AI cars. [Details](docs/multiplayer.md) |
 | **Records** | Best valid lap and sector times for every circuit and Weather preset: 5 circuits × 3 presets = 15 slots. |
-| **Settings** | Rename, Key bindings, Camera (Chase camera, T-cam, Cockpit camera), Display (Auto, 3D view, Textmode), Resolution (640×360, 960×540, 1280×720), Sound (On/Off), Volume (0–100%, default 50%) and Back. |
+| **Settings** | Rename, Key bindings, Driving keys (WASD or Arrows, default WASD), Camera (Chase camera, T-cam, Cockpit camera), Display (Auto, 3D view, Textmode), Resolution (640×360, 960×540, 1280×720), Sound (On/Off), Volume (0–100%, default 50%) and Back. |
 
 Between sessions, all three things are automatic: settings and key bindings save when you change them in Settings, a faster valid Time Trial lap writes its record and Ghost to the Player profile straight away, and Career progress saves after every completed round.
 
@@ -116,7 +116,17 @@ Weather presets, Compounds, Tyre wear and Aero damage: [docs/tyres-weather.md](d
 
 ## Controls
 
-Both schemes are fixed presets chosen when you set up a session, and every default key can be rebound in **Settings → Key bindings** for the Beginner, Advanced and Arrow layouts.
+Both schemes are fixed presets chosen when you set up a session, and every default key can be rebound in **Settings → Key bindings** for the Beginner, Advanced and Arrow layouts. The key tables below show the default **Driving keys: WASD** setting.
+
+### Driving keys: WASD or Arrows
+
+**Settings → Driving keys** switches the driving keys between `WASD` (default) and `Arrows` for every session and view: Time Trial, Quick Race, Grand Prix, Career and live Multiplayer, in Textmode and the 3D view.
+
+- **WASD** (default): each scheme uses its own key layout; the tables below apply unchanged.
+- **Arrows + Advanced**: the whole Arrow layout drives — `↑` throttle, `↓` brake, `←`/`→` steering, and the other Advanced actions from the Arrow layout column.
+- **Arrows + Beginner**: throttle, brake and steering move to `↑`/`↓`/`←`/`→` from the Arrow layout, while Boost (`Space`), Pause (`Esc`) and Camera cycle (`C`) stay. No Advanced-only actions become active.
+
+The Arrow layout column in **Settings → Key bindings** is editable. HUD hints, start guidance, pause/quit prompts and the 3D status line follow the active keys and show arrow glyphs (`↑ ↓ ← →`). The choice saves in the Player profile at once; profiles from older builds load as `WASD`.
 
 ### Advanced (default keys)
 
@@ -168,7 +178,7 @@ At session startup 130R sends a short (200 ms) query asking the terminal to repo
 
 While racing online or on a LAN:
 
-- Driving keys are the same as your chosen scheme.
+- Driving keys follow your chosen scheme and **Settings → Driving keys** (`WASD` or `Arrows`).
 - `Esc` opens `Leave race? Y/N` without freezing the race. `Y` leaves, `N` or `Esc` keeps racing.
 - As host, leaving ends the race for everyone. As a client, leaving retires your seat as DNF while the race continues.
 - There is no pause in a live race. `Ctrl-C` quits the app at any time and cleans up the terminal, image and network connection.

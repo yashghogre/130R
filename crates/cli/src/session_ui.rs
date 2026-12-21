@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use engine::car::{AeroDamage, BRAKE_MIGRATION_MAX, Compound, DIFF_MAX_LEVEL, WeatherPreset};
-use engine::input::{Action, ActionState, Bindings, Key, Layout, Preset, SteeringCalibration};
+use engine::input::{Action, ActionState, Bindings, Key, Preset, SteeringCalibration};
 use engine::log::{InputLog, TrackId};
 use engine::mfd::MfdPage;
-use engine::profile::{Camera, Profile, Settings};
+use engine::profile::{Camera, DrivingKeys, Profile, Settings};
 use engine::qualifying::{QualifyingPhase, QualifyingSnapshot};
 use engine::race::{PenaltyKind, RacePhase, RaceSnapshot};
 use engine::session::{
@@ -45,12 +45,16 @@ const MAX_FRAME_GAP_MS: u64 = 100;
 /// tenth of a second to shift before the limiter cuts).
 pub const SHIFT_UP_CUE_RPM: f64 = 14_000.0;
 
-/// Key layout for a scheme: Beginner uses the WASD plus Boost layout, Advanced
-/// uses its full 2026 layout.
-pub(crate) fn layout_for(preset: Preset) -> Layout {
-    match preset {
-        Preset::Beginner => Layout::Beginner,
-        Preset::Advanced => Layout::Advanced,
+/// Active key selection for a session: the scheme and the Driving keys setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Keys {
+    pub(crate) preset: Preset,
+    pub(crate) driving: DrivingKeys,
+}
+
+impl Keys {
+    pub(crate) fn new(preset: Preset, driving: DrivingKeys) -> Self {
+        Self { preset, driving }
     }
 }
 
@@ -127,18 +131,26 @@ pub(crate) fn circuit_title(track: &TrackGeometry) -> String {
     }
 }
 
-pub(crate) fn key_label(bindings: &Bindings, layout: Layout, action: Action) -> String {
+/// Key label for HUD hints and prompts; arrow keys show as arrow glyphs.
+fn key_glyph(key: Key) -> String {
+    match key {
+        Key::Up => "↑".to_string(),
+        Key::Down => "↓".to_string(),
+        Key::Left => "←".to_string(),
+        Key::Right => "→".to_string(),
+        _ => key.label(),
+    }
+}
+
+pub(crate) fn key_label(bindings: &Bindings, keys: Keys, action: Action) -> String {
     bindings
-        .get(layout, action)
-        .map(|key| key.label())
+        .active_key(keys.preset, keys.driving, action)
+        .map(key_glyph)
         .unwrap_or_else(|| "-".to_string())
 }
 
-fn action_for_key(bindings: &Bindings, layout: Layout, key: Key) -> Option<Action> {
-    bindings
-        .map(layout)
-        .iter()
-        .find_map(|(action, bound)| (*bound == key).then_some(*action))
+fn action_for_key(bindings: &Bindings, keys: Keys, key: Key) -> Option<Action> {
+    bindings.active_action(keys.preset, keys.driving, key)
 }
 
 fn hold_bit(action: Action) -> Option<u32> {
@@ -406,12 +418,13 @@ fn run_loop(
     mut record: Option<RecordKeeper<'_>>,
 ) -> LoopExit {
     let (cols, rows) = terminal::size().unwrap_or((120, 30));
+    let keys = Keys::new(config.preset, settings.driving_keys);
     let mut view = View::new(
         track,
         cols as usize,
         rows as usize,
         bindings,
-        config.preset,
+        keys,
         config.weather,
     );
     view.set_title(format!(
@@ -420,7 +433,6 @@ fn run_loop(
         config.preset.name(),
         team_name(team)
     ));
-    let layout = layout_for(config.preset);
     let mut state = PauseState::Running;
     let mut held = HeldKeys::new(hold_mode);
     let mut pending = ActionState::default();
@@ -451,7 +463,7 @@ fn run_loop(
                         &key,
                         &mut state,
                         bindings,
-                        layout,
+                        keys,
                         &mut held,
                         &mut pending,
                         &mut || {},
@@ -551,7 +563,7 @@ pub(crate) fn handle_live_key(
     key: &KeyEvent,
     leave_dialog: &mut bool,
     bindings: &Bindings,
-    layout: Layout,
+    keys: Keys,
     held: &mut HeldKeys,
     pending: &mut ActionState,
     camera_cycle: &mut dyn FnMut(),
@@ -570,7 +582,7 @@ pub(crate) fn handle_live_key(
         return LiveKey::None;
     }
     let core_key = crate::key_from_event(key);
-    let action = core_key.and_then(|key| action_for_key(bindings, layout, key));
+    let action = core_key.and_then(|key| action_for_key(bindings, keys, key));
     if pressed && (key.code == KeyCode::Esc || action == Some(Action::Pause)) {
         *leave_dialog = true;
         held.clear();
@@ -604,13 +616,13 @@ pub(crate) fn handle_key(
     key: &KeyEvent,
     state: &mut PauseState,
     bindings: &Bindings,
-    layout: Layout,
+    keys: Keys,
     held: &mut HeldKeys,
     pending: &mut ActionState,
     camera_cycle: &mut dyn FnMut(),
 ) -> Option<SessionOutcome> {
     let core_key = crate::key_from_event(key);
-    let action = core_key.and_then(|key| action_for_key(bindings, layout, key));
+    let action = core_key.and_then(|key| action_for_key(bindings, keys, key));
     let pressed = key.kind == KeyEventKind::Press;
     match *state {
         PauseState::ConfirmQuit => match key.code {
@@ -666,7 +678,7 @@ pub(crate) struct View {
     pub(crate) output: String,
     scratch: String,
     pub(crate) hints: String,
-    pub(crate) layout: Layout,
+    pub(crate) keys: Keys,
     preset: Preset,
     weather: WeatherPreset,
     title: String,
@@ -677,79 +689,79 @@ pub(crate) struct View {
 }
 
 /// Key hint row for a live multiplayer race: no pause (Esc opens the leave
-/// confirmation), same driving keys as the scheme.
-pub(crate) fn live_hints(preset: Preset, layout: Layout, bindings: &Bindings) -> String {
+/// confirmation), same driving keys as the scheme and Driving keys setting.
+pub(crate) fn live_hints(keys: Keys, bindings: &Bindings) -> String {
     let mut hints = String::new();
-    match preset {
+    match keys.preset {
         Preset::Beginner => {
             let _ = write!(
                 hints,
                 " {} throttle  {} brake  {}/{} steer  {} Boost  Esc leave race  {} camera",
-                key_label(bindings, layout, Action::Throttle),
-                key_label(bindings, layout, Action::Brake),
-                key_label(bindings, layout, Action::SteerLeft),
-                key_label(bindings, layout, Action::SteerRight),
-                key_label(bindings, layout, Action::Boost),
-                key_label(bindings, layout, Action::CameraCycle),
+                key_label(bindings, keys, Action::Throttle),
+                key_label(bindings, keys, Action::Brake),
+                key_label(bindings, keys, Action::SteerLeft),
+                key_label(bindings, keys, Action::SteerRight),
+                key_label(bindings, keys, Action::Boost),
+                key_label(bindings, keys, Action::CameraCycle),
             );
         }
         Preset::Advanced => {
             let _ = write!(
                 hints,
                 " Esc leave race  {} reset to track  {}/{} half pedals  {}/{} shift  {} aero  {} overtake  {} Boost  {}/{} brake bias  {} MFD  {} limiter",
-                key_label(bindings, layout, Action::ResetToTrack),
-                key_label(bindings, layout, Action::HalfThrottle),
-                key_label(bindings, layout, Action::HalfBrake),
-                key_label(bindings, layout, Action::GearDown),
-                key_label(bindings, layout, Action::GearUp),
-                key_label(bindings, layout, Action::ActiveAero),
-                key_label(bindings, layout, Action::OvertakeMode),
-                key_label(bindings, layout, Action::Boost),
-                key_label(bindings, layout, Action::BrakeBiasRearward),
-                key_label(bindings, layout, Action::BrakeBiasForward),
-                key_label(bindings, layout, Action::MfdOpen),
-                key_label(bindings, layout, Action::PitLimiter),
+                key_label(bindings, keys, Action::ResetToTrack),
+                key_label(bindings, keys, Action::HalfThrottle),
+                key_label(bindings, keys, Action::HalfBrake),
+                key_label(bindings, keys, Action::GearDown),
+                key_label(bindings, keys, Action::GearUp),
+                key_label(bindings, keys, Action::ActiveAero),
+                key_label(bindings, keys, Action::OvertakeMode),
+                key_label(bindings, keys, Action::Boost),
+                key_label(bindings, keys, Action::BrakeBiasRearward),
+                key_label(bindings, keys, Action::BrakeBiasForward),
+                key_label(bindings, keys, Action::MfdOpen),
+                key_label(bindings, keys, Action::PitLimiter),
             );
         }
     }
     hints
 }
 
-/// Key hint row for the scheme: Beginner lists only its WASD plus Boost keys,
+/// Key hint row for the scheme: Beginner lists only its reduced key set,
 /// Advanced lists every 2026 control.
-fn hints_for(bindings: &Bindings, layout: Layout, preset: Preset) -> String {
+fn hints_for(bindings: &Bindings, keys: Keys) -> String {
     let mut hints = String::new();
-    match preset {
+    match keys.preset {
         Preset::Beginner => {
             let _ = write!(
                 hints,
                 " {} throttle  {} brake  {}/{} steer  {} Boost  {} pause  {} camera",
-                key_label(bindings, layout, Action::Throttle),
-                key_label(bindings, layout, Action::Brake),
-                key_label(bindings, layout, Action::SteerLeft),
-                key_label(bindings, layout, Action::SteerRight),
-                key_label(bindings, layout, Action::Boost),
-                key_label(bindings, layout, Action::Pause),
-                key_label(bindings, layout, Action::CameraCycle),
+                key_label(bindings, keys, Action::Throttle),
+                key_label(bindings, keys, Action::Brake),
+                key_label(bindings, keys, Action::SteerLeft),
+                key_label(bindings, keys, Action::SteerRight),
+                key_label(bindings, keys, Action::Boost),
+                key_label(bindings, keys, Action::Pause),
+                key_label(bindings, keys, Action::CameraCycle),
             );
         }
         Preset::Advanced => {
             let _ = write!(
                 hints,
                 " {} pause  {} reset to track  {}/{} half pedals  {}/{} shift  {} aero  {} overtake  {} Boost  {}/{} brake bias  {} MFD  {} limiter",
-                key_label(bindings, layout, Action::Pause),
-                key_label(bindings, layout, Action::ResetToTrack),
-                key_label(bindings, layout, Action::HalfThrottle),
-                key_label(bindings, layout, Action::HalfBrake),
-                key_label(bindings, layout, Action::GearDown),
-                key_label(bindings, layout, Action::GearUp),
-                key_label(bindings, layout, Action::ActiveAero),
-                key_label(bindings, layout, Action::OvertakeMode),
-                key_label(bindings, layout, Action::Boost),
-                key_label(bindings, layout, Action::BrakeBiasRearward),
-                key_label(bindings, layout, Action::BrakeBiasForward),
-                key_label(bindings, layout, Action::MfdOpen),
-                key_label(bindings, layout, Action::PitLimiter),
+                key_label(bindings, keys, Action::Pause),
+                key_label(bindings, keys, Action::ResetToTrack),
+                key_label(bindings, keys, Action::HalfThrottle),
+                key_label(bindings, keys, Action::HalfBrake),
+                key_label(bindings, keys, Action::GearDown),
+                key_label(bindings, keys, Action::GearUp),
+                key_label(bindings, keys, Action::ActiveAero),
+                key_label(bindings, keys, Action::OvertakeMode),
+                key_label(bindings, keys, Action::Boost),
+                key_label(bindings, keys, Action::BrakeBiasRearward),
+                key_label(bindings, keys, Action::BrakeBiasForward),
+                key_label(bindings, keys, Action::MfdOpen),
+                key_label(bindings, keys, Action::PitLimiter),
             );
         }
     }
@@ -757,18 +769,18 @@ fn hints_for(bindings: &Bindings, layout: Layout, preset: Preset) -> String {
 }
 
 /// Launch guidance shown during the pre-start window and red lights.
-fn start_guidance_for(bindings: &Bindings, layout: Layout, preset: Preset) -> String {
-    match preset {
+fn start_guidance_for(bindings: &Bindings, keys: Keys) -> String {
+    match keys.preset {
         Preset::Beginner => format!(
             "Hold {} throttle - launch assist holds the car and releases it at lights out",
-            key_label(bindings, layout, Action::Throttle)
+            key_label(bindings, keys, Action::Throttle)
         ),
         Preset::Advanced => format!(
             "Hold {} clutch + {} / {} throttle to set revs; release {} at lights out",
-            key_label(bindings, layout, Action::Brake),
-            key_label(bindings, layout, Action::Throttle),
-            key_label(bindings, layout, Action::HalfThrottle),
-            key_label(bindings, layout, Action::Brake)
+            key_label(bindings, keys, Action::Brake),
+            key_label(bindings, keys, Action::Throttle),
+            key_label(bindings, keys, Action::HalfThrottle),
+            key_label(bindings, keys, Action::Brake)
         ),
     }
 }
@@ -779,13 +791,13 @@ impl View {
         cols: usize,
         rows: usize,
         bindings: &Bindings,
-        preset: Preset,
+        keys: Keys,
         weather: WeatherPreset,
     ) -> Self {
-        let layout = layout_for(preset);
-        let hints = hints_for(bindings, layout, preset);
-        let start_guidance = start_guidance_for(bindings, layout, preset);
-        let pause_key = key_label(bindings, layout, Action::Pause);
+        let preset = keys.preset;
+        let hints = hints_for(bindings, keys);
+        let start_guidance = start_guidance_for(bindings, keys);
+        let pause_key = key_label(bindings, keys, Action::Pause);
         Self {
             grid: Grid::new(cols.max(1), rows.max(1)),
             map: TrackMap::new(
@@ -799,7 +811,7 @@ impl View {
             output: String::with_capacity(cols.max(1) * rows.max(1) * 8),
             scratch: String::with_capacity(128),
             hints,
-            layout,
+            keys,
             preset,
             weather,
             title: format!(
@@ -2780,17 +2792,17 @@ pub(crate) fn status_line(
     state: PauseState,
     camera: Camera,
     bindings: &Bindings,
-    layout: Layout,
+    keys: Keys,
 ) -> String {
     match state {
         PauseState::Running => format!(
             " Camera: {}   {} cycles camera   resolution steps automatically",
             camera.label(),
-            key_label(bindings, layout, Action::CameraCycle)
+            key_label(bindings, keys, Action::CameraCycle)
         ),
         PauseState::Paused => format!(
             " PAUSED - session clock frozen.   {} resume   Q quit session",
-            key_label(bindings, layout, Action::Pause)
+            key_label(bindings, keys, Action::Pause)
         ),
         PauseState::ConfirmQuit => {
             " Quit session? Your lap times will be lost.   Y quit to main menu   N keep driving"
@@ -2847,13 +2859,14 @@ pub(crate) fn draw_box(grid: &mut Grid, left: usize, top: usize, width: usize, h
 
 #[cfg(test)]
 mod tests {
-    use super::{View, load_track};
+    use super::{Keys, View, load_track};
     use crate::textmode::ColourMode;
     use engine::SessionSnapshot;
     use engine::SteeringCalibration;
     use engine::TrackId;
     use engine::car::{AeroDamage, Compound, WeatherPreset};
     use engine::input::{Bindings, Preset};
+    use engine::profile::DrivingKeys;
     use engine::race::{
         PenaltyKind, PenaltyNotice, RaceConfig, RacePhase, RaceSession, RaceSnapshot,
     };
@@ -2880,7 +2893,7 @@ mod tests {
             120,
             30,
             &bindings,
-            snapshot.preset,
+            Keys::new(snapshot.preset, DrivingKeys::Wasd),
             snapshot.weather,
         );
         view.draw_hud(snapshot);
@@ -2892,7 +2905,14 @@ mod tests {
     fn render_race_hud(race: &RaceSnapshot) -> String {
         let track = load_track(TrackId::Monza).expect("Monza pack loads");
         let bindings = Bindings::default();
-        let mut view = View::new(&track, 120, 30, &bindings, race.player.preset, race.weather);
+        let mut view = View::new(
+            &track,
+            120,
+            30,
+            &bindings,
+            Keys::new(race.player.preset, DrivingKeys::Wasd),
+            race.weather,
+        );
         view.set_title("130R | Monza | Quick Race | Advanced | Pro".to_string());
         view.draw_race_hud(race);
         let mut ansi = String::new();
