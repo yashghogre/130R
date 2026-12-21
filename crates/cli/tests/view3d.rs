@@ -1704,18 +1704,22 @@ fn three_d_view_quick_race_shows_grid_lights_twenty_cars_hud_and_results() {
         b"w",
         Duration::from_secs(12),
         &[
-            "130R - Quick Race - Results",
+            "Quick Race · Results · Monza",
             "Press Enter to return to the main menu.",
         ],
     );
     let results = session.screen();
     for needle in [
-        "Player: Yash",
-        "Team: Asterion Motorsport",
+        "Terminal Formula Racing",
+        "Player profile: Yash",
+        "■ Asterion Motorsport",
+        "Sound: On",
+        "Quick Race · Results · Monza",
+        "RACE SUMMARY",
         "Circuit: Monza",
         "Race distance: Short (3 laps)",
         "AI difficulty: Pro",
-        "Weather: Dry",
+        "Weather preset: Dry",
         "POS",
         "DRIVER",
         "TEAM",
@@ -1733,8 +1737,12 @@ fn three_d_view_quick_race_shows_grid_lights_twenty_cars_hud_and_results() {
         "Verdant Competition",
         "Violet Aero Works",
         "Tidewater Racing",
-        "Fastest lap:",
+        "YOUR RACE",
+        "Penalty: +5s",
+        "FASTEST LAP",
         "Press Enter to return to the main menu.",
+        "Esc/Q menu",
+        "Ctrl-C quit",
     ] {
         assert!(
             results.contains(needle),
@@ -1855,14 +1863,24 @@ fn three_d_view_grand_prix_shows_qualifying_out_lap_flying_lap_and_results_from_
         b"w",
         Duration::from_secs(8),
         &[
-            "130R - Grand Prix - Qualifying classification",
+            "Grand Prix · Qualifying classification · Monza",
             "Press Enter to start the race.",
+            "Esc/Q menu",
+            "Ctrl-C quit",
         ],
     );
     let qualifying = session.screen();
     for needle in [
-        "Player: Yash   Team: Asterion Motorsport",
-        "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Dry",
+        "Terminal Formula Racing",
+        "Player profile: Yash",
+        "■ Asterion Motorsport",
+        "Sound: On",
+        "Grand Prix · Qualifying classification · Monza",
+        "QUALIFYING SUMMARY",
+        "Circuit: Monza",
+        "Race distance: Short (3 laps)",
+        "AI difficulty: Pro",
+        "Weather preset: Dry",
         "GRID",
         "DRIVER",
         "TEAM",
@@ -1872,6 +1890,9 @@ fn three_d_view_grand_prix_shows_qualifying_out_lap_flying_lap_and_results_from_
         "Onyx Competition",
         "M. Quintero",
         "Asterion Motorsport",
+        "POLE SITTER",
+        "YOUR GRID",
+        "Grid slot: P1 of 20",
         "Press Enter to start the race.",
     ] {
         assert!(
@@ -1927,14 +1948,21 @@ fn three_d_view_grand_prix_shows_qualifying_out_lap_flying_lap_and_results_from_
         b"w",
         Duration::from_secs(12),
         &[
-            "130R - Grand Prix - Results",
+            "Grand Prix · Results · Monza",
             "Press Enter for the Qualifying classification.",
         ],
     );
     let results = session.screen();
     for needle in [
-        "Player: Yash   Team: Asterion Motorsport",
-        "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Dry",
+        "Terminal Formula Racing",
+        "Player profile: Yash",
+        "■ Asterion Motorsport",
+        "Grand Prix · Results · Monza",
+        "RACE SUMMARY",
+        "Circuit: Monza",
+        "Race distance: Short (3 laps)",
+        "AI difficulty: Pro",
+        "Weather preset: Dry",
         "POS",
         "DRIVER",
         "TEAM",
@@ -1943,7 +1971,7 @@ fn three_d_view_grand_prix_shows_qualifying_out_lap_flying_lap_and_results_from_
         "Yash",
         "R. Delacroix",
         "Meridian Motori",
-        "Fastest lap:",
+        "FASTEST LAP",
         "Press Enter for the Qualifying classification.",
     ] {
         assert!(
@@ -1953,8 +1981,10 @@ fn three_d_view_grand_prix_shows_qualifying_out_lap_flying_lap_and_results_from_
     }
     session.send(b"\r");
     session.wait_for_screen(&[
-        "130R - Grand Prix - Qualifying classification",
+        "Grand Prix · Qualifying classification · Monza",
         "Press Enter to return to the main menu.",
+        "Esc/Q menu",
+        "Ctrl-C quit",
     ]);
     assert!(
         session
@@ -2034,17 +2064,30 @@ fn three_d_view_career_runs_round_intro_qualifying_race_results_and_standings() 
         b"w",
         Duration::from_secs(10),
         &[
-            "130R - Career - Round 1/5 - Qualifying classification",
+            "Career Round 1/5 · Qualifying classification · Monza",
             "Press Enter to start the race.",
+            "Esc/Q menu",
+            "Ctrl-C quit",
         ],
     );
     let qualifying = session.screen();
-    assert!(
-        qualifying.contains(
-            "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Light rain"
-        ),
-        "3D view Career Qualifying classification shows the drawn weather; screen:\n{qualifying}"
-    );
+    for needle in [
+        "Terminal Formula Racing",
+        "Player profile: Yash",
+        "■ Asterion Motorsport",
+        "Career Round 1/5 · Qualifying classification · Monza",
+        "Circuit: Monza",
+        "Race distance: Short (3 laps)",
+        "AI difficulty: Pro",
+        "Weather preset: Light rain",
+        "POLE SITTER",
+        "YOUR GRID",
+    ] {
+        assert!(
+            qualifying.contains(needle),
+            "3D view Career Qualifying classification is missing {needle:?}; screen:\n{qualifying}"
+        );
+    }
     assert!(
         qualifying
             .lines()
@@ -2088,18 +2131,27 @@ fn three_d_view_career_runs_round_intro_qualifying_race_results_and_standings() 
         b"w",
         Duration::from_secs(20),
         &[
-            "130R - Career - Round 1/5 - Results",
+            "Career Round 1/5 · Results · Monza",
             "Press Enter for the standings.",
         ],
     );
     let results = session.screen();
     for needle in [
-        "Player: Yash   Team: Asterion Motorsport",
-        "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Light rain",
+        "Terminal Formula Racing",
+        "Player profile: Yash",
+        "■ Asterion Motorsport",
+        "Career Round 1/5 · Results · Monza",
+        "RACE SUMMARY",
+        "Circuit: Monza",
+        "Race distance: Short (3 laps)",
+        "AI difficulty: Pro",
+        "Weather preset: Light rain",
         "POS",
         "DRIVER",
         "TEAM",
-        "Fastest lap:",
+        "YOUR RACE",
+        "Points: +25 pts",
+        "FASTEST LAP",
         "Press Enter for the standings.",
     ] {
         assert!(

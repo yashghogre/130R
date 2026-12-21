@@ -191,10 +191,14 @@ Heavy rain, Light rain.
    name> (<Team>)`; both views and the HUD rows are the Qualifying rules in
    [grand-prix.md](grand-prix.md). In wet rounds the player and AI fit
    Intermediate (Light rain) or Wet (Heavy rain) tyres.
-3. **Qualifying classification**: `130R - Career - Round n/5 - Qualifying
-   classification` with Player, Team, Circuit, Race distance, AI difficulty,
-   Weather, and the 20-car grid with times (`NO TIME` for an invalidated
-   player flying lap, which starts P20). Enter starts the race; Esc or Q
+3. **Qualifying classification**: the shared Paddock classification with panel
+   title `Career Round n/5 · Qualifying classification · <Circuit>` and the
+   header (wordmark, tagline, driver name, session team swatch, Sound), the
+   20-car grid with `GRID`, `DRIVER`, `TEAM`, `TIME` (`NO TIME` for an
+   invalidated player flying lap, which starts P20 and shows `Lap invalidated
+   by Track limits` in the summary), and the summary with Circuit, Race
+   distance + lap count, AI difficulty, Weather preset, pole sitter, the
+   player's grid slot and next action. Enter starts the race; Esc or Q
    abandons the round with nothing saved.
 4. **Race**: the Grand Prix race from the Qualifying grid with the same
    Weather preset, starting Compounds and locked settings. The HUD title reads
@@ -203,10 +207,16 @@ Heavy rain, Light rain.
    [grand-prix.md](grand-prix.md). Pausing and quitting mid-race abandons the
    round: nothing is saved.
 5. **Race results**: at the flag, before the results screen is drawn, the round
-   is locked and auto-saved. The screen is the shared results table with title
-   `Career - Round n/5 - Results` and footer `Press Enter for the standings.`;
-   Enter moves on to the calendar/standings. Esc or Q returns to the main menu
-   (the completed round stays saved).
+   is locked and auto-saved. The screen is the shared Paddock results table
+   with panel title `Career Round n/5 · Results · <Circuit>`, the full table
+   (`POS`, `DRIVER`, `TEAM`, `TIME / GAP`, `BEST LAP`, `TYRE`, `STOPS`, `PEN`
+   where width allows), and a summary/card that adds the round context, podium
+   swatches, the player's position and gap, the points earned
+   (`points_for_position`: `Points: +25 pts` for a win, `+0 pts` below 10th,
+   no fastest-lap point), Tyre, stops, best lap, penalty and fastest lap. The
+   footer is `Press Enter for the standings.   Esc/Q menu   Ctrl-C quit`; Enter
+   moves on to the calendar/standings. Esc or Q returns to the main menu (the
+   completed round stays saved).
 6. **Career calendar / standings between rounds**: three tabs cycled with
    Left/Right.
    - **Calendar** (default): Player, Round `n/5 next`, Team (with teammate),
@@ -353,7 +363,13 @@ saved Career.
   `career_new_career_asks_before_overwriting_the_active_career` and
   `career_full_short_season_completes_five_rounds_with_a_champion` (five Short
   rounds, seed 9, weather Heavy rain, Dry, Dry, Heavy rain, Light rain, ending
-  with champion Yash on 125 points).
+  with champion Yash on 125 points). The Career classification and round
+  results assertions check the Paddock titles, summary points (`Points: +25
+  pts`), weather lines and footers; `narrow_80x24_race_results_show_all_twenty_rows_and_player_highlight`
+  and `narrow_256_colour_results_are_readable_and_use_the_colour_fallback`
+  check the 80×24 fit and both colour modes. The Career unit test
+  `career_results_show_round_context_and_points_for_position` in `race_ui.rs`
+  checks `+25 pts` for a win, `+0 pts` for 11th, and the narrow career card.
 - Terminal boundary, 3D view with the fake Kitty terminal
   (`crates/cli/tests/view3d.rs`):
   `three_d_view_career_runs_round_intro_qualifying_race_results_and_standings`.

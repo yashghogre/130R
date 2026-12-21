@@ -201,13 +201,20 @@ Both Textmode and the 3D view's five top text rows show:
 ### Qualifying classification screen
 
 When the flying lap completes, the game leaves the Qualifying view (the 3D
-view image is deleted) and draws a 24-line screen: header line 1 `130R - Grand
-Prix - Qualifying classification   Player: Yash   Team: Asterion Motorsport`,
-header line 2 `Circuit: Monza   Race distance: Short (3 laps)   AI difficulty:
-Pro   Weather: Dry`, columns `GRID`, `DRIVER`, `TEAM`, `TIME`, 20 rows in grid
-order with the player's row marked `>` and the Player profile name, and the
-footer `Press Enter to start the race.` A car with no valid time shows
-`NO TIME`.
+view image is deleted) and draws the Paddock classification screen: the `130R`
+header with `Terminal Formula Racing`, the Player profile name, the session
+team swatch and Sound status; panel title `Grand Prix · Qualifying
+classification · <Circuit>`; columns `GRID`, `DRIVER`, `TEAM`, `TIME` with 20
+rows in grid order; and the `QUALIFYING SUMMARY` card beside (wide, ≥108×22)
+or in a compact rail beside the table (80×24 and other narrow or short sizes).
+The player's row shows the Player profile name and chosen team, starts with
+`>` and carries the red selection highlight. A car with no valid time shows
+`NO TIME`; an invalidated player flying lap shows `NO TIME` on the P20 row and
+in the summary, with `Lap invalidated by Track limits`. The summary repeats
+Circuit, Race distance + lap count, AI difficulty, Weather preset, the `POLE
+SITTER`, the player's `Grid slot: P<n> of 20` and the next action. The footer
+reads `Press Enter to start the race.   Esc/Q menu   Ctrl-C quit`; all 20 rows
+and the column header fit the 22 body rows at 80×24 without scrolling.
 
 - Enter starts the Grand Prix race from this grid.
 - Esc or Q returns to the main menu; Ctrl-C quits the app.
@@ -236,18 +243,23 @@ The race is built with `RaceSession::new_from_qualifying(track, config,
 
 ### Results: both classifications
 
-The Grand Prix results flow shows both classifications, each on a 24-line
-screen:
+The Grand Prix results flow shows both Paddock classifications, each with the
+shared header (wordmark, tagline, driver, team swatch, Sound) and footer key
+hints:
 
-1. After the race, the race classification screen: header `130R - Grand Prix -
-   Results   Player: Yash   Team: Asterion Motorsport`, the same columns as
-   Quick Race (`POS`, `DRIVER`, `TEAM`, `TIME / GAP`, `BEST LAP`, `TYRE`,
-   `STOPS`, `PEN`), 20 rows and the footer `Fastest lap: ...   |   Press Enter
-   for the Qualifying classification.`
+1. After the race, the race results screen: panel title `Grand Prix · Results
+   · <Circuit>`, the same table as Quick Race (`POS`, `DRIVER`, `TEAM`,
+   `TIME / GAP`, `BEST LAP`, `TYRE`, `STOPS`, `PEN`), 20 rows, the `RACE
+   SUMMARY` card or compact rail (Circuit, Race distance + laps, AI difficulty,
+   Weather preset, podium swatches, your position and gap, Tyre, stops, best
+   lap, penalty, fastest lap) and the footer `Press Enter for the Qualifying
+   classification.   Esc/Q menu   Ctrl-C quit`.
 2. Pressing Enter draws the Qualifying classification screen again, with the
-   footer `Press Enter to return to the main menu.` Enter, Esc or Q then
-   returns to the main menu (Esc or Q on the race results returns straight to
-   the main menu); Ctrl-C quits the app.
+   next action and footer `Press Enter to return to the main menu.` Enter, Esc
+   or Q then returns to the main menu (Esc or Q on the race results returns
+   straight to the main menu); Ctrl-C quits the app. The 80×24 PTY tests check
+   all 20 rows, the compact summary and the red player highlight in 24-bit and
+   256-colour modes.
 
 ## Tests and diagnostic hooks
 

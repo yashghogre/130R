@@ -535,24 +535,45 @@ of it. The results order equals the order of `final_time_ms`.
 ## Results screen
 
 When the player crosses the line on the final lap the 3D view image is deleted
-(if one was showing) and the results screen is drawn in terminal text. The
-layout is compact (header 3 lines + 20 rows + 1 footer = 24 lines) so a whole
-20-car classification fits a 24-row terminal without scrolling:
+(if one was showing) and the results screen is drawn in terminal text with the
+Paddock shell (`crates/cli/src/race_ui.rs`, helpers in `paddock.rs`; see
+[ui.md](ui.md#results-and-classification-screens)). The header carries the
+`130R` wordmark, `Terminal Formula Racing`, the driver name, the session team
+with its `■` colour swatch and `Sound: On` / `Sound: Off`. The panel title is
+`Quick Race · Results · <Circuit>` (or `Grand Prix · Results · <Circuit>` /
+`Career Round n/5 · Results · <Circuit>`).
 
-- Header line 1: `130R - Quick Race - Results   Player: Yash   Team: Asterion
-  Motorsport`.
-- Header line 2: `Circuit: Monza   Race distance: Short (3 laps)   AI
-  difficulty: Pro   Weather: Dry`.
-- Header line 3: columns `POS`, `DRIVER`, `TEAM`, `TIME / GAP`, `BEST LAP`,
-  `TYRE`, `STOPS`, `PEN`. The winner shows final total time including
-  penalties; other finishers show the gap to the winner (`+0.812 s`);
-  unfinished AI cars show `+1 lap`, `+2 laps`, ... and `-:--.---` for best
-  lap; `PEN` shows the total penalty (`+5s`, `+10s` or `-`); the player's row
-  is marked with `>` and shows the Player profile name and chosen team name.
-  Every AI row shows its driver and team name.
-- Footer: `Fastest lap: <driver>  <time>   |   Press Enter to return to the
-  main menu.` (with the driver's name).
-- Enter, Esc or Q returns to the main menu (Ctrl-C quits the app).
+- **Classification table:** columns `POS`, `DRIVER`, `TEAM`, `TIME / GAP`,
+  `BEST LAP`, `TYRE`, `STOPS`, `PEN`. The winner shows final total time
+  including penalties (`m:ss.mmm`); other finishers show the gap to the winner
+  (`+0.812 s`); unfinished cars show `+1 lap`, `+2 laps`, ... and `-:--.---`
+  when there is no best lap; `TYRE` is the Compound label; `PEN` shows the
+  total penalty (`+5s`, `+10s` or `-`). The player's row shows the Player
+  profile name and chosen team name, starts with `>` and is filled with the
+  red Paddock selection highlight (bold white on deep red; xterm 160 in the
+  256-colour fallback). Every AI row shows its driver and team name. Order,
+  times, gaps and penalties come from the engine classification after
+  penalties.
+- **Summary card (wide, at least 108×22):** `RACE SUMMARY` beside the table
+  with Circuit, Race distance + lap count, AI difficulty, Weather preset,
+  `PODIUM` (top three with team colour swatches), `YOUR RACE` (Position, Gap,
+  `Points: +N pts` in Career, `Tyre: <Compound> · N stops`, Penalty, Best lap)
+  and `FASTEST LAP` (driver swatch, name and time). At 120×24 with wet tyres
+  the full eight-column table and the 29-column card fit side by side; on a
+  108-column terminal the table switches to `POS`, `DRIVER`, `TEAM`,
+  `TIME / GAP`, `PEN` so the card keeps every line.
+- **Narrow or short (including 80×24):** one open-bottom panel with the
+  55-column table (`POS`, `DRIVER`, `TEAM`, `TIME / GAP`, `PEN`) and a
+  21-column compact rail: `SUMMARY` (Race distance + laps, AI difficulty,
+  Weather), `PODIUM`, `YOUR RACE` (Position, Gap, Tyre, Stops, Best lap,
+  Penalty) and `FASTEST LAP`. Panel title, column header and all 20 rows fit
+  the 22 body rows at 80×24 without scrolling; player name (up to 16
+  characters) and 19-character team names are not truncated.
+- **Footer:** `Press Enter to return to the main menu.   Esc/Q menu   Ctrl-C
+  quit`. Enter, Esc or Q returns to the main menu (Ctrl-C quits the app).
+- Resizing redraws the screen immediately (wide ↔ narrow, card ↔ rail); key
+  release events are ignored. No Kitty graphics are sent from the results
+  screen.
 
 ## Display
 
@@ -628,13 +649,22 @@ layout is compact (header 3 lines + 20 rows + 1 footer = 24 lines) so a whole
 - Terminal boundary, Textmode (`crates/cli/tests/terminal.rs`):
   `quick_race_setup_lists_and_changes_every_option`,
   `quick_race_beginner_textmode_shows_lights_race_hud_and_results` (setup,
-  pre-start banner, pause/resume, five lights, race HUD, final lap, results),
+  pre-start banner, pause/resume, five lights, race HUD, final lap, Paddock
+  results with summary card, fastest lap and footer),
   `quick_race_advanced_reset_shows_penalty_notice_and_results_penalty`
-  (Advanced reset key: `+5s RESET TO TRACK` HUD notice and `PEN +5s` on the
-  player's results row) and
+  (Advanced reset key: `+5s RESET TO TRACK` HUD notice and `PEN +5s` +
+  `Penalty: +5s` on the player's results row and summary),
   `quick_race_team_picker_sets_livery_teammate_and_excludes_the_players_seat_driver`
   (setup, team picker, pre-start banner, pause/resume, five lights, 20-car
-  race HUD with names and team, final lap, results with all 20 rows).
+  race HUD with names and team, final lap, results with all 20 rows and the
+  chosen team swatch in the header),
+  `narrow_80x24_race_results_show_all_twenty_rows_and_player_highlight`
+  (whole 20-car classification and compact summary on 80×24, `>` marker and
+  24-bit red highlight background, no Kitty graphics) and
+  `narrow_256_colour_results_are_readable_and_use_the_colour_fallback`
+  (256-colour fallback, xterm 160 highlight, no 24-bit escapes). Units in
+  `race_ui.rs` cover layout, colours, long names, penalties, `-:--.---`, lap
+  gaps, Career points and the 80×24 fit.
 - Terminal boundary, 3D view with the fake Kitty terminal
   (`crates/cli/tests/view3d.rs`):
   `three_d_view_quick_race_shows_grid_lights_twenty_cars_hud_and_results`
