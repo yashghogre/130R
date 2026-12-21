@@ -6,7 +6,8 @@
 //! drives the async iroh methods, while the protocol loops are polled without
 //! blocking through the [`NetTransport`] interface. Protocol messages contain no
 //! iroh types; [`InMemoryNetwork`] provides a deterministic virtual-clock
-//! transport for tests.
+//! transport for tests and [`IrohTransport`] implements the same interface over
+//! real iroh endpoints.
 //!
 //! ```
 //! use net::{JoinInfo, RelayChoice, TransportConfig};
@@ -27,6 +28,7 @@ pub mod client;
 pub mod codec;
 pub mod host;
 pub mod in_memory;
+mod iroh_transport;
 mod lobby;
 mod transport;
 
@@ -41,6 +43,7 @@ pub use codec::{
 };
 pub use host::{HostConfig, HostError, HostEvent, HostPhase, HostSession};
 pub use in_memory::{InMemoryNetwork, InMemoryTransport, NetworkProfile};
+pub use iroh_transport::IrohTransport;
 pub use transport::{ConnId, NetTransport, TransportEvent};
 
 use std::fmt;
@@ -211,34 +214,65 @@ pub struct Transport {
     relay: RelayChoice,
 }
 
+/// Binds an iroh endpoint with the relay, portmapper and ALPN settings from
+/// `config`.
+pub(crate) async fn bind_endpoint(config: &TransportConfig) -> Result<Endpoint, NetError> {
+    let mut builder = match &config.relay {
+        RelayChoice::Public => Endpoint::builder(presets::N0),
+        RelayChoice::Direct => Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .clear_address_lookup()
+            .portmapper_config(PortmapperConfig::Disabled),
+        RelayChoice::Custom(urls) => {
+            Endpoint::builder(presets::N0).relay_mode(RelayMode::custom(urls.clone()))
+        }
+        RelayChoice::RelayOnly => Endpoint::builder(presets::N0).clear_ip_transports(),
+    };
+    builder = builder.alpns(vec![ALPN.to_vec()]);
+    if let Some(addr) = config.bind_addr {
+        builder = builder
+            .clear_ip_transports()
+            .bind_addr(addr)
+            .map_err(|err| NetError::Bind(err.to_string()))?;
+    }
+    builder
+        .bind()
+        .await
+        .map_err(|err| NetError::Bind(err.to_string()))
+}
+
+/// Waits until `endpoint` has the addresses a client needs and returns them
+/// as a join ticket. Direct mode is ready immediately; relay modes wait for a
+/// home relay. Never calls `Endpoint::online()`.
+pub(crate) async fn wait_join_info_for(
+    endpoint: &Endpoint,
+    relay: &RelayChoice,
+    timeout: Duration,
+) -> Result<JoinInfo, NetError> {
+    let wait = async {
+        let mut watcher = endpoint.watch_addr();
+        loop {
+            let addr = watcher.get();
+            if *relay == RelayChoice::Direct || addr.relay_urls().next().is_some() {
+                return Ok(JoinInfo::from_endpoint_addr(&addr));
+            }
+            if watcher.updated().await.is_err() {
+                return Err(NetError::Closed);
+            }
+        }
+    };
+    tokio::time::timeout(timeout, wait)
+        .await
+        .map_err(|_| NetError::Timeout)?
+}
+
 impl Transport {
     /// Binds an endpoint with the given relay and socket configuration.
     ///
     /// In [`RelayChoice::Direct`] mode this never calls `Endpoint::online()`,
     /// which would pend forever without relays.
     pub async fn bind(config: TransportConfig) -> Result<Self, NetError> {
-        let mut builder = match &config.relay {
-            RelayChoice::Public => Endpoint::builder(presets::N0),
-            RelayChoice::Direct => Endpoint::builder(presets::Minimal)
-                .relay_mode(RelayMode::Disabled)
-                .clear_address_lookup()
-                .portmapper_config(PortmapperConfig::Disabled),
-            RelayChoice::Custom(urls) => {
-                Endpoint::builder(presets::N0).relay_mode(RelayMode::custom(urls.clone()))
-            }
-            RelayChoice::RelayOnly => Endpoint::builder(presets::N0).clear_ip_transports(),
-        };
-        builder = builder.alpns(vec![ALPN.to_vec()]);
-        if let Some(addr) = config.bind_addr {
-            builder = builder
-                .clear_ip_transports()
-                .bind_addr(addr)
-                .map_err(|err| NetError::Bind(err.to_string()))?;
-        }
-        let endpoint = builder
-            .bind()
-            .await
-            .map_err(|err| NetError::Bind(err.to_string()))?;
+        let endpoint = bind_endpoint(&config).await?;
         Ok(Self {
             endpoint,
             relay: config.relay,
@@ -264,21 +298,7 @@ impl Transport {
     /// `timeout`. Direct mode returns immediately; relay modes wait for a home
     /// relay. Never calls `Endpoint::online()`.
     pub async fn wait_join_info(&self, timeout: Duration) -> Result<JoinInfo, NetError> {
-        let wait = async {
-            let mut watcher = self.endpoint.watch_addr();
-            loop {
-                let addr = watcher.get();
-                if self.relay == RelayChoice::Direct || addr.relay_urls().next().is_some() {
-                    return Ok(JoinInfo::from_endpoint_addr(&addr));
-                }
-                if watcher.updated().await.is_err() {
-                    return Err(NetError::Closed);
-                }
-            }
-        };
-        tokio::time::timeout(timeout, wait)
-            .await
-            .map_err(|_| NetError::Timeout)?
+        wait_join_info_for(&self.endpoint, &self.relay, timeout).await
     }
 
     /// Dials the host described by a join ticket.
@@ -385,15 +405,7 @@ impl Peer {
     /// Snapshot of the connection's currently open paths.
     #[must_use]
     pub fn paths(&self) -> Vec<PathInfo> {
-        self.connection
-            .paths()
-            .iter()
-            .map(|path| PathInfo {
-                is_relay: path.is_relay(),
-                is_selected: path.is_selected(),
-                rtt: path.rtt(),
-            })
-            .collect()
+        connection_paths(&self.connection)
     }
 
     /// Closes the connection immediately.
@@ -402,64 +414,91 @@ impl Peer {
     }
 }
 
+/// Copies one connection's open paths into owned [`PathInfo`] values.
+pub(crate) fn connection_paths(connection: &Connection) -> Vec<PathInfo> {
+    connection
+        .paths()
+        .iter()
+        .map(|path| PathInfo {
+            is_relay: path.is_relay(),
+            is_selected: path.is_selected(),
+            rtt: path.rtt(),
+        })
+        .collect()
+}
+
+/// Picks the selected path from a snapshot, or `None` while no path carries
+/// application data yet.
+pub(crate) fn selected_path_info(paths: &[PathInfo]) -> Option<PathInfo> {
+    paths.iter().copied().find(|path| path.is_selected)
+}
+
 /// Length-prefixed reliable message stream over one bidirectional QUIC stream.
 pub struct ControlStream {
     send: SendStream,
     recv: RecvStream,
 }
 
+/// Writes one length-prefixed control message to a send stream.
+pub(crate) async fn write_control_frame(
+    send: &mut SendStream,
+    message: &[u8],
+) -> Result<(), NetError> {
+    if message.len() > MAX_CONTROL_MESSAGE_BYTES {
+        return Err(NetError::ControlMessageTooLarge {
+            size: message.len(),
+            max: MAX_CONTROL_MESSAGE_BYTES,
+        });
+    }
+    let len = u32::try_from(message.len()).map_err(|_| NetError::ControlMessageTooLarge {
+        size: message.len(),
+        max: MAX_CONTROL_MESSAGE_BYTES,
+    })?;
+    send.write_all(&len.to_be_bytes())
+        .await
+        .map_err(|err| NetError::Control(err.to_string()))?;
+    send.write_all(message)
+        .await
+        .map_err(|err| NetError::Control(err.to_string()))?;
+    Ok(())
+}
+
+/// Reads one length-prefixed control message, or `None` on clean EOF.
+pub(crate) async fn read_control_frame(recv: &mut RecvStream) -> Result<Option<Vec<u8>>, NetError> {
+    let mut header = [0u8; 4];
+    let first = recv
+        .read(&mut header[..1])
+        .await
+        .map_err(|err| NetError::Control(err.to_string()))?;
+    if first.is_none() {
+        return Ok(None);
+    }
+    recv.read_exact(&mut header[1..])
+        .await
+        .map_err(|err| NetError::Control(err.to_string()))?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len > MAX_CONTROL_MESSAGE_BYTES {
+        return Err(NetError::ControlMessageTooLarge {
+            size: len,
+            max: MAX_CONTROL_MESSAGE_BYTES,
+        });
+    }
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body)
+        .await
+        .map_err(|err| NetError::Control(err.to_string()))?;
+    Ok(Some(body))
+}
+
 impl ControlStream {
     /// Writes one length-prefixed control message.
     pub async fn send(&mut self, message: &[u8]) -> Result<(), NetError> {
-        if message.len() > MAX_CONTROL_MESSAGE_BYTES {
-            return Err(NetError::ControlMessageTooLarge {
-                size: message.len(),
-                max: MAX_CONTROL_MESSAGE_BYTES,
-            });
-        }
-        let len = u32::try_from(message.len()).map_err(|_| NetError::ControlMessageTooLarge {
-            size: message.len(),
-            max: MAX_CONTROL_MESSAGE_BYTES,
-        })?;
-        self.send
-            .write_all(&len.to_be_bytes())
-            .await
-            .map_err(|err| NetError::Control(err.to_string()))?;
-        self.send
-            .write_all(message)
-            .await
-            .map_err(|err| NetError::Control(err.to_string()))?;
-        Ok(())
+        write_control_frame(&mut self.send, message).await
     }
 
     /// Reads one control message, or `None` when the peer finished cleanly.
     pub async fn recv(&mut self) -> Result<Option<Vec<u8>>, NetError> {
-        let mut header = [0u8; 4];
-        let first = self
-            .recv
-            .read(&mut header[..1])
-            .await
-            .map_err(|err| NetError::Control(err.to_string()))?;
-        if first.is_none() {
-            return Ok(None);
-        }
-        self.recv
-            .read_exact(&mut header[1..])
-            .await
-            .map_err(|err| NetError::Control(err.to_string()))?;
-        let len = u32::from_be_bytes(header) as usize;
-        if len > MAX_CONTROL_MESSAGE_BYTES {
-            return Err(NetError::ControlMessageTooLarge {
-                size: len,
-                max: MAX_CONTROL_MESSAGE_BYTES,
-            });
-        }
-        let mut body = vec![0u8; len];
-        self.recv
-            .read_exact(&mut body)
-            .await
-            .map_err(|err| NetError::Control(err.to_string()))?;
-        Ok(Some(body))
+        read_control_frame(&mut self.recv).await
     }
 }
 
@@ -487,6 +526,22 @@ mod tests {
         );
         assert_eq!(JoinInfo::parse(&text).unwrap(), join);
         assert_eq!(join.endpoint_addr(), sample_addr());
+    }
+
+    #[test]
+    fn join_info_parse_trims_whitespace_and_keeps_direct_addresses_only() {
+        let join = JoinInfo::from_endpoint_addr(&sample_addr());
+        let padded = format!("  {join}\n");
+        let parsed = JoinInfo::parse(&padded).unwrap();
+        assert_eq!(parsed, join);
+        let addr = parsed.endpoint_addr();
+        assert_eq!(addr.relay_urls().count(), 0, "sample ticket has no relay");
+        assert_eq!(addr.ip_addrs().count(), 1, "sample ticket has one address");
+        assert_eq!(
+            parsed.to_string(),
+            join.to_string(),
+            "Display round-trips the ticket string"
+        );
     }
 
     #[test]
@@ -528,6 +583,38 @@ mod tests {
         match choice {
             RelayChoice::Custom(urls) => assert_eq!(urls, vec![url]),
             other => panic!("expected custom relay choice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn selected_path_info_reports_the_selected_direct_or_relayed_path() {
+        let direct = PathInfo {
+            is_relay: false,
+            is_selected: true,
+            rtt: Duration::from_millis(3),
+        };
+        let relay = PathInfo {
+            is_relay: true,
+            is_selected: false,
+            rtt: Duration::from_millis(190),
+        };
+        assert_eq!(selected_path_info(&[relay, direct]), Some(direct));
+        let selected_relay = PathInfo {
+            is_selected: true,
+            ..relay
+        };
+        assert_eq!(
+            selected_path_info(&[direct_without_selection(direct), selected_relay]),
+            Some(selected_relay)
+        );
+        assert_eq!(selected_path_info(&[relay]), None);
+        assert_eq!(selected_path_info(&[]), None);
+    }
+
+    fn direct_without_selection(direct: PathInfo) -> PathInfo {
+        PathInfo {
+            is_selected: false,
+            ..direct
         }
     }
 }

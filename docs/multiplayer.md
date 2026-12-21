@@ -5,9 +5,9 @@ iroh 1.7.0. The architecture decision is
 [ADR 0003](adr/0003-host-authoritative-multiplayer.md). This page records the
 gate measurements that let game code depend on iroh, how to run the real-socket
 probes, what is still unverified, and the transport-agnostic protocol, codec,
-lobby and host/client loops added on top of the transport skeleton. The real
-iroh backend for the loop interface lands in ticket 36 and the screens in ticket
-37; ticket 39 finalises this page.
+lobby and host/client loops added on top of the transport skeleton. Ticket 36
+added the real iroh `IrohTransport` backend and the path-info accessors; the
+screens land in ticket 37 and ticket 39 finalises this page.
 
 ## Gate result
 
@@ -35,14 +35,15 @@ Measurement host and tools:
 | typos-cli | 1.53.0 |
 | committed | 1.1.12 |
 
-## The `net` crate skeleton
+## The `net` crate skeleton and the iroh transport
 
 `crates/net` is the only crate that will own sockets, QUIC streams and
 async runtime use. It is `#![forbid(unsafe_code)]`, inherits workspace lints and
 takes `iroh`, `iroh-tickets` and `tokio` from `[workspace.dependencies]` with
 exact pins. It starts no thread and no tokio runtime of its own; the caller
 (`cli`, from ticket 37 on) supplies a tokio runtime and drives the async methods
-(see ADR 0003).
+(see ADR 0003). Ticket 36 added `IrohTransport` (below), the real
+`NetTransport` backend for the loops.
 
 | Item | Purpose |
 | --- | --- |
@@ -54,6 +55,7 @@ exact pins. It starts no thread and no tokio runtime of its own; the caller
 | `Peer` | established connection: `alpn`, `remote_id`, `open_control`/`accept_control`, `send_datagram`/`recv_datagram`, `max_datagram_size`, `paths`, `close` |
 | `ControlStream` | one reliable bidirectional QUIC stream with 4-byte big-endian length framing; `recv` returns `None` on clean EOF; cap is `MAX_CONTROL_MESSAGE_BYTES` = 64 KiB |
 | `PathInfo` | owned copy of `is_relay`, `is_selected`, `rtt` for one open path |
+| `IrohTransport` | synchronous `NetTransport` handle over a real iroh endpoint; `bind_host`/`bind_client`, `wait_join_info`, `join_info`, `endpoint_id`, `shutdown` |
 
 The skeleton's public API is unchanged apart from `JoinInfo::parse`, which now
 rejects ticket strings over `MAX_TICKET_BYTES` (4 KiB); it remains the low-level
@@ -193,13 +195,14 @@ host leaving sends `Bye { HostLeft }` to everyone and ends the race.
 **Loop API (for tickets 36, 37 and 38).** `NetTransport` is the only transport
 interface the loops see: `dial(ticket)`, non-blocking `poll(now, &mut events)`,
 `send_control(now, conn, bytes)`, `send_datagram(now, conn, bytes)`,
-`max_datagram_size()` and `close(now, conn, reason)`. `poll` yields
-`TransportEvent::{Connected, Closed, Control, Datagram}` with an opaque `ConnId`.
-`InMemoryNetwork` implements it deterministically (virtual clock, per-client
-`NetworkProfile` with latency, jitter, loss, reorder, duplicate and handshake
-delay, seeded RNG). Ticket 36 wraps the async iroh `Transport`/`Peer`/
-`ControlStream` in a `NetTransport` whose tasks are fed by the CLI-owned tokio
-runtime and drained by this non-blocking `poll`.
+`max_datagram_size()`, `path_info(conn)` and `close(now, conn, reason)`. `poll`
+yields `TransportEvent::{Connected, Closed, Control, Datagram}` with an opaque
+`ConnId`. `InMemoryNetwork` implements it deterministically (virtual clock,
+per-client `NetworkProfile` with latency, jitter, loss, reorder, duplicate and
+handshake delay, seeded RNG) and keeps the default `path_info` = `None`.
+`IrohTransport` implements the same interface over real iroh 1.7.0 endpoints
+(below); its driver tasks run on the CLI-owned tokio runtime and its `poll`
+never blocks.
 
 - `HostSession::new(Box<dyn NetTransport>, HostConfig)`: bound host transport,
   track geometry, lobby setup, host player choice, race seed, input period and
@@ -211,7 +214,8 @@ runtime and drained by this non-blocking `poll`.
   resets ready flags), `set_host_choice(now, team, preset, calibration,
   compound)`, `start_race(now) -> Result<u64, HostError>`, `kick(now, seat,
   reason)`, `leave(now)`. Views: `lobby()`, `can_start()`, `frame(now) ->
-  Option<SnapshotFrame>`, `latest_snapshot()`, `final_snapshot()`.
+  Option<SnapshotFrame>`, `latest_snapshot()`, `final_snapshot()`,
+  `player_path(seat) -> Option<PathInfo>`.
 - `ClientSession::new(Box<dyn NetTransport>, ClientConfig)`: ticket, app
   version, name, initial choice, input period and margin. `poll(now,
   local_input_sampler) -> Vec<ClientEvent>` performs the dial/handshake,
@@ -220,12 +224,164 @@ runtime and drained by this non-blocking `poll`.
   `Started`, `RaceOver`, `HostLost`, `Bye`, `Disconnected`). Commands:
   `set_choice(now, PlayerChoice)`, `set_ready(now, ready)`, `leave(now, reason)`.
   Views: `phase()`, `seat()`, `lobby()`, `rtt_ms()`, `result()`,
-  `latest_snapshot()`, `frame(now)`, `host_app_version()`.
+  `latest_snapshot()`, `frame(now)`, `host_app_version()`,
+  `host_path() -> Option<PathInfo>`. A transport `Closed` event before
+  `Connected` (a failed async dial) puts the client in `Closed` and emits
+  `Disconnected`.
 - Both loops are non-blocking and start no thread or runtime; the CLI frame
   loop passes the elapsed `Duration` and a sampler closure that returns the
   current canonical `ActionState` (held keys plus any one-shot bits for that
   sample). The sampler is called only when a sample block is due, never on
   every render call.
+
+### `IrohTransport`: real iroh backend
+
+`crates/net/src/iroh_transport.rs` implements `NetTransport` over iroh 1.7.0
+with ALPN `130r/mp/1`. Protocol messages still contain no iroh types: the
+sessions only see `NetTransport`, `ConnId`, `TransportEvent` and `PathInfo`.
+
+| Item | Behaviour |
+| --- | --- |
+| `IrohTransport::bind_host(config).await` | Binds a listening endpoint with `TransportConfig` (`relay` + optional `bind_addr`) and spawns its driver on the current tokio runtime. Must be called inside the caller-owned tokio runtime (`runtime.block_on(...)` or a task); outside one it returns `NetError::Bind` instead of panicking. |
+| `IrohTransport::bind_client(config).await` | Binds a client endpoint and driver; no connection until `NetTransport::dial`. |
+| `wait_join_info(timeout).await` / `join_info()` | Host ticket as `JoinInfo`. Direct returns immediately (77 chars for loopback); `Public`/`Custom` wait for a home relay (218 chars measured on `Public`); `RelayOnly` 122 chars. Never calls `Endpoint::online()`. |
+| `endpoint_id()` | This endpoint's identifier. |
+| `shutdown(self).await` | Drops the command sender (the driver sees the closed channel), waits up to 10 s for the driver to finish `Endpoint::close()`. |
+| `NetTransport::dial(ticket)` | Client only. Parses with `JoinInfo::parse`; a malformed ticket returns `NetError::JoinInfo` (plain message, input never echoed). The async `Endpoint::connect` runs in the driver with a 15 s timeout; success emits `Connected(conn)`, failure or timeout emits `Closed(conn)` so `ClientSession` reports `Disconnected`. |
+| `NetTransport::poll(now, events)` | Drains ready events with `try_recv`; never blocks. |
+| `NetTransport::send_control(now, conn, payload)` | Queues one reliable frame (4-byte big-endian length + payload, same framing as `ControlStream`; transport cap 64 KiB, codec caps 1 KiB control / 8 KiB results). The per-connection writer task writes frames in order. |
+| `NetTransport::send_datagram(now, conn, payload)` | Checks the payload against that connection's live `Connection::max_datagram_size()` and queues an unreliable QUIC datagram. |
+| `max_datagram_size()` | Smallest live `Connection::max_datagram_size()` across open connections, or 1200 B (QUIC datagram minimum guarantee) before any connection exists. Measured 1162 B at first send and up to 1414 B after path MTU discovery in the loopback runs below. |
+| `path_info(conn)` | Reads `Connection::paths()` on demand and returns the selected path as `PathInfo { is_relay, is_selected, rtt }`; `None` for unknown connections or while no path is selected yet. |
+| `close(now, conn, reason)` | Removes the slot and queues a close behind already queued control frames. The writer finishes the stream, then waits up to 3 s for the peer to read to EOF and close its side (so our connection close cannot drop an unread final `Reject`/`Bye`), then closes the connection with `reason`. If the queue is full it closes immediately. |
+
+**Runtime ownership and CLI usage (ticket 37).** `net` creates no thread and no
+tokio runtime: `bind_host`/`bind_client` spawn only tasks on the caller's
+runtime via `tokio::runtime::Handle::try_current()`. A typical CLI setup before
+entering the frame loop is:
+
+```rust,ignore
+// The CLI owns `rt`; keep it alive while any session uses the transport.
+let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .build()?;
+
+// Host:
+let transport = rt.block_on(IrohTransport::bind_host(TransportConfig::default()))?;
+let ticket = rt.block_on(transport.wait_join_info(Duration::from_secs(10)))?;
+let host = HostSession::new(Box::new(transport), host_config)?;
+
+// Client (validate the pasted ticket first so bad input gets a clear message):
+JoinInfo::parse(&pasted)?;
+let transport = rt.block_on(IrohTransport::bind_client(TransportConfig::default()))?;
+let client = ClientSession::new(Box::new(transport), ClientConfig::new(pasted.trim(), name))?;
+```
+
+After setup, the render loop only calls `HostSession::poll` / `ClientSession::poll` with
+the monotonic `Duration`; the driver and per-connection tasks move bytes
+asynchronously on the runtime. `Direct` is `TransportConfig { relay:
+RelayChoice::Direct, bind_addr: Some(loopback_or_lan_addr) }`; `Public` is
+`TransportConfig::default()` (N0 preset, public relay + DNS/Pkarr lookup,
+direct paths preferred); `Custom(vec![relay_url])` keeps N0 lookup with a
+self-hosted relay; `RelayOnly` keeps N0 relays with IP transports disabled
+(probe use).
+
+**Queues, limits and lifecycle.** The event queue is a bounded channel
+(1024 events). When the caller stops polling, driver sends suspend and QUIC
+flow control presses back on the peer instead of growing memory; each
+connection's outbound command queue holds 256 frames and `send_control` /
+`send_datagram` return `NetError` when it is full. A host emits `Connected`
+after the QUIC handshake and once the peer has opened its control stream
+(10 s handshake limit, 10 s stream-open limit); silent peers therefore never
+reach `HostSession` and its own pending cap / 3 s `Hello` timeout still apply
+to every `Connected` peer. A received EOF or connection error emits exactly
+one `Closed(conn)`; a local `close` does not echo `Closed` back. Dropping the
+transport handle closes the command channel and the driver closes its
+endpoint; `shutdown(self).await` waits for that cleanup (endpoint close waits
+for QUIC draining, usually quickly and up to the ~3 s probe timeout for an
+unclean peer). Final control frames (`Reject`, `Bye { HostLeft }`, `Bye
+{ Kicked }`) are flushed before the connection closes, so keep the runtime
+alive briefly after `leave`; the probe below confirms both clients receive
+`Bye { HostLeft }` and then the transport `Closed` event. No ticket is logged
+by `net` (`JoinInfo`'s `Debug` is redacted) and the probe prints only ticket
+length, relay count and address count.
+
+**Path info for the lobby and HUD (ticket 37).** `NetTransport::path_info`
+defaults to `None` (the in-memory transport keeps that default). The sessions
+surface it on demand, so it follows path changes (for example a relay path
+becoming direct):
+
+- `HostSession::player_path(seat: u8) -> Option<PathInfo>`: the selected path
+  for a seated client; `None` for the host's own seat 0, absent seats, and
+  in-memory transports.
+- `ClientSession::host_path() -> Option<PathInfo>`: the selected path to the
+  host once connected with a path-reporting transport; `None` before
+  `Connected` or with the in-memory transport.
+
+`PathInfo { is_relay, is_selected, rtt }` gives everything for the
+`DIRECT n ms` / `RELAY n ms` label, for example:
+
+```rust,ignore
+let Some(path) = session.host_path() else { /* show nothing yet */ };
+let kind = if path.is_relay { "RELAY" } else { "DIRECT" };
+let label = format!("{kind} {} ms", path.rtt.as_millis());
+```
+
+The path RTT comes from iroh's path statistics (`Connection::paths()`), while
+`ClientSession::rtt_ms()` and lobby `Player.ping_ms` remain the application
+`Ping`/`Pong` estimates (useful as a fallback when a transport has no path
+stats). The path may be briefly `None` right after `Connected` until the first
+selected path exists. The relayed probe showed the path RTT rising from about
+0.3 s to 1.4-2.6 s during a run, while `ping_ms` rose to 2-3.4 s in the most
+loaded run; both are display values, and the host returns to authoritative
+simulation regardless.
+
+#### Measured real-transport numbers (21 Dec 2026, aarch64 macOS)
+
+All three full-flow runs used host + 2 real clients (3 cars), Direct/Public on
+loopback or `RelayOnly` through the N0 public relay, with a debug-build
+final-lap sprint so the racing phase lasted a few seconds of real time:
+
+| Measurement | Direct loopback | N0 `Public` loopback | N0 `RelayOnly` (Singapore relay) |
+| --- | --- | --- | --- |
+| Ticket | 77 chars, 0 relays, 1 IP | 218 chars, 1 relay, 4 IPs | 122 chars, 1 relay, 0 IPs |
+| Host bind | 4.6-13.7 ms | 4.8-8.8 ms | 4.1-7.6 ms |
+| Join ticket ready | 17-82 us | 0.47-0.92 s | 1.45-1.57 s |
+| Client binds (each) | 3.3-4.6 ms | 4.9-6.3 ms | 6.7-8.7 ms |
+| Dial + join to host lobby | ~19-23 ms | ~27-29 ms | 1.18-2.36 s |
+| Race started after epoch | ~21-26 ms | ~30-40 ms | 1.30-2.67 s |
+| Race finished after epoch | 3.42-3.43 s | 3.43-3.44 s | 6.46-6.94 s |
+| Selected path | `is_relay=false`, RTT 0.4-4.1 ms | `is_relay=false`, RTT 0.5-6.8 ms | `is_relay=true`, RTT 0.26-1.74 s (host) / 0.4-2.58 s (client) |
+| Host `PlayerPing` (`Ping`/`Pong`) | 4-8 ms | 4-30 ms | 261-3424 ms |
+| `max_datagram_size` observed | 1162 B first send, up to 1414 B | up to 1414 B | up to 1414 B |
+| Snapshots sent (2 clients) | 116, largest 319 B | 116, largest 319 B | 116, largest 319 B |
+| Input frames per client | 365, largest 156-164 B | 363-364, largest 164-183 B | 468-599, largest 809 B |
+| Host leave `Bye { HostLeft }` + `Closed` | delivered to both clients | delivered to both clients | delivered to both clients |
+
+Raw transport probe (host + client endpoints, `TransportConfig::direct()`
+loopback): host bind 4.1-13.7 ms, QUIC handshake to first control frame
+9.8-15.4 ms, datagram payload of full `max_datagram_size` 1162 B arrived
+intact, an oversized datagram was rejected before queueing, `path_info` was
+`is_relay=false` with RTT 0.6-1.7 ms, and `NetTransport::close` delivered the
+queued final control frame and then the peer's `Closed` event in 4.1-5.4 ms;
+`shutdown` of both endpoints returned within the 20 s probe timeout. The
+809 B relayed input frame is close to the 808 B in-memory measurement and
+under the 1024 B codec cap; it still fits the 1288 B relay limit recorded at
+the gate and the 1414 B observed here. Snapshot and input sizes stay well
+under every observed datagram limit, so no fragmentation or stream fallback
+is needed.
+
+**Real-socket test gating (ADR 0003 exception).** STYLEGUIDE says tests never
+touch the network; ADR 0003 records the explicit exception. Default
+`cargo nextest run --workspace` stays offline: the real-socket tests in
+`crates/net/tests/transport_probe.rs` and
+`crates/net/tests/iroh_transport_probe.rs` are `#[ignore]` and also return
+early unless `130R_NET_PROBE=1` is set. `iroh_transport_direct_control_datagram_and_shutdown`
+and `iroh_transport_direct_loopback_full_flow` use loopback UDP only;
+`iroh_transport_n0_public_loopback_full_flow` and
+`iroh_transport_n0_relay_only_full_flow` contact the N0 relays and need
+internet. Unit tests for ticket parsing/redaction and the selected-path
+mapping stay offline.
 
 **Diagnostic test hooks.** Development builds (`debug_assertions`) expose
 `HostSession::debug_race_mut() -> Option<&mut RaceSession>` so headless tests can
@@ -248,31 +404,36 @@ no sockets):
 | Input sampling under 16 ms polling | 126 client and 126 host sampler calls per simulated second |
 | 500 racing ticks at 50 ms RTT | 125 InputFrames sent (largest 252 bytes); ticks advance by 500 |
 
-The real iroh transport, the CLI screens and end-to-end PTY tests remain for
-tickets 36, 37 and 39; the numbers above come from the deterministic in-memory
-network only.
+The numbers above come from the deterministic in-memory network only. The
+real-transport measurements are in the `IrohTransport` section above; the CLI
+screens and end-to-end PTY tests remain for tickets 37 and 39.
 
 ## Running the probes
 
 Default tests and CI never open a socket: the four integration probes in
-`crates/net/tests/transport_probe.rs` are `#[ignore]` and also return early
-unless `130R_NET_PROBE=1` is set. They close every endpoint before exiting and
-never print a ticket (only its length).
+`crates/net/tests/transport_probe.rs` and the four in
+`crates/net/tests/iroh_transport_probe.rs` are `#[ignore]` and also return
+early unless `130R_NET_PROBE=1` is set. They close every endpoint before
+exiting and never print a ticket (only its length).
 
 ```sh
-# All four probes (direct loopback, custom-relay hook, N0 public, N0 relayed)
+# All eight probes (loopback, custom-relay hook, N0 public, N0 relayed)
 env 130R_NET_PROBE=1 cargo nextest run -p net --run-ignored only --no-capture
 
-# Same with cargo test
+# Same with cargo test (one binary per file)
 env 130R_NET_PROBE=1 cargo test -p net --test transport_probe -- --ignored --nocapture --test-threads=1
+env 130R_NET_PROBE=1 cargo test -p net --test iroh_transport_probe -- --ignored --nocapture --test-threads=1
 
 # One probe by name
 env 130R_NET_PROBE=1 cargo test -p net --test transport_probe direct_probe -- --ignored --nocapture
+env 130R_NET_PROBE=1 cargo nextest run -p net --run-ignored only -E 'test(iroh_transport_direct_loopback_full_flow)' --no-capture
 ```
 
-`direct_probe_*` and `custom_relay_probe_*` work offline (loopback or an
-unreachable local relay URL). `n0_public_probe_*` and `n0_relay_probe_*` need
-internet access to the N0 public relays.
+`direct_probe_*`, `custom_relay_probe_*`,
+`iroh_transport_direct_control_datagram_and_shutdown` and
+`iroh_transport_direct_loopback_full_flow` work offline (loopback or an
+unreachable local relay URL). The `n0_*` probes and
+`iroh_transport_n0_*_full_flow` need internet access to the N0 public relays.
 
 ## Measured numbers
 
@@ -391,10 +552,21 @@ for both; the ignored probes stay skipped there.
 
 - A real internet race between two machines on different networks (including
   holepunching upgrades from relay to direct and NAT traversal) has not been
-  run; the relayed path was verified with two local endpoints whose only
-  transport was the N0 public relay.
+  run; the relayed full-flow probe and the relayed gate probe both used two
+  local endpoints whose only transport was the N0 public relay. Path selection
+  moving from relayed to direct on live upgrade was not probed.
 - The N0 DNS/Pkarr address lookup path was verified from the iroh 1.7.0
-  source/docs only; probes dial tickets that already carry the relay URL or
+  source/docs only; tickets in the probes already carry the relay URL or
   direct addresses, so lookup by endpoint id alone is not exercised yet.
+- `RelayChoice::Custom` is covered by the bind/timeout probe only (an
+  unreachable local relay URL never falls back to N0); a full race through a
+  self-hosted `iroh-relay` has not been run.
+- The full-flow probes use 3 players (host + 2 clients) over real endpoints;
+  8-player races over a real transport were not run (8-player snapshot sizes
+  and logic are covered by the offline tests and the in-memory network).
+  Host-side pending-cap/kick/rate-limit paths over real sockets rely on the
+  same `HostSession` logic verified in-memory plus the real `Connected` /
+  `Control` / `Closed` delivery shown by the probes.
 - Linux and Windows builds were not run here (see above).
-- `RaceSession` host loop, wire protocol, lobby and UI are later work.
+- CLI Multiplayer screens (ticket 37) and the two-process PTY race test
+  (ticket 39) are later work.

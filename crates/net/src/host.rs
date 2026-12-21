@@ -18,6 +18,7 @@ use engine::race::{RaceSession, RaceSnapshot, SeatConfig};
 use engine::sim::DEFAULT_SUBSTEPS;
 use engine::track::TrackGeometry;
 
+use crate::PathInfo;
 use crate::buffer::{SnapshotBuffer, SnapshotFrame};
 use crate::codec::{
     Bye, ByeReason, Hello, InputFrame, Lobby, LobbyConfig, MAX_INPUT_FRAME_TICKS, MAX_TICK,
@@ -288,6 +289,15 @@ impl HostSession {
             config: self.lobby.config(),
             players: self.lobby.players().to_vec(),
         }
+    }
+
+    /// Selected network path for the client in `seat`, when the transport
+    /// reports path stats (`None` for the host's own seat 0, unknown seats and
+    /// transports without path stats such as the in-memory transport).
+    #[must_use]
+    pub fn player_path(&self, seat: u8) -> Option<PathInfo> {
+        let conn = (*self.conn_by_seat.get(usize::from(seat))?)?;
+        self.transport.path_info(conn)
     }
 
     /// True when the start rule is satisfied (at least 2 players, all clients
