@@ -318,6 +318,13 @@ impl PtyTerminal {
     }
 
     fn send(&mut self, bytes: &[u8]) {
+        // Kitty terminals encode Escape as CSI 27 u; a bare ESC can merge with
+        // a delayed terminal reply and be parsed as a different key sequence.
+        let bytes = if matches!(self.kind, TerminalKind::FakeKitty { .. }) && bytes == b"\x1b" {
+            b"\x1b[27u".as_slice()
+        } else {
+            bytes
+        };
         self.writer.write_all(bytes).expect("write to the pty");
         self.writer.flush().expect("flush the pty");
     }
