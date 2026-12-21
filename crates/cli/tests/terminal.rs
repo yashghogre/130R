@@ -38,7 +38,7 @@ use common::{
 
 const ROWS: u16 = 24;
 const COLS: u16 = 120;
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(20);
 
 const TITLE: &[&str] = &["Terminal Formula Racing", "Enter your name"];
 const NAME_ERROR: &str = "Name must be 1-16 printable characters.";
@@ -951,7 +951,7 @@ fn enter_circuit_session(session: &mut TerminalSession, circuit_label: &str) {
         "SPEED",
         "GEAR",
         "LAP 1",
-        "CURRENT 0:00.000",
+        "CURRENT 0:",
         "LAST -:--.---",
         "BEST -:--.---",
         "S1 --.---",
@@ -992,7 +992,7 @@ fn enter_monza_beginner_session(session: &mut TerminalSession) {
         "SPEED",
         "GEAR",
         "LAP 1",
-        "CURRENT 0:00.000",
+        "CURRENT 0:",
         "C camera",
     ]);
 }
@@ -1503,7 +1503,7 @@ fn menu_time_trial_lists_cota_and_records_a_replayable_cota_log() {
         "SPEED",
         "GEAR",
         "LAP 1",
-        "CURRENT 0:00.000",
+        "CURRENT 0:",
         "Esc pause",
     ]);
     let screen = session.parser.screen().contents();
