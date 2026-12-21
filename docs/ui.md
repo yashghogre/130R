@@ -225,17 +225,23 @@ nothing to Records, Ghosts or Career.
   `https://relay.example`) swaps the N0 relay for a self-hosted one on Online
   hosts and clients; an invalid URL shows an inline error.
 - **Host lobby** (`130R - Multiplayer - Host lobby`) shows the ticket (wrapped
-  across lines, never truncated), the picked Circuit, Race distance and
+  across lines, never truncated; wrapping is display only), the picked
+  Circuit, Race distance and
   Weather preset, and a `PLAYERS n/8` table with seat, team colour swatch,
   driver name, team, ready flag (`Yes`/`No`), ping (`N ms`) and Direct/Relayed
   path from the client's selected transport path (the host row shows `-`).
   The host row shows the host's own details. Up/Down moves the red bar over client rows, `K` (or Backspace)
-  removes the selected waiting client (`Removed <name>.`), Enter starts the
+  removes the selected waiting client (`Removed <name>.`), `C` (or `c`) copies
+  the exact unwrapped ticket to the system clipboard through OSC 52 and shows
+  `Ticket copied to clipboard.` (or `Could not copy the ticket: ...`) in the
+  message line, Enter starts the
   race when the net rule holds (at least two players connected and every client
-  ready), and Esc leaves the lobby and sends `Bye`. A status line reads `All
+  ready), and Esc leaves the lobby and sends `Bye`. The footer hints read
+  `Up/Down select  K remove  C copy  Enter start race  Esc leave`. A status line reads `All
   ready. Press Enter to start the race.`, `Waiting for players (2 to 8). Share
-  the ticket.` or `Waiting for every client to be ready.`; join/leave events
-  appear as a message line.
+  the ticket.` or `Waiting for every client to be ready.`; join, leave and copy
+  events appear as a message line under the status in the wide left column and
+  the narrow layout.
 - Starting moves straight into the shared race screen with the live
   `RaceSession` (N human seats, grid in lobby order).
 
@@ -250,9 +256,12 @@ nothing to Records, Ghosts or Career.
   malformed ticket or address (`That is not a valid ticket or Direct
   address.`). Esc goes back to the hub. Enter accepts an Online relay ticket or
   a Direct ticket in the same field, validates it and binds the client
-  transport; a bind/config error shows inline in red.
+  transport; a bind/config error shows inline in red. `c` and `C` type into
+  the field here and emit no clipboard escape.
 - **Client lobby** (`130R - Multiplayer - Join lobby`) shows `JOINING` with the
-  ticket while dialling and the handshake runs. Once welcomed it shows the host
+  ticket while dialling and the handshake runs; `C` (or `c`) copies the exact
+  unwrapped ticket and shows `Ticket copied to clipboard.` on the `JOINING`
+  panel too. Once welcomed it shows the host
   config (host name, Circuit, Race distance with laps, Weather preset), the
   ticket, the player list (own seat highlighted in red, its own row showing
   the Direct/Relayed path), the own link tag (`DIRECT 8 ms` / `RELAY 41 ms`
@@ -261,8 +270,13 @@ nothing to Records, Ghosts or Career.
   five selectable rows: Team (10 fictional teams), Scheme (Beginner/Advanced),
   Steering calibration (X/Y), Starting compound (Soft/Medium/Hard, dry
   presets) and Ready (`No`/`Yes`). Up/Down moves the red bar, Left/Right
-  changes the value, Enter on Ready or `R` toggles Ready, and every change is
-  sent to the host. Defaults come from the Player profile: profile team,
+  changes the value, Enter on Ready or `R` toggles Ready, `C` (or `c`) copies
+  the ticket again, and every change is
+  sent to the host. The footer hints read
+  `Up/Down move  Left/Right change  R ready  C copy  Esc leave`; the copy
+  confirmation or error appears in the message line (left column and side
+  card in wide layouts, under the status in narrow layouts). Defaults come
+  from the Player profile: profile team,
   Beginner, calibration X, Medium. Esc leaves the lobby with `Bye` and returns
   to the hub.
 - A rejected join shows the plain-English reject reason on the Join race
@@ -325,8 +339,11 @@ nothing to Records, Ghosts or Career.
   worst-case row budget fits the
   22-row body exactly: the host lobby needs 1 title + 1 setup + 4 wrapped
   ticket lines (252 characters at 78 columns) + 11 player panel rows (8
-  players) + 1 status = 18 rows, and the client lobby needs 1 + 1 + 4 + 11 + 5
-  option rows = 22 rows. Every menu and lobby element stays real terminal
+  players) + 1 status = 18 rows, leaving room for the message row, and the
+  client lobby needs 1 + 1 + 4 + 11 + 5
+  option rows = 22 rows. The copy confirmation in the message line is covered
+  by 80×24 PTY tests for the host lobby, the client lobby and the `JOINING`
+  panel. Every menu and lobby element stays real terminal
   text.
 - Host lobby, client lobby and the join screen are poll-driven: the game loop
   waits with `event::poll(25 ms)` and calls `App::tick()` on timeout instead
@@ -557,16 +574,17 @@ flag saves nothing.
 | Key bindings | 26 actions, 3 layouts | Header title carries column and visible range; capture prompt and messages stay on the last inner row |
 | Multiplayer hub | Host race, Join race | Live race summary (2–8 human drivers, no AI cars) and key steps |
 | Host setup | Circuit, Race distance, Weather preset | Circuit stats/map, lap rule for the distance, weather effect/map |
-| Host lobby | Players table; Up/Down selects a client | Ticket (wrapped), setup, start-rule status, ping/path per player, message line; `K` removes the selected client |
-| Join race | Ticket/address input | Inline validation errors, tail-scroll tip, how-to-join card |
-| Join lobby | Players table and five own-car rows | Host config, ticket, link tag, ready status, message line |
+| Host lobby | Players table; Up/Down selects a client | Ticket (wrapped), setup, start-rule status, ping/path per player, message line; `K` removes the selected client; `C` copies the exact ticket |
+| Join race | Ticket/address input | Inline validation errors, tail-scroll tip, how-to-join card; `c`/`C` type normally |
+| Join lobby | Players table and five own-car rows | Host config, ticket, link tag, ready status, message line; `C` copies the exact ticket, also while `JOINING` |
 
 All keys and flows are unchanged: Up/Down moves, Left/Right changes values or
 tabs, Enter confirms or starts, Esc goes back (and cancels rebinding/rename),
 Q quits from the main menu and records, N starts a new Career from Career
 screens, Y/N confirm overwrites and quitting a session, and Ctrl-C quits the
 app everywhere. Multiplayer adds K in the host lobby, R/Enter for Ready in the
-client lobby, and Esc → Y/N for leaving a live race (no pause).
+client lobby, C (or c) to copy the exact ticket in both lobbies, and Esc → Y/N
+for leaving a live race (no pause).
 
 ## Tests
 
@@ -603,7 +621,10 @@ client lobby, and Esc → Y/N for leaving a live race (no pause).
   race → results flow with an embedded in-memory client, kicking a waiting
   client, join rejection reasons, the client lobby choices with DIRECT tag and
   80×24 race/results, RELAY tag and host-closed/connection messages, the live
-  leave confirmation without freezing the host, and unchanged Player profile
+  leave confirmation without freezing the host, `C`/`c` ticket copy in the
+  host lobby (wide and 80×24) and client lobby (on `JOINING` and after join)
+  with OSC 52 payload checks, no OSC 52 while typing `c`/`C` on Join race, and
+  unchanged Player profile
   bytes after live races (no Records, Ghosts or Career writes). Fake-Kitty PTY
   tests in `view3d.rs` cover the 3D live host race with DIRECT tag and results,
   mid-race 3D failure continuing the same live race in Textmode, and the

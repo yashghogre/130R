@@ -16,6 +16,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use engine::ActionState;
 use engine::car::{Compound, WeatherPreset};
 use engine::career::{CAREER_CALENDAR, Career};
@@ -5727,6 +5729,229 @@ fn open_multiplayer_hub(session: &mut TerminalSession) {
     });
     session.send(b"\r");
     session.wait_for_screen(&["130R - Multiplayer", "Host race", "Join race"]);
+}
+
+/// Base64 payloads of every OSC 52 clipboard sequence in raw PTY output, in order.
+fn osc52_payloads(raw: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(raw);
+    let mut payloads = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(start) = rest.find("\x1b]52;c;") {
+        let after = &rest[start + "\x1b]52;c;".len()..];
+        let Some(end) = after.find('\x07') else {
+            break;
+        };
+        payloads.push(after[..end].to_string());
+        rest = &after[end + 1..];
+    }
+    payloads
+}
+
+/// Tickets decoded from the app's OSC 52 clipboard sequences, in order.
+fn copied_tickets(session: &TerminalSession) -> Vec<String> {
+    osc52_payloads(&session.raw)
+        .into_iter()
+        .map(|payload| {
+            let bytes = BASE64.decode(&payload).expect("OSC 52 base64 payload");
+            String::from_utf8(bytes).expect("ticket text")
+        })
+        .collect()
+}
+
+/// Pumps output until the app emitted exactly the expected clipboard copies.
+fn wait_for_copied_tickets(session: &mut TerminalSession, expected: &[&str]) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let copied = copied_tickets(session);
+        if copied.len() == expected.len()
+            && copied.iter().zip(expected).all(|(got, want)| got == want)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for clipboard copies {expected:?}; got {copied:?}"
+        );
+        if let Pumped::Closed = session.pump(Duration::from_millis(20)) {
+            panic!("130r exited before clipboard copies {expected:?}; got {copied:?}");
+        }
+    }
+}
+
+/// Raw screen frames (split at the app's clear-screen prefix) showing `needle`.
+fn raw_frames_containing(session: &TerminalSession, needle: &str) -> Vec<String> {
+    session
+        .raw_text()
+        .split("\x1b[2J")
+        .filter(|frame| frame.contains(needle))
+        .map(str::to_string)
+        .collect()
+}
+
+fn run_host_lobby_copy(rows: u16, cols: u16, colourterm: &str) {
+    let dir = TempDir::new("mp-host-copy");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn_sized(
+        &[
+            ("130R_CONFIG_DIR", config),
+            ("COLORTERM", colourterm),
+            ("TERM_PROGRAM", "ghostty"),
+            ("130R_MP_TEST", "host"),
+            ("130R_MP_TEST_BOTS", "1"),
+            ("130R_MP_TEST_PATH", "direct"),
+        ],
+        rows,
+        cols,
+    );
+    open_multiplayer_hub(&mut session);
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer - Host setup"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Multiplayer - Host lobby",
+        "TICKET",
+        "inmem:1",
+        "PLAYERS 2/8",
+        "C copy",
+    ]);
+    session.wait_until("host lobby is ready to start", |screen| {
+        screen.contains("All ready. Press Enter to start the race.")
+    });
+    assert!(
+        copied_tickets(&session).is_empty(),
+        "no OSC 52 clipboard sequence is emitted before a copy key"
+    );
+    session.send(b"C");
+    session.wait_for_screen(&[
+        "Ticket copied to clipboard.",
+        "C copy",
+        "All ready. Press Enter to start the race.",
+    ]);
+    assert_eq!(copied_tickets(&session), ["inmem:1"]);
+    assert!(
+        session.raw_text().contains("\x1b]52;c;aW5tZW06MQ==\x07"),
+        "host lobby copy emits the OSC 52 sequence for the exact ticket inmem:1"
+    );
+    // Lowercase c copies too.
+    session.send(b"c");
+    wait_for_copied_tickets(&mut session, &["inmem:1", "inmem:1"]);
+    session.send(ESC);
+    session.wait_for_screen(&["130R - Multiplayer", "> Host race", "Join race"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn multiplayer_host_lobby_copy_key_copies_exact_ticket_in_narrow_and_wide() {
+    run_host_lobby_copy(24, 80, "");
+    run_host_lobby_copy(30, 120, "truecolor");
+}
+
+#[test]
+fn multiplayer_client_lobby_copies_ticket_while_joining_and_after_join_80x24() {
+    let dir = TempDir::new("mp-client-copy");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn_sized(
+        &[
+            ("130R_CONFIG_DIR", config),
+            ("COLORTERM", ""),
+            ("TERM_PROGRAM", "ghostty"),
+            ("130R_MP_TEST", "client"),
+            ("130R_MP_TEST_HOST", "ok"),
+            ("130R_MP_TEST_PATH", "direct"),
+        ],
+        24,
+        80,
+    );
+    open_multiplayer_hub(&mut session);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Join race"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer - Join race", "JOIN A LIVE RACE"]);
+    // Enter joins and C is read before the first idle tick, while the
+    // JOINING panel is still showing.
+    session.send(b"inmem:1\rC");
+    session.wait_for_screen(&[
+        "130R - Multiplayer - Join lobby",
+        "Ticket copied to clipboard.",
+        "C copy",
+    ]);
+    assert_eq!(copied_tickets(&session), ["inmem:1"]);
+    assert!(
+        session.raw_text().contains("\x1b]52;c;aW5tZW06MQ==\x07"),
+        "client lobby copy emits the OSC 52 sequence for the exact ticket inmem:1"
+    );
+    let copied_frames = raw_frames_containing(&session, "Ticket copied to clipboard.");
+    assert!(
+        copied_frames
+            .iter()
+            .any(|frame| frame.contains("JOINING") && frame.contains("Connecting to host...")),
+        "the copy confirmation is drawn on the JOINING panel:\n{copied_frames:?}"
+    );
+    session.wait_until("client joins the lobby with the copy message", |screen| {
+        screen.contains("Steering calibration") && screen.contains("Ticket copied to clipboard.")
+    });
+    // Lowercase c copies again in the joined lobby.
+    session.send(b"c");
+    wait_for_copied_tickets(&mut session, &["inmem:1", "inmem:1"]);
+    session.send(ESC);
+    session.wait_for_screen(&["130R - Multiplayer", "> Join race", "Join race"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn multiplayer_join_race_typing_c_enters_input_without_osc52() {
+    let dir = TempDir::new("mp-join-c");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn_sized(
+        &[
+            ("130R_CONFIG_DIR", config),
+            ("COLORTERM", ""),
+            ("TERM_PROGRAM", "ghostty"),
+            ("130R_MP_TEST", "client"),
+        ],
+        24,
+        80,
+    );
+    open_multiplayer_hub(&mut session);
+    session.send(DOWN);
+    session.wait_for_screen(&["> Join race"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer - Join race", "JOIN A LIVE RACE"]);
+    session.send(b"cC");
+    session.wait_for_screen(&["> cC"]);
+    assert!(
+        osc52_payloads(&session.raw).is_empty() && !session.raw_text().contains("\x1b]52;c;"),
+        "typing c/C on Join race emits no OSC 52 clipboard sequence"
+    );
+    assert!(
+        session.screen().contains("130R - Multiplayer - Join race"),
+        "c/C stay in the Join race input field:\n{}",
+        session.screen()
+    );
+    session.send(ESC);
+    session.wait_for_screen(&["130R - Multiplayer", "Host race", "Join race"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
 }
 
 #[test]
