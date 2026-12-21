@@ -180,7 +180,8 @@ exactly like Quick Race.
   checkered start/finish band, sector lines, grid marks, red/white kerbs,
   run-off (asphalt, gravel, grass), pit wall, concrete walls, guardrails and
   tyre barriers with sponsor bands, pit lane ribbon with edge lines and 20
-  painted pit boxes, start gantry with five red lamps, bridges (a raised deck
+  painted pit boxes, start gantry with five red lamps (driven by the race
+  phase, see below), bridges (a raised deck
   with girders, concrete parapets, a coloured accent band, an underside slab
   and piers reaching the ground below — the Suzuka figure-of-eight overpass
   where the back straight crosses about 7.5 m above the Degner–hairpin
@@ -212,6 +213,28 @@ exactly like Quick Race.
   compact street circuits (packs with a harbour) get a tighter, finer 480 m,
   192×192-cell skirt with gentler ground undulation and muted
   stone-and-garden colour so hillsides do not bury quays or landmarks.
+- **Start gantry lamps** (`render/mesh.rs`, `render/scenery.rs`,
+  `render/mod.rs`, `view3d.rs`): each of the five lamps' lens faces uses its
+  own fixed shader slot, `SLOT_START_LAMP_BASE + i` = 11..=15
+  (`SLOT_START_LAMP_BASE` = 11, `START_LAMP_COUNT` = 5; slot 10
+  `SLOT_RED_LIGHT` is unchanged). The housing, truss and banner stay in the
+  static slot 0, and the lens vertices keep the bright red colour. One shared
+  helper, `view3d::start_lamps_mask`, maps `RacePhase` to a 5-bit mask:
+  `PreStart` → 0, `Lights { lit }` → `(1 << min(lit, 5)) - 1` (1, 3, 7, 15,
+  31 for one to five lights), `Racing` → 0 and `Finished` → 0. The mask is
+  passed in `FrameParams::start_lamps_lit` and uploaded in the free
+  `globals.params.w` float lane (the uniform block stays 272 bytes). In
+  `fs_main`, lamp slots keep the existing bright red shaded look when their
+  mask bit is set and draw a dark lens colour when it is clear. Quick Race,
+  Grand Prix, Career and live Multiplayer pass the mask from the current race
+  snapshot's phase, so the lamps are dark before the sequence, gain one lamp
+  per red light and go dark at lights out and after the race. Time Trial and
+  Qualifying have no race phase and pass 0; the showroom has no gantry and
+  passes 0. Gallery scenes pass `0b1_1111` (all five lit) so the committed
+  gallery PNG files stay byte-identical. Covered by unit tests (mask for every
+  phase, lamp slots in all five shipped circuits' scenery, shader source);
+  the fake-Kitty PTY tests cannot read GPU pixels, and no real-terminal pixel
+  check of the lamp transition is recorded.
 - **Grandstand clearance**: every grandstand footprint is checked against the
   road ribbon by `validate_scenery` before a pack loads, using one shared
   footprint definition in `engine::track` (`GRANDSTAND_*` constants and

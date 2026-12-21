@@ -20,7 +20,7 @@ use engine::profile::{ResolutionTier, Settings};
 use engine::qualifying::{
     QualifyingPhase, QualifyingResult, QualifyingSession, QualifyingSnapshot,
 };
-use engine::race::{RaceConfig, RaceSession, RaceSnapshot};
+use engine::race::{RaceConfig, RacePhase, RaceSession, RaceSnapshot};
 use engine::session::{
     PitPhase, Session, SessionConfig, SessionSnapshot, interpolate_ghost_pose, interpolate_pose,
 };
@@ -41,6 +41,7 @@ use crate::render::car::{
     team_palette,
 };
 use crate::render::math::{Mat4, Vec3};
+use crate::render::mesh::START_LAMP_COUNT;
 use crate::render::scenery::{
     bank_rise, build_racing_line, build_scenery, car_ground_pose, elevation_at,
 };
@@ -759,8 +760,18 @@ fn run_loop(
                 car_mesh,
             );
         }
+        let start_lamps_lit = current_race
+            .as_ref()
+            .map_or(0, |race| start_lamps_mask(race.phase));
         let params = frame_params(
-            &camera, &instances, car_count, focus, scene_time, weather, None,
+            &camera,
+            &instances,
+            car_count,
+            focus,
+            scene_time,
+            weather,
+            None,
+            start_lamps_lit,
         );
         renderer.submit(0, &params)?;
         renderer.readback(0, &mut pixels)?;
@@ -1211,6 +1222,11 @@ fn run_loop(
         // Submit this frame into the free staging slot, then present the
         // previous one: GPU readback overlaps the encode and terminal handoff.
         let slot = pending.as_ref().map_or(0, |item| 1 - item.slot);
+        // Race and live modes read the phase of the same race snapshot drawn
+        // this frame; Time Trial and Qualifying have no race phase (lamps off).
+        let start_lamps_lit = current_race
+            .as_ref()
+            .map_or(0, |race| start_lamps_mask(race.phase));
         let params = frame_params(
             &camera,
             &instances,
@@ -1219,6 +1235,7 @@ fn run_loop(
             scene_time,
             weather,
             pit_highlight(track, &current, scene_time),
+            start_lamps_lit,
         );
         renderer.submit(slot, &params)?;
         let current_dims = renderer.size();
@@ -1360,9 +1377,20 @@ pub(crate) fn ease_flaps(current: f32, target: f32, dt: f32) -> f32 {
     current + (target - current) * (dt * 7.0).clamp(0.0, 1.0)
 }
 
+/// Five-bit start-gantry lamp mask for a race phase: bit `i` lights lamp slot
+/// `SLOT_START_LAMP_BASE + i`. The lamps are dark before the sequence, one
+/// more lights per red light, and all go dark at lights out and after the
+/// finish.
+pub(crate) fn start_lamps_mask(phase: RacePhase) -> u8 {
+    match phase {
+        RacePhase::PreStart | RacePhase::Racing | RacePhase::Finished => 0,
+        RacePhase::Lights { lit } => (1u8 << lit.min(START_LAMP_COUNT)) - 1,
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "one frame needs the camera, car instances, car count, shadow focus, look and time"
+    reason = "one frame needs the camera, instances, car count, shadow focus, look, time, pit highlight and lamp mask"
 )]
 fn frame_params<'a>(
     camera: &'a CameraPose,
@@ -1372,6 +1400,7 @@ fn frame_params<'a>(
     time: f32,
     weather: WeatherPreset,
     pit_highlight: Option<PitHighlight>,
+    start_lamps_lit: u8,
 ) -> FrameParams<'a> {
     let look = weather_look(weather);
     FrameParams {
@@ -1387,6 +1416,7 @@ fn frame_params<'a>(
         sun_intensity: look.sun_intensity,
         time,
         pit_highlight,
+        start_lamps_lit,
     }
 }
 
@@ -1889,6 +1919,56 @@ mod tests {
             "released highlight should be green: {:?}",
             green.colour
         );
+    }
+
+    #[test]
+    fn start_lamps_mask_lights_one_more_lamp_per_red_light_and_clears_after_lights_out() {
+        use super::start_lamps_mask;
+        use engine::race::RacePhase;
+        assert_eq!(start_lamps_mask(RacePhase::PreStart), 0);
+        let expected = [
+            (1u8, 0b0_0001u8),
+            (2, 0b0_0011),
+            (3, 0b0_0111),
+            (4, 0b0_1111),
+            (5, 0b1_1111),
+        ];
+        for (lit, mask) in expected {
+            assert_eq!(
+                start_lamps_mask(RacePhase::Lights { lit }),
+                mask,
+                "Lights {{ lit: {lit} }}"
+            );
+        }
+        assert_eq!(start_lamps_mask(RacePhase::Lights { lit: 0 }), 0);
+        assert_eq!(
+            start_lamps_mask(RacePhase::Lights { lit: 6 }),
+            0b1_1111,
+            "more than five lights clamps to the five lamps"
+        );
+        assert_eq!(start_lamps_mask(RacePhase::Lights { lit: 255 }), 0b1_1111);
+        assert_eq!(start_lamps_mask(RacePhase::Racing), 0);
+        assert_eq!(start_lamps_mask(RacePhase::Finished), 0);
+    }
+
+    #[test]
+    fn frame_params_forwards_the_start_lamp_mask() {
+        use super::frame_params;
+        use crate::render::camera::CameraPose;
+        use crate::render::math::Vec3;
+        use engine::car::WeatherPreset;
+        let camera = CameraPose::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.5, 1.5);
+        let params = frame_params(
+            &camera,
+            &[],
+            0,
+            Vec3::ZERO,
+            0.0,
+            WeatherPreset::Dry,
+            None,
+            0b0_0101,
+        );
+        assert_eq!(params.start_lamps_lit, 0b0_0101);
     }
 
     #[test]

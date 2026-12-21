@@ -16,7 +16,7 @@ use engine::track::{
 
 use super::car::WHEEL_POSITIONS;
 use super::math::{Mat4, Vec3};
-use super::mesh::{LoftRing, Mesh, SLOT_STATIC};
+use super::mesh::{LoftRing, Mesh, SLOT_START_LAMP_BASE, SLOT_STATIC, START_LAMP_COUNT};
 
 /// Static scenery vertices use slot 0 (vertex colour).
 const S: f32 = SLOT_STATIC;
@@ -1351,12 +1351,15 @@ fn push_start_gantry(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
         S,
     );
     // Five red start lamps hanging under the truss, evenly spaced across.
+    // Each lamp's lenses use their own shader slot (11..=15) so the 3D view
+    // lights them from the race phase; the housing stays static slot 0.
     let housing = rgb(0.16, 0.17, 0.19);
-    for i in 0..5 {
-        let t = (i as f32 - 2.0) * 0.42;
+    for i in 0..START_LAMP_COUNT {
+        let t = (f32::from(i) - 2.0) * 0.42;
         let lamp_center = center + left * t + Vec3::new(0.0, 5.65, 0.0) - forward * 0.12;
         mesh.push_box(lamp_center, Vec3::new(0.24, 0.34, 0.12), housing, S);
         // Two lens faces (toward approaching cars and behind) in bright red.
+        let lens_slot = SLOT_START_LAMP_BASE + f32::from(i);
         for dir in [-1.0f32, 1.0] {
             let face = lamp_center + forward * (dir * 0.125);
             let n = forward * dir;
@@ -1370,7 +1373,7 @@ fn push_start_gantry(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
                 face - u + v,
                 n,
                 red,
-                S,
+                lens_slot,
             );
         }
     }
@@ -2254,6 +2257,43 @@ mod tests {
     #[test]
     fn monza_scenery_builds_within_the_triangle_budget() {
         assert_scene_builds_within_budget(&monza());
+    }
+
+    #[test]
+    fn start_gantry_lamps_use_their_own_slots_and_keep_the_housing_static() {
+        use crate::render::mesh::{SLOT_START_LAMP_BASE, SLOT_STATIC, START_LAMP_COUNT};
+        const LAMPS: usize = START_LAMP_COUNT as usize;
+        assert_eq!((SLOT_START_LAMP_BASE, START_LAMP_COUNT), (11.0, 5));
+        let first = SLOT_START_LAMP_BASE;
+        let last = first + (START_LAMP_COUNT - 1) as f32;
+        for circuit in ["monza", "suzuka", "buddh", "cota", "monaco"] {
+            let mesh = build_scenery(&shipped(circuit));
+            let mut lens_vertices = [0usize; LAMPS];
+            let mut static_vertices = 0usize;
+            for vertex in &mesh.vertices {
+                if vertex.slot == SLOT_STATIC {
+                    static_vertices += 1;
+                    continue;
+                }
+                assert!(
+                    (first..=last).contains(&vertex.slot),
+                    "{circuit}: only start lamp lenses may leave the static slot, got {}",
+                    vertex.slot
+                );
+                let index = (vertex.slot - first).round() as usize;
+                lens_vertices[index] += 1;
+                assert_eq!(
+                    vertex.colour,
+                    [1.0, 0.07, 0.04],
+                    "{circuit}: lamp lenses keep their bright red vertex colour"
+                );
+            }
+            assert!(static_vertices > 0, "{circuit}: static scenery missing");
+            assert_eq!(
+                lens_vertices, [8; LAMPS],
+                "{circuit}: each lamp should have two quad lens faces in its own slot"
+            );
+        }
     }
 
     #[test]

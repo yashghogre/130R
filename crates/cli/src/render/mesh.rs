@@ -18,6 +18,11 @@ pub const SLOT_WHITE: f32 = 7.0;
 pub const SLOT_TYRE: f32 = 8.0;
 pub const SLOT_METAL: f32 = 9.0;
 pub const SLOT_RED_LIGHT: f32 = 10.0;
+/// First of the five start-gantry lamp lens slots (11..=15). Bit `i` of the
+/// per-frame lamp mask lights slot `SLOT_START_LAMP_BASE + i` in the shader.
+pub const SLOT_START_LAMP_BASE: f32 = 11.0;
+/// Number of lamps on the start gantry and bits in the lamp mask.
+pub const START_LAMP_COUNT: u8 = 5;
 
 /// One GPU vertex: 10 floats, 40 bytes.
 #[repr(C)]

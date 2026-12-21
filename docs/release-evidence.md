@@ -451,9 +451,9 @@ Still pending or not verified for multiplayer:
 
 No final-build human playtest session has been recorded yet; that sign-off is
 **pending the user**. The notes below are the author-reported issues from
-earlier release-build playtests and independent verifiers (from tickets 26–32
-and 39, as shipped), with their fixes. They are not quotes and not a substitute
-for the final playtest.
+earlier release-build playtests and independent verifiers (from tickets 26–32,
+39 and 41, as shipped), with their fixes. They are not quotes and not a
+substitute for the final playtest.
 
 | Area | Reported issue | Fix shipped |
 | --- | --- | --- |
@@ -465,6 +465,7 @@ for the final playtest.
 | Results screens (ticket 31) | Race and Qualifying results were plain full-screen text, unlike the new Paddock menus. | Paddock-styled results and classification screens with the red player highlight, team swatches, 20-car table plus summary card (`RACE SUMMARY` / `QUALIFYING SUMMARY`), wide and 80×24 narrow layouts, 24-bit and 256-colour modes, no Kitty graphics on results. |
 | Buddh Turn 3 grandstand (ticket 32) | The Buddh Turn 3 grandstand was drawn on top of the track. | `t3_grandstand` moved to the outside of Turn 3 (20.13 m clear, roof included); `t8_grandstand` moved from −28 m to −24 m (9.20 m from T13); validator rule enforces 2.0 m clearance for all 51 grandstands; tightest is Monaco Tabac at 2.27 m. |
 | Multiplayer plan and docs (ticket 39) | Multiplayer was still planned for after v1 in early documents, and the release scope needed finalising once multiplayer moved into v1. | Scope updated to v1 live multiplayer (2–8 humans, no AI cars, iroh Online and Direct modes); ADR 0003 added; multiplayer guide, deferred list and README updated; end-to-end validation recorded. |
+| 3D start lamps (ticket 41) | In the 3D view the five start gantry lamps were static bright red geometry and did not follow the race start. | Lamp lenses moved to shader slots 11–15 and driven per frame by the race phase (dark before the sequence, one more lamp per red light, dark at lights out and after the race; unlit in Time Trial, Qualifying and the showroom); gallery scenes stay all-lit so all 54 PNG files remain byte-identical. Covered by unit tests and the gallery byte comparison; the lit-to-unlit look was not checked in a real terminal. |
 
 Still pending: a **final-build human playtest** (driving feel with real keys on
 Ghostty/kitty, sound by ear, menu readability on the player's own terminal,
