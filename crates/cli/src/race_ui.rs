@@ -729,21 +729,25 @@ pub(crate) fn run_live_host(
 /// `Started`) through Textmode or the 3D view to the authoritative results
 /// screen.
 pub(crate) fn run_live_client(
-    client: ClientSession,
+    mut client: ClientSession,
     epoch: Instant,
     paths: Box<dyn PathReporter>,
     bindings: &Bindings,
     settings: &Settings,
 ) -> Result<LiveExit, String> {
-    let lobby = client.lobby().ok_or("the client has no lobby state")?;
-    let setup = lobby.config;
-    let seat_index = usize::from(client.seat().ok_or("the client has no seat")?);
-    let seat = lobby
-        .players
-        .get(seat_index)
-        .cloned()
-        .ok_or("the client seat is missing from the lobby")?;
+    let (setup, seat) = {
+        let lobby = client.lobby().ok_or("the client has no lobby state")?;
+        let seat_index = usize::from(client.seat().ok_or("the client has no seat")?);
+        let seat = lobby
+            .players
+            .get(seat_index)
+            .cloned()
+            .ok_or("the client seat is missing from the lobby")?;
+        (lobby.config, seat)
+    };
     let track = load_track(setup.circuit)?;
+    // Own-car prediction uses the same local circuit pack the renderer draws.
+    client.enable_prediction(track.clone());
     let viewer = LiveViewer::new(&track, &seat.name, seat.team, seat.preset, setup.weather);
     let mut source = RaceSource::client(client, paths);
     let exit = run_live(&track, &mut source, &viewer, epoch, bindings, settings)?;

@@ -785,6 +785,47 @@ pub fn steering_lock_angle(car: &Car, params: &InputParams) -> f64 {
         .min(grip_angle * params.lock_grip_multiple)
 }
 
+/// Mutable keyboard-layer state exported in a prediction checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DriverInputCheckpoint {
+    /// Ramped steering input in [-1, 1], positive left.
+    pub steer: f64,
+    /// Ramped throttle pedal in [0, 1].
+    pub throttle: f64,
+    /// Ramped brake pedal in [0, 1].
+    pub brake: f64,
+    /// Front-wheel steering angle produced this tick, radians.
+    pub steer_angle: f64,
+}
+
+impl DriverInput {
+    /// Exports every mutable field for an exact prediction checkpoint.
+    pub(crate) fn export_checkpoint(&self) -> DriverInputCheckpoint {
+        let DriverInput {
+            steer,
+            throttle,
+            brake,
+            steer_angle,
+        } = self;
+        DriverInputCheckpoint {
+            steer: *steer,
+            throttle: *throttle,
+            brake: *brake,
+            steer_angle: *steer_angle,
+        }
+    }
+
+    /// Replaces every mutable field from a prediction checkpoint.
+    pub(crate) fn apply_checkpoint(&mut self, checkpoint: &DriverInputCheckpoint) {
+        *self = Self {
+            steer: checkpoint.steer,
+            throttle: checkpoint.throttle,
+            brake: checkpoint.brake,
+            steer_angle: checkpoint.steer_angle,
+        };
+    }
+}
+
 /// Stateful keyboard layer. One instance per car.
 #[derive(Debug, Clone)]
 pub struct DriverInput {

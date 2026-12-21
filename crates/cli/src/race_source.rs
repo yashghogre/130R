@@ -218,6 +218,16 @@ impl RaceSource {
         }
     }
 
+    /// Own-car prediction counters for a remote client source, or `None` for
+    /// local/host sources and clients without prediction enabled.
+    #[cfg(test)]
+    pub(crate) fn prediction_stats(&self) -> Option<net::PredictionStats> {
+        match &self.backend {
+            Backend::Client(client) => client.client.prediction_stats(),
+            Backend::Local(_) | Backend::Host(_) => None,
+        }
+    }
+
     /// Leaves a live session: the host sends `Bye { HostLeft }` and closes
     /// every connection; the client withdraws (its seat becomes DNF on the
     /// host). Local sources ignore it.
@@ -580,5 +590,351 @@ mod tests {
         assert!(!final_snapshot.cars[0].dnf, "the host car keeps racing");
         assert_eq!(final_snapshot.order.first(), Some(&0));
         assert_eq!(final_snapshot.order.get(1), Some(&1));
+    }
+}
+
+#[cfg(test)]
+mod tests_support {
+    use std::time::Duration;
+
+    use engine::car::{Compound, WeatherPreset};
+    use engine::input::{ActionState, Preset};
+    use engine::log::TrackId;
+    use engine::race::RaceDistance;
+    use engine::track::TrackGeometry;
+    use net::{
+        ClientConfig, ClientPhase, ClientSession, HostConfig, HostSession, InMemoryNetwork,
+        LobbyConfig, NetworkProfile,
+    };
+
+    use crate::multiplayer::{LinkPath, PathReporter};
+    use crate::session_ui::load_track;
+
+    pub(super) struct NoPaths;
+
+    impl PathReporter for NoPaths {
+        fn path_for(&self, _seat: Option<u8>) -> Option<LinkPath> {
+            None
+        }
+    }
+
+    pub(super) fn load_monza() -> TrackGeometry {
+        load_track(TrackId::Monza).expect("Monza pack loads")
+    }
+
+    pub(super) fn throttle() -> ActionState {
+        ActionState::default().with(ActionState::THROTTLE, true)
+    }
+
+    /// Host/client pair on the in-memory network, joined and (when `start`)
+    /// started on the final lap with both cars rolling 8 m apart.
+    pub(super) fn joined_pair(start: bool) -> (HostSession, ClientSession, Duration) {
+        let track = load_monza();
+        let network = InMemoryNetwork::new();
+        let (host_transport, ticket) = network.host(130);
+        let setup = LobbyConfig {
+            circuit: TrackId::Monza,
+            distance: RaceDistance::Short,
+            weather: WeatherPreset::Dry,
+        };
+        let mut host_config = HostConfig::new(track, setup, "Host", 130);
+        host_config.preset = Preset::Beginner;
+        host_config.start_lead_ticks = 32;
+        let mut host =
+            HostSession::new(Box::new(host_transport), host_config).expect("host session builds");
+        let mut client_config = ClientConfig::new(ticket, "Guest");
+        client_config.preset = Preset::Beginner;
+        client_config.team = 4;
+        client_config.compound = Compound::Medium;
+        let client_transport = network.client(NetworkProfile::clean(), 200);
+        let mut client = ClientSession::new(Box::new(client_transport), client_config)
+            .expect("client session builds");
+        let mut now = Duration::ZERO;
+        for _ in 0..200 {
+            let _ = host.poll(now, ActionState::default);
+            let _ = client.poll(now, ActionState::default);
+            if client.phase() == ClientPhase::Lobby && host.lobby().players.len() == 2 {
+                client.set_ready(now, true).expect("client readies");
+                for _ in 0..10 {
+                    now += Duration::from_millis(10);
+                    let _ = host.poll(now, ActionState::default);
+                    let _ = client.poll(now, ActionState::default);
+                    if host.can_start() {
+                        break;
+                    }
+                }
+                break;
+            }
+            now += Duration::from_millis(10);
+        }
+        assert!(host.can_start(), "the host may start the live race");
+        if start {
+            host.start_race(now).expect("host starts the live race");
+            #[cfg(debug_assertions)]
+            if let Some(race) = host.debug_race_mut() {
+                race.start_on_final_lap();
+                race.skip_start_sequence();
+                let line = race.track().length_m() - 20.0;
+                race.place_human(0, line, 0.0, 0.0, 30.0, 4);
+                race.place_human(1, line - 8.0, 0.0, 0.0, 30.0, 4);
+            }
+            for _ in 0..4 {
+                now += Duration::from_millis(4);
+                let _ = host.poll(now, throttle);
+                let _ = client.poll(now, throttle);
+            }
+        }
+        (host, client, now)
+    }
+}
+
+#[cfg(test)]
+mod prediction_tests {
+    use std::time::{Duration, Instant};
+
+    use engine::car::{Compound, WeatherPreset};
+    use engine::input::{ActionState, Preset};
+    use engine::log::TrackId;
+    use engine::race::RaceDistance;
+    use net::{
+        ClientConfig, ClientPhase, ClientSession, HostConfig, HostSession, InMemoryNetwork,
+        LobbyConfig, NetworkProfile,
+    };
+
+    use super::tests_support::*;
+    use super::*;
+
+    fn run_client_frames(
+        predicted: bool,
+        frames: usize,
+        measure_cpu: bool,
+    ) -> (Vec<(f64, f64, bool)>, f64, Option<net::PredictionStats>) {
+        let frame_dt = Duration::from_millis(16);
+        let (mut host, mut client, mut now) = joined_pair(true);
+        if predicted {
+            client.enable_prediction(load_monza());
+        }
+        let mut source = RaceSource::client(client, Box::new(NoPaths));
+        let mut samples = Vec::new();
+        let mut cpu = Duration::ZERO;
+        let mut ran = 0usize;
+        let mut last_stats = None;
+        let mut saw_own_pose_match = true;
+        for _ in 0..frames {
+            now += frame_dt;
+            let _ = host.poll(now, throttle);
+            let mut sampler = || throttle();
+            let start = Instant::now();
+            source.step(now, 0, &mut sampler);
+            let frame = source.frame(now, false).map(|frame| {
+                (
+                    frame.current.player.speed_kmh,
+                    frame.current.player_car().expect("own car").speed_kmh,
+                )
+            });
+            if measure_cpu {
+                cpu += start.elapsed();
+            }
+            ran += 1;
+            if let Some((player_speed, car_speed)) = frame {
+                if (player_speed - car_speed).abs() > 1e-9 {
+                    saw_own_pose_match = false;
+                }
+                let active = source.prediction_stats().is_some_and(|stats| stats.active);
+                samples.push((player_speed, car_speed, active));
+            }
+            if let Some(stats) = source.prediction_stats() {
+                last_stats = Some(stats);
+            }
+            if source.is_finished() {
+                break;
+            }
+        }
+        assert!(saw_own_pose_match, "own race-car pose follows the HUD");
+        let avg_us = if measure_cpu && ran > 0 {
+            cpu.as_secs_f64() * 1e6 / ran as f64
+        } else {
+            0.0
+        };
+        (samples, avg_us, last_stats)
+    }
+
+    #[test]
+    fn client_source_overlays_predicted_own_car_and_hud_then_cleans_up_on_leave() {
+        let (baseline, _, _) = run_client_frames(false, 80, false);
+        let (predicted, _, _) = run_client_frames(true, 80, false);
+        assert!(
+            predicted.iter().any(|sample| sample.2),
+            "prediction becomes active in the client RaceSource"
+        );
+        let mut saw_ahead = false;
+        for ((pred_speed, _, _), (base_speed, _, _)) in predicted.iter().zip(baseline.iter()) {
+            if *pred_speed > *base_speed + 0.05 {
+                saw_ahead = true;
+            }
+        }
+        assert!(
+            saw_ahead,
+            "predicted own car outruns the 100 ms-delayed host snapshot overlay"
+        );
+        assert!(
+            baseline.iter().all(|sample| !sample.2),
+            "baseline has no prediction"
+        );
+
+        // Leave cleans prediction state.
+        let (mut host, mut client, mut now) = joined_pair(true);
+        client.enable_prediction(load_monza());
+        let mut source = RaceSource::client(client, Box::new(NoPaths));
+        let frame_dt = Duration::from_millis(16);
+        for _ in 0..12 {
+            now += frame_dt;
+            let _ = host.poll(now, throttle);
+            let mut sampler = || throttle();
+            source.step(now, 0, &mut sampler);
+        }
+        assert!(source.prediction_stats().is_some());
+        source.leave(now);
+        assert_eq!(source.prediction_stats(), None);
+    }
+
+    #[test]
+    fn predicted_client_source_host_lost_clears_prediction_state() {
+        let (mut host, mut client, mut now) = joined_pair(true);
+        client.enable_prediction(load_monza());
+        let mut source = RaceSource::client(client, Box::new(NoPaths));
+        let frame_dt = Duration::from_millis(16);
+        for _ in 0..12 {
+            now += frame_dt;
+            let _ = host.poll(now, throttle);
+            let mut sampler = || throttle();
+            source.step(now, 0, &mut sampler);
+        }
+        assert!(
+            source.prediction_stats().is_some_and(|stats| stats.active),
+            "prediction active before the host goes silent"
+        );
+        for _ in 0..260 {
+            now += frame_dt;
+            let mut sampler = || throttle();
+            source.step(now, 0, &mut sampler);
+            if source.disconnect().is_some() {
+                break;
+            }
+        }
+        assert_eq!(source.disconnect(), Some(LiveDisconnect::HostLost));
+        assert_eq!(source.prediction_stats(), None);
+    }
+
+    fn normal_pair(predicted: bool) -> (HostSession, ClientSession, Duration) {
+        let track = load_monza();
+        let network = InMemoryNetwork::new();
+        let (host_transport, ticket) = network.host(130);
+        let setup = LobbyConfig {
+            circuit: TrackId::Monza,
+            distance: RaceDistance::Short,
+            weather: WeatherPreset::Dry,
+        };
+        let mut host_config = HostConfig::new(track, setup, "Host", 130);
+        host_config.preset = Preset::Beginner;
+        host_config.start_lead_ticks = 32;
+        let mut host =
+            HostSession::new(Box::new(host_transport), host_config).expect("host builds");
+        let mut client_config = ClientConfig::new(ticket, "Guest");
+        client_config.preset = Preset::Beginner;
+        client_config.team = 4;
+        client_config.compound = Compound::Medium;
+        let transport = network.client(NetworkProfile::clean(), 200);
+        let mut client =
+            ClientSession::new(Box::new(transport), client_config).expect("client builds");
+        let mut now = Duration::ZERO;
+        for _ in 0..200 {
+            let _ = host.poll(now, ActionState::default);
+            let _ = client.poll(now, ActionState::default);
+            if client.phase() == ClientPhase::Lobby && host.lobby().players.len() == 2 {
+                client.set_ready(now, true).expect("client readies");
+                for _ in 0..10 {
+                    now += Duration::from_millis(10);
+                    let _ = host.poll(now, ActionState::default);
+                    let _ = client.poll(now, ActionState::default);
+                    if host.can_start() {
+                        break;
+                    }
+                }
+                break;
+            }
+            now += Duration::from_millis(10);
+        }
+        assert!(host.can_start());
+        host.start_race(now).expect("host starts");
+        if predicted {
+            client.enable_prediction(load_monza());
+        }
+        (host, client, now)
+    }
+
+    fn run_normal(predicted: bool, frames: usize) -> (usize, f64, u64) {
+        let frame_dt = Duration::from_millis(16);
+        let (mut host, client, mut now) = normal_pair(predicted);
+        let mut source = RaceSource::client(client, Box::new(NoPaths));
+        let mut active_at = None;
+        let mut cpu = Duration::ZERO;
+        let mut measured = 0usize;
+        let mut simulated = 0u64;
+        let measure_frames = 250usize;
+        for frame in 0..frames {
+            now += frame_dt;
+            let _ = host.poll(now, throttle);
+            let mut sampler = || throttle();
+            let start = Instant::now();
+            source.step(now, 0, &mut sampler);
+            let _ = source.frame(now, false);
+            let elapsed = start.elapsed();
+            let now_active = source.prediction_stats().is_some_and(|stats| stats.active);
+            if predicted && active_at.is_none() && now_active {
+                active_at = Some(frame);
+            }
+            if let Some(active_frame) = active_at {
+                if frame > active_frame && frame <= active_frame + measure_frames {
+                    cpu += elapsed;
+                    measured += 1;
+                    simulated = source
+                        .prediction_stats()
+                        .map_or(simulated, |stats| stats.simulated_ticks);
+                }
+            } else if !predicted && frame + measure_frames >= frames {
+                cpu += elapsed;
+                measured += 1;
+            }
+            if source.is_finished() {
+                break;
+            }
+        }
+        let avg = if measured > 0 {
+            cpu.as_secs_f64() * 1e6 / measured as f64
+        } else {
+            0.0
+        };
+        (active_at.unwrap_or(usize::MAX), avg, simulated)
+    }
+
+    #[test]
+    fn client_source_prediction_fits_the_frame_budget_measured() {
+        // No debug hooks: start a real race (pre-start, lights, then driving).
+        let probe_frames = 1500usize;
+        let (active_at, pred_us, simulated) = run_normal(true, probe_frames);
+        assert!(
+            active_at < probe_frames,
+            "prediction became active at frame {active_at}"
+        );
+        let (_, base_us, _) = run_normal(false, active_at + 260);
+        let predicted_frames = simulated; // keep the measured tick counter visible
+        println!(
+            "RaceSource client poll+frame CPU: host snapshots {base_us:.1} us/frame, with prediction {pred_us:.1} us/frame over 250 frames after activation at frame {active_at} ({predicted_frames} simulated predicted Session ticks total)"
+        );
+        assert!(
+            pred_us < 8_000.0,
+            "predicted client frame source stays inside the 16 ms 60 fps budget: {pred_us:.1} us"
+        );
     }
 }

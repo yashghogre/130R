@@ -8,18 +8,21 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
-use engine::car::Compound;
+use engine::car::{Compound, HIGH_WEAR_THRESHOLD};
 use engine::input::{ActionState, Preset, SteeringCalibration};
 use engine::race::RaceSnapshot;
+use engine::session::{SessionSnapshot, interpolate_pose};
+use engine::track::TrackGeometry;
 
 use crate::PathInfo;
 use crate::buffer::{SnapshotBuffer, SnapshotFrame};
 use crate::codec::{
-    Bye, ByeReason, Hello, InputFrame, Lobby, LobbyConfig, MAX_INPUT_FRAME_TICKS, MAX_TICKET_BYTES,
-    Message, PROTOCOL_VERSION, Ping, PlayerChoice, Pong, ProtocolError, RejectReason, Snapshot,
-    Welcome, decode_message, encode_message, hold_repeat, validate_app_version, validate_choice,
-    validate_player_name,
+    Bye, ByeReason, Checkpoint, Hello, InputFrame, Lobby, LobbyConfig, MAX_INPUT_FRAME_TICKS,
+    MAX_TICKET_BYTES, Message, PROTOCOL_VERSION, Ping, PlayerChoice, Pong, ProtocolError,
+    RejectReason, Snapshot, Welcome, decode_message, encode_message, hold_repeat,
+    validate_app_version, validate_choice, validate_player_name,
 };
+use crate::prediction::{Prediction, PredictionStats};
 use crate::transport::{ConnId, NetTransport, TransportEvent};
 
 /// Default extra input lead beyond RTT/2 + one batch, in 500 Hz ticks (8 ms).
@@ -111,11 +114,23 @@ impl ClientConfig {
 
 struct StartState {
     start_tick: u64,
+    seed: u64,
+    config: LobbyConfig,
 }
 
 struct ClockSync {
     best_rtt_us: Option<u64>,
     offset_us: Option<i64>,
+}
+
+/// Input lead in ticks: ceil(RTT/2) + one sampling batch + margin, capped.
+/// Shared by the client clock sync and the host's automatic self-delay.
+pub(crate) fn input_lead_ticks(rtt_us: Option<u64>, period_ticks: u64, margin_ticks: u64) -> u64 {
+    let one_way = match rtt_us {
+        Some(rtt_us) => rtt_us.div_ceil(4000),
+        None => DEFAULT_ASSUMED_RTT_TICKS / 2,
+    };
+    (one_way + period_ticks + margin_ticks).min(MAX_INPUT_LEAD_TICKS)
 }
 
 impl ClockSync {
@@ -184,11 +199,7 @@ impl ClockSync {
 
     /// Input lead in ticks: ceil(RTT/2) + one sampling batch + margin, capped.
     fn lead_ticks(&self, period_ticks: u64, margin_ticks: u64) -> u64 {
-        let one_way = match self.best_rtt_us {
-            Some(rtt_us) => rtt_us.div_ceil(4000),
-            None => DEFAULT_ASSUMED_RTT_TICKS / 2,
-        };
-        (one_way + period_ticks + margin_ticks).min(MAX_INPUT_LEAD_TICKS)
+        input_lead_ticks(self.best_rtt_us, period_ticks, margin_ticks)
     }
 }
 
@@ -224,6 +235,13 @@ pub struct ClientSession {
     newest_tick: u64,
     ack_input_tick: u64,
     tick_history: BTreeMap<u64, ActionState>,
+    prediction: Prediction,
+    /// First snapshot tick whose host race phase was Racing; checkpoints at or
+    /// after this tick may rebase the predicted session.
+    racing_from_tick: Option<u64>,
+    /// Host pair with the predicted own car and HUD overlaid for rendering.
+    overlay_prev: Option<RaceSnapshot>,
+    overlay_current: Option<RaceSnapshot>,
     pending_events: VecDeque<ClientEvent>,
     link_events: Vec<TransportEvent>,
 }
@@ -293,9 +311,73 @@ impl ClientSession {
             newest_tick: 0,
             ack_input_tick: 0,
             tick_history: BTreeMap::new(),
+            prediction: Prediction::new(),
+            racing_from_tick: None,
+            overlay_prev: None,
+            overlay_current: None,
             pending_events: VecDeque::new(),
             link_events: Vec::new(),
         })
+    }
+
+    /// Turns on own-car prediction on the given local track pack geometry.
+    /// Without this call the client keeps rendering host snapshots as before;
+    /// `cli` calls it for remote live races once it has loaded the lobby
+    /// circuit pack. Safe before or after the race starts.
+    pub fn enable_prediction(&mut self, track: TrackGeometry) {
+        self.prediction.set_track(track);
+        if self.start.is_some() {
+            self.start_prediction();
+        }
+    }
+
+    /// Starts the predicted session from the `Start` message and this seat's
+    /// lobby choices when prediction is enabled.
+    fn start_prediction(&mut self) {
+        if !self.prediction.enabled() {
+            return;
+        }
+        let Some(start) = self.start.as_ref() else {
+            return;
+        };
+        let seed = start.seed;
+        let config = start.config;
+        let Some(seat) = self.seat else {
+            return;
+        };
+        let Some(player) = self
+            .lobby
+            .as_ref()
+            .and_then(|lobby| lobby.players.get(usize::from(seat)))
+        else {
+            return;
+        };
+        let preset = player.preset;
+        let calibration = player.calibration;
+        let compound = player.compound;
+        self.prediction.start(
+            seed,
+            config.weather,
+            config.circuit,
+            preset,
+            calibration,
+            compound,
+        );
+    }
+
+    /// Prediction counters while prediction is enabled on this client, or
+    /// `None` when it was never enabled (or after leave/host-lost cleanup).
+    #[must_use]
+    pub fn prediction_stats(&self) -> Option<PredictionStats> {
+        self.prediction.enabled().then(|| self.prediction.stats())
+    }
+
+    /// Predicted own-car snapshot recorded for host engine race tick `tick`
+    /// while it is still in the bounded recent-tick window (diagnostics and
+    /// tests), or `None` when prediction is inactive or the tick has aged out.
+    #[must_use]
+    pub fn predicted_snapshot_at(&self, tick: u64) -> Option<SessionSnapshot> {
+        self.prediction.snapshot_at_tick(tick)
     }
 
     /// Current lifecycle phase.
@@ -349,8 +431,28 @@ impl ClientSession {
     }
 
     /// Interpolated client view on the render clock `(prev, current, alpha)`.
+    /// With own-car prediction active the returned snapshots carry the
+    /// predicted own car and HUD; every other car, position, gap, flag and
+    /// timing field stays host truth.
     #[must_use]
     pub fn frame(&self, now: Duration) -> Option<SnapshotFrame<'_>> {
+        let render_tick = self.host_render_tick(now)?;
+        let alpha = self.buffer.frame_at(render_tick)?.alpha;
+        if self.prediction.is_active()
+            && let (Some(prev), Some(current)) = (&self.overlay_prev, &self.overlay_current)
+        {
+            return Some(SnapshotFrame {
+                prev,
+                current,
+                alpha,
+            });
+        }
+        self.buffer.frame_at(render_tick)
+    }
+
+    /// Host render-clock tick (estimated host engine tick minus the client
+    /// interpolation delay); `None` before racing starts.
+    fn host_render_tick(&self, now: Duration) -> Option<f64> {
         let epoch = self.epoch?;
         let start = self.start.as_ref()?;
         if !matches!(
@@ -360,15 +462,121 @@ impl ClientSession {
             return None;
         }
         let local_us = u64::try_from(now.saturating_sub(epoch).as_micros()).unwrap_or(u64::MAX);
-        let render_tick = match self.clock.estimated_host_us(local_us) {
+        Some(match self.clock.estimated_host_us(local_us) {
             Some(estimate) => {
                 estimate as f64 / 2000.0
                     - start.start_tick as f64
                     - CLIENT_INTERPOLATION_DELAY_TICKS as f64
             }
             None => f64::INFINITY,
+        })
+    }
+
+    /// Advances own-car prediction and refreshes the predicted overlay of the
+    /// current host snapshot pair. Called once per poll while racing.
+    fn update_prediction(&mut self, now_us: u64, start_tick: u64, estimate_us: i64, lead: u64) {
+        if !self.prediction.enabled() {
+            return;
+        }
+        let engine_tick = estimate_us as f64 / 2000.0 - start_tick as f64;
+        let host_render = engine_tick - CLIENT_INTERPOLATION_DELAY_TICKS as f64;
+        // The pose the viewer saw before prediction became active (the host's
+        // interpolated own car), used to blend or snap the first transition.
+        let host_visible_pose =
+            self.buffer.frame_at(host_render).map(|frame| {
+                frame.current.cars.iter().any(|car| car.is_player).then(|| {
+                    interpolate_pose(&frame.prev.player, &frame.current.player, frame.alpha)
+                })
+            });
+        let host_visible_pose = host_visible_pose.flatten();
+        let rendered = self.prediction.update(
+            engine_tick,
+            lead,
+            self.racing_from_tick,
+            host_visible_pose,
+            now_us,
+        );
+        match rendered {
+            Some(predicted) if self.prediction.is_active() => {
+                self.refresh_overlay(host_render, predicted);
+            }
+            _ => {
+                self.overlay_prev = None;
+                self.overlay_current = None;
+            }
+        }
+    }
+
+    /// Rebuilds the host snapshot pair (only when the bracketing host ticks
+    /// change) and writes the predicted own-car snapshot over both so the
+    /// renderer's own-car pose and HUD read prediction while remote cars keep
+    /// host interpolation.
+    fn refresh_overlay(&mut self, host_render: f64, predicted: SessionSnapshot) {
+        let Some((prev_tick, current_tick)) = self
+            .buffer
+            .frame_at(host_render)
+            .map(|frame| (frame.prev.tick, frame.current.tick))
+        else {
+            self.overlay_prev = None;
+            self.overlay_current = None;
+            return;
         };
-        self.buffer.frame_at(render_tick)
+        let needs_refresh = match (&self.overlay_prev, &self.overlay_current) {
+            (Some(prev), Some(current)) => prev.tick != prev_tick || current.tick != current_tick,
+            _ => true,
+        };
+        if needs_refresh {
+            let Some(frame) = self.buffer.frame_at(host_render) else {
+                self.overlay_prev = None;
+                self.overlay_current = None;
+                return;
+            };
+            self.overlay_prev = Some(frame.prev.clone());
+            self.overlay_current = Some(frame.current.clone());
+        }
+        let Some(host_player) = self.overlay_current.as_ref().map(|race| race.player) else {
+            return;
+        };
+        let mut display = predicted;
+        // Race timing stays host truth; the predicted session's own timing is
+        // identical when no external event intervened, and host truth wins
+        // around penalties, resets and laps.
+        display.elapsed_ms = host_player.elapsed_ms;
+        display.lap = host_player.lap;
+        display.current_lap_ms = host_player.current_lap_ms;
+        display.last_lap_ms = host_player.last_lap_ms;
+        display.best_lap_ms = host_player.best_lap_ms;
+        display.current_sector = host_player.current_sector;
+        display.sector_times = host_player.sector_times;
+        display.last_sector_times = host_player.last_sector_times;
+        display.best_sector_times = host_player.best_sector_times;
+        display.delta_ms = host_player.delta_ms;
+        display.lap_invalid = host_player.lap_invalid;
+        display.last_lap_invalid = host_player.last_lap_invalid;
+        display.resets = host_player.resets;
+        for overlay in [&mut self.overlay_prev, &mut self.overlay_current] {
+            let Some(race) = overlay.as_mut() else {
+                continue;
+            };
+            race.player = display;
+            if let Some(car) = race.cars.iter_mut().find(|car| car.is_player) {
+                car.x = display.x;
+                car.z = display.z;
+                car.yaw = display.yaw;
+                car.s_m = display.s_m;
+                car.d_m = display.d_m;
+                car.speed_kmh = display.speed_kmh;
+                car.steer_angle = display.steer_angle;
+                car.gear = display.gear;
+                car.compound = display.compound;
+                car.tyre_wear = display.tyre_wear;
+                car.aero_mode = display.aero_mode;
+                car.aero_damage = display.aero_damage;
+                car.wheelspin = display.wheelspin;
+                car.front_lock = display.front_lock;
+                car.high_wear = display.tyre_wear >= HIGH_WEAR_THRESHOLD;
+            }
+        }
     }
 
     /// Updates the client's car choice and ready flag in the lobby.
@@ -409,6 +617,7 @@ impl ClientSession {
 
     /// Leaves the lobby or race with `Bye { reason }` and closes the connection.
     pub fn leave(&mut self, now: Duration, reason: ByeReason) {
+        self.clear_prediction();
         if let Some(conn) = self.conn.take() {
             if let Ok(bytes) = encode_message(&Message::Bye(Bye { reason })) {
                 let _ = self.transport.send_control(now, conn, &bytes);
@@ -418,6 +627,13 @@ impl ClientSession {
         if self.phase != ClientPhase::Finished && self.phase != ClientPhase::Rejected {
             self.phase = ClientPhase::Closed;
         }
+    }
+
+    fn clear_prediction(&mut self) {
+        self.prediction.clear();
+        self.racing_from_tick = None;
+        self.overlay_prev = None;
+        self.overlay_current = None;
     }
 
     /// Pumps the transport, handles timers, samples inputs at the fixed rate
@@ -488,6 +704,7 @@ impl ClientSession {
                 self.conn = None;
                 match self.phase {
                     ClientPhase::Racing => {
+                        self.clear_prediction();
                         if !self.host_lost_sent {
                             self.host_lost_sent = true;
                             self.pending_events.push_back(ClientEvent::HostLost);
@@ -517,8 +734,12 @@ impl ClientSession {
                 if self.conn != Some(conn) {
                     return;
                 }
-                if let Ok(Message::Snapshot(snapshot)) = decode_message(&bytes) {
-                    self.handle_snapshot(now_us, snapshot);
+                if let Ok(message) = decode_message(&bytes) {
+                    match message {
+                        Message::Snapshot(snapshot) => self.handle_snapshot(now_us, snapshot),
+                        Message::Checkpoint(checkpoint) => self.handle_checkpoint(checkpoint),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -589,6 +810,7 @@ impl ClientSession {
                 }
             }
             Message::Bye(bye) => {
+                self.clear_prediction();
                 self.pending_events.push_back(ClientEvent::Bye(bye.reason));
                 if matches!(
                     self.phase,
@@ -641,9 +863,15 @@ impl ClientSession {
         if let Some(lobby) = self.lobby.as_mut() {
             lobby.config = start.config;
         }
+        self.racing_from_tick = None;
+        self.overlay_prev = None;
+        self.overlay_current = None;
         self.start = Some(StartState {
             start_tick: start.start_tick,
+            seed: start.seed,
+            config: start.config,
         });
+        self.start_prediction();
         self.phase = ClientPhase::Racing;
         self.next_block = 0;
         self.newest_tick = 0;
@@ -679,11 +907,20 @@ impl ClientSession {
         self.buffer
             .insert(over.seq(), over.tick(), now_us, race.clone());
         self.final_snapshot = Some(race.clone());
+        self.clear_prediction();
         if self.phase != ClientPhase::Finished {
             self.phase = ClientPhase::Finished;
             self.pending_events
                 .push_back(ClientEvent::RaceOver(Box::new(race)));
         }
+    }
+
+    fn handle_checkpoint(&mut self, checkpoint: Checkpoint) {
+        if self.phase != ClientPhase::Racing || self.seat != Some(checkpoint.seat) {
+            return;
+        }
+        self.prediction
+            .on_checkpoint(checkpoint.tick, checkpoint.state);
     }
 
     fn handle_snapshot(&mut self, now_us: u64, snapshot: Snapshot) {
@@ -707,6 +944,7 @@ impl ClientSession {
         let seq = snapshot.seq();
         let tick = snapshot.tick();
         let ack = snapshot.ack_input_tick();
+        let racing_phase = race.phase.is_racing();
         if !self.buffer.insert(seq, tick, now_us, race) {
             return;
         }
@@ -715,6 +953,9 @@ impl ClientSession {
             if let Some(start) = self.start.as_ref() {
                 self.clock
                     .anchor_from_snapshot(start.start_tick, tick, now_us);
+            }
+            if racing_phase && self.racing_from_tick.is_none() {
+                self.racing_from_tick = Some(tick);
             }
             if ack > self.ack_input_tick {
                 self.ack_input_tick = ack;
@@ -740,6 +981,7 @@ impl ClientSession {
                 self.host_lost_sent = true;
                 self.pending_events.push_back(ClientEvent::HostLost);
             }
+            self.clear_prediction();
             self.phase = ClientPhase::Lost;
             if let Some(conn) = self.conn.take() {
                 self.transport.close(now, conn, "host lost");
@@ -770,9 +1012,6 @@ impl ClientSession {
                 break;
             }
         }
-        if due == 0 {
-            return;
-        }
         for _ in 0..due {
             let block_start = 1 + self.next_block * period;
             let action = ActionState::from_bits(local_input().bits());
@@ -785,8 +1024,18 @@ impl ClientSession {
                 };
                 self.tick_history.insert(tick, tick_action);
             }
+            if self.prediction.enabled() {
+                self.prediction.record_block(block_start, period, action);
+            }
             self.newest_tick = block_start + period - 1;
             self.next_block += 1;
+        }
+        // Advance the predicted own car even when no new input block is due:
+        // the predicted present moves with the estimated host clock and the
+        // visual correction offset keeps decaying each frame.
+        self.update_prediction(now_us, start_tick, estimate, lead);
+        if due == 0 {
+            return;
         }
         let keep_from = (self.ack_input_tick + 1)
             .max(

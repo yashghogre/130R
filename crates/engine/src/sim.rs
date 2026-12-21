@@ -168,6 +168,36 @@ pub struct DriveSnapshot {
     pub calibration: SteeringCalibration,
 }
 
+/// Mutable [`DriveSim`] state exported in a prediction checkpoint. The fixed
+/// track model and car parameters are rebuilt locally and never sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DriveSimCheckpoint {
+    pub config: SimConfig,
+    pub car: crate::car::CarCheckpoint,
+    pub driver: crate::input::DriverInputCheckpoint,
+    pub tick: u64,
+    pub track_point: TrackPoint,
+    pub prev_s: f64,
+    pub off_track: bool,
+    pub off_track_ticks: u64,
+    pub off_track_recovery_ticks: u64,
+    pub assist_brake: f64,
+    pub laps_completed: u32,
+    pub lap_start_tick: u64,
+    pub last_lap_ms: Option<u64>,
+    pub best_lap_ms: Option<u64>,
+    pub penalty_ms: u64,
+    pub resets: u32,
+    pub lap_invalid: bool,
+    pub last_lap_invalid: bool,
+    pub invalidate_laps: bool,
+    pub reset_penalty_ms: u64,
+    pub aero_requested: bool,
+    pub boost_active: bool,
+    pub limiter_kmh: Option<f64>,
+    pub history_hash: u64,
+}
+
 /// A running drive session: the Spike 2 prototype on the flat test track, or
 /// (with `T = TrackGeometry`) the production physics step on a track pack.
 #[derive(Debug, Clone)]
@@ -263,6 +293,126 @@ impl<T: TrackModel> DriveSim<T> {
 
     pub fn params(&self) -> InputParams {
         InputParams::for_preset(self.config.preset, self.config.calibration)
+    }
+
+    /// Exports every mutable simulation field; exhaustive so a new field
+    /// fails to compile. The track model and fixed car parameters are not
+    /// included.
+    pub(crate) fn export_checkpoint(&self) -> DriveSimCheckpoint {
+        let DriveSim {
+            config,
+            car,
+            track: _,
+            driver,
+            tick,
+            track_point,
+            prev_s,
+            off_track,
+            off_track_ticks,
+            off_track_recovery_ticks,
+            assist_brake,
+            laps_completed,
+            lap_start_tick,
+            last_lap_ms,
+            best_lap_ms,
+            penalty_ms,
+            resets,
+            lap_invalid,
+            last_lap_invalid,
+            invalidate_laps,
+            reset_penalty_ms,
+            aero_requested,
+            boost_active,
+            limiter_kmh,
+            state_hash: _,
+            history_hash,
+        } = self;
+        DriveSimCheckpoint {
+            config: *config,
+            car: car.export_checkpoint(),
+            driver: driver.export_checkpoint(),
+            tick: *tick,
+            track_point: *track_point,
+            prev_s: *prev_s,
+            off_track: *off_track,
+            off_track_ticks: *off_track_ticks,
+            off_track_recovery_ticks: *off_track_recovery_ticks,
+            assist_brake: *assist_brake,
+            laps_completed: *laps_completed,
+            lap_start_tick: *lap_start_tick,
+            last_lap_ms: *last_lap_ms,
+            best_lap_ms: *best_lap_ms,
+            penalty_ms: *penalty_ms,
+            resets: *resets,
+            lap_invalid: *lap_invalid,
+            last_lap_invalid: *last_lap_invalid,
+            invalidate_laps: *invalidate_laps,
+            reset_penalty_ms: *reset_penalty_ms,
+            aero_requested: *aero_requested,
+            boost_active: *boost_active,
+            limiter_kmh: *limiter_kmh,
+            history_hash: *history_hash,
+        }
+    }
+
+    /// Replaces every mutable field from a checkpoint, keeping the local track
+    /// model and car parameters, and recomputes the cached state hash.
+    /// Exhaustive so a new field fails to compile.
+    pub(crate) fn apply_checkpoint(&mut self, checkpoint: &DriveSimCheckpoint) {
+        let DriveSim {
+            config,
+            car,
+            track: _,
+            driver,
+            tick,
+            track_point,
+            prev_s,
+            off_track,
+            off_track_ticks,
+            off_track_recovery_ticks,
+            assist_brake,
+            laps_completed,
+            lap_start_tick,
+            last_lap_ms,
+            best_lap_ms,
+            penalty_ms,
+            resets,
+            lap_invalid,
+            last_lap_invalid,
+            invalidate_laps,
+            reset_penalty_ms,
+            aero_requested,
+            boost_active,
+            limiter_kmh,
+            state_hash: _,
+            history_hash,
+        } = self;
+        *config = checkpoint.config;
+        car.apply_checkpoint(&checkpoint.car);
+        driver.apply_checkpoint(&checkpoint.driver);
+        *tick = checkpoint.tick;
+        *track_point = checkpoint.track_point;
+        *prev_s = checkpoint.prev_s;
+        *off_track = checkpoint.off_track;
+        *off_track_ticks = checkpoint.off_track_ticks;
+        *off_track_recovery_ticks = checkpoint.off_track_recovery_ticks;
+        *assist_brake = checkpoint.assist_brake;
+        *laps_completed = checkpoint.laps_completed;
+        *lap_start_tick = checkpoint.lap_start_tick;
+        *last_lap_ms = checkpoint.last_lap_ms;
+        *best_lap_ms = checkpoint.best_lap_ms;
+        *penalty_ms = checkpoint.penalty_ms;
+        *resets = checkpoint.resets;
+        *lap_invalid = checkpoint.lap_invalid;
+        *last_lap_invalid = checkpoint.last_lap_invalid;
+        *invalidate_laps = checkpoint.invalidate_laps;
+        *reset_penalty_ms = checkpoint.reset_penalty_ms;
+        *aero_requested = checkpoint.aero_requested;
+        *boost_active = checkpoint.boost_active;
+        *limiter_kmh = checkpoint.limiter_kmh;
+        *history_hash = checkpoint.history_hash;
+        let recomputed = self.compute_state_hash();
+        self.state_hash = recomputed;
     }
 
     /// Current lap time in milliseconds, including any reset penalty.

@@ -19,18 +19,19 @@ use std::fmt;
 
 use engine::ai::AiDifficulty;
 use engine::car::{
-    AeroDamage, AeroMode, BRAKE_MIGRATION_MAX, Compound, DIFF_MAX_LEVEL, DiffPhase, EngineMap,
-    WeatherPreset,
+    AeroDamage, AeroMode, BRAKE_MIGRATION_MAX, CarCheckpoint, CarStateCheckpoint, Compound,
+    DIFF_MAX_LEVEL, DiffPhase, EngineMap, WeatherPreset,
 };
-use engine::input::{ActionState, Preset, SteeringCalibration};
+use engine::input::{ActionState, DriverInputCheckpoint, Preset, SteeringCalibration};
 use engine::log::TrackId;
 use engine::mfd::{MfdPage, MfdState};
 use engine::race::{
-    MAX_LIVE_SEATS, MIN_LIVE_SEATS, PenaltyKind, PenaltyNotice, RaceCarSnapshot, RaceDistance,
-    RacePhase, RaceSnapshot,
+    HumanCarState, LaunchCheckpoint, MAX_LIVE_SEATS, MIN_LIVE_SEATS, PenaltyKind, PenaltyNotice,
+    PenaltyState, RaceCarSnapshot, RaceDistance, RacePhase, RaceSnapshot,
 };
 use engine::roster::{TEAM_COUNT, TEAMS};
-use engine::session::{PitPhase, SECTOR_COUNT, SessionSnapshot};
+use engine::session::{PitPhase, SECTOR_COUNT, SessionCheckpoint, SessionSnapshot};
+use engine::sim::DriveSimCheckpoint;
 
 /// Multiplayer protocol version carried as the first field of every message.
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -41,6 +42,9 @@ pub const MAX_CONTROL_BYTES: usize = 1024;
 pub const MAX_INPUT_FRAME_BYTES: usize = 1024;
 /// Largest snapshot or `RaceOver` message, in bytes.
 pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024;
+/// Largest own-car prediction `Checkpoint` message, in bytes (exact f64 state,
+/// measured around 550-650 bytes for two to eight humans).
+pub const MAX_CHECKPOINT_BYTES: usize = 1024;
 /// Largest pasted join ticket accepted by [`crate::JoinInfo::parse`], in bytes.
 pub const MAX_TICKET_BYTES: usize = 4 * 1024;
 
@@ -52,6 +56,10 @@ pub const MAX_APP_VERSION_CHARS: usize = 32;
 pub const MAX_INPUT_FRAME_TICKS: usize = 200;
 /// Largest tick value accepted anywhere on the wire (24 hours at 500 Hz).
 pub const MAX_TICK: u64 = 24 * 60 * 60 * 500;
+/// Largest engine substep count accepted in a checkpoint.
+pub const MAX_CHECKPOINT_SUBSTEPS: u32 = 64;
+/// Largest absolute value accepted for any floating-point checkpoint field.
+const CHECKPOINT_FLOAT_LIMIT: f64 = 1e9;
 /// Largest lap count accepted on the wire.
 pub const MAX_TOTAL_LAPS_LIMIT: u32 = 1000;
 /// Longest single lap or race time accepted on the wire, milliseconds.
@@ -247,6 +255,18 @@ pub struct Bye {
     pub reason: ByeReason,
 }
 
+/// One human car's exact authoritative state at host race `tick`, sent only
+/// to that seat's client for own-car prediction and reconciliation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checkpoint {
+    /// Seat whose car this checkpoint describes (1..=7 for clients).
+    pub seat: u8,
+    /// Host race engine tick at which the state was captured.
+    pub tick: u64,
+    /// Complete exported human car state at `tick`.
+    pub state: HumanCarState,
+}
+
 /// Wire-level message. Snapshot payloads are validated on decode.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -263,6 +283,7 @@ pub enum Message {
     Ping(Ping),
     Pong(Pong),
     Bye(Bye),
+    Checkpoint(Checkpoint),
 }
 
 /// Structure or validation failure while encoding or decoding a message.
@@ -396,6 +417,7 @@ const KIND_RACE_OVER: u8 = 8;
 const KIND_PING: u8 = 9;
 const KIND_PONG: u8 = 10;
 const KIND_BYE: u8 = 11;
+const KIND_CHECKPOINT: u8 = 12;
 
 fn cap_for_kind(kind: u8) -> Option<usize> {
     match kind {
@@ -403,6 +425,7 @@ fn cap_for_kind(kind: u8) -> Option<usize> {
         | KIND_PING | KIND_PONG | KIND_BYE => Some(MAX_CONTROL_BYTES),
         KIND_INPUT_FRAME => Some(MAX_INPUT_FRAME_BYTES),
         KIND_SNAPSHOT | KIND_RACE_OVER => Some(MAX_SNAPSHOT_BYTES),
+        KIND_CHECKPOINT => Some(MAX_CHECKPOINT_BYTES),
         _ => None,
     }
 }
@@ -445,6 +468,10 @@ impl Writer {
 
     fn i8(&mut self, value: i8) {
         self.buf.push(value as u8);
+    }
+
+    fn f64_bits(&mut self, value: f64) {
+        self.buf.extend_from_slice(&value.to_bits().to_le_bytes());
     }
 
     fn varint(&mut self, mut value: u64) {
@@ -569,6 +596,13 @@ impl<'a> Reader<'a> {
 
     fn i8(&mut self) -> Result<i8, ProtocolError> {
         Ok(self.u8()? as i8)
+    }
+
+    fn f64_bits(&mut self) -> Result<f64, ProtocolError> {
+        let bytes = self.take(8)?;
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(bytes);
+        Ok(f64::from_bits(u64::from_le_bytes(raw)))
     }
 
     fn varint(&mut self) -> Result<u64, ProtocolError> {
@@ -2797,6 +2831,738 @@ fn read_snapshot_body(r: &mut Reader<'_>) -> Result<Snapshot, ProtocolError> {
 }
 
 // ---------------------------------------------------------------------------
+// Exact own-car prediction checkpoint codec
+// ---------------------------------------------------------------------------
+
+fn write_checkpoint_f64(w: &mut Writer, value: f64) -> Result<(), ProtocolError> {
+    if !value.is_finite() || value.abs() > CHECKPOINT_FLOAT_LIMIT {
+        return Err(ProtocolError::BadValue("checkpoint float"));
+    }
+    w.f64_bits(value);
+    Ok(())
+}
+
+fn read_checkpoint_f64(r: &mut Reader<'_>) -> Result<f64, ProtocolError> {
+    let value = r.f64_bits()?;
+    if !value.is_finite() || value.abs() > CHECKPOINT_FLOAT_LIMIT {
+        return Err(ProtocolError::BadValue("checkpoint float"));
+    }
+    Ok(value)
+}
+
+fn write_f64x4(w: &mut Writer, values: &[f64; 4]) -> Result<(), ProtocolError> {
+    for &value in values {
+        write_checkpoint_f64(w, value)?;
+    }
+    Ok(())
+}
+
+fn read_f64x4(r: &mut Reader<'_>) -> Result<[f64; 4], ProtocolError> {
+    let mut values = [0.0; 4];
+    for slot in &mut values {
+        *slot = read_checkpoint_f64(r)?;
+    }
+    Ok(values)
+}
+
+fn write_car_state_checkpoint(
+    w: &mut Writer,
+    state: &CarStateCheckpoint,
+) -> Result<(), ProtocolError> {
+    let CarStateCheckpoint {
+        x,
+        y,
+        yaw,
+        u,
+        v,
+        yaw_rate,
+        wheels,
+        gear,
+        shift_timer,
+        reverse_hold,
+        battery_j,
+        battery_extra_j,
+        aero_mode,
+        brake_bias,
+        brake_migration,
+        diff_entry,
+        diff_mid,
+        diff_exit,
+        diff_phase,
+        engine_map,
+        overtake_active,
+        fuel_used_kg,
+        deploy_power_w,
+        harvest_power_w,
+        ax_filt,
+        ay_filt,
+        slip_ratio,
+        slip_angle,
+        wheel_load,
+        tyre_fx,
+        tyre_fy,
+        locked,
+        engine_rpm,
+        drive_power_w,
+        help_throttle,
+        help_brake,
+    } = state;
+    for &value in &[
+        *x,
+        *y,
+        *yaw,
+        *u,
+        *v,
+        *yaw_rate,
+        *shift_timer,
+        *reverse_hold,
+        *battery_j,
+        *battery_extra_j,
+        *brake_bias,
+        *fuel_used_kg,
+        *deploy_power_w,
+        *harvest_power_w,
+        *ax_filt,
+        *ay_filt,
+        *engine_rpm,
+        *drive_power_w,
+        *help_throttle,
+        *help_brake,
+    ] {
+        write_checkpoint_f64(w, value)?;
+    }
+    write_f64x4(w, wheels)?;
+    w.i8(*gear);
+    w.u8(aero_mode_as_u8(*aero_mode));
+    w.u8(*brake_migration);
+    w.u8(*diff_entry);
+    w.u8(*diff_mid);
+    w.u8(*diff_exit);
+    w.u8(diff_phase_as_u8(*diff_phase));
+    w.u8(engine_map_as_u8(*engine_map));
+    w.bool(*overtake_active);
+    write_f64x4(w, slip_ratio)?;
+    write_f64x4(w, slip_angle)?;
+    write_f64x4(w, wheel_load)?;
+    write_f64x4(w, tyre_fx)?;
+    write_f64x4(w, tyre_fy)?;
+    let mut locked_bits = 0u8;
+    for (index, &locked) in locked.iter().enumerate() {
+        if locked {
+            locked_bits |= 1 << index;
+        }
+    }
+    w.u8(locked_bits);
+    Ok(())
+}
+
+fn read_car_state_checkpoint(r: &mut Reader<'_>) -> Result<CarStateCheckpoint, ProtocolError> {
+    // Read in the same order the writer emits; keep values in local names so
+    // the field list is spelled out once at construction.
+    let mut scalars = [0.0f64; 20];
+    for slot in &mut scalars {
+        *slot = read_checkpoint_f64(r)?;
+    }
+    let wheels = read_f64x4(r)?;
+    let gear = r.i8()?;
+    if !(-1..=8).contains(&gear) {
+        return Err(ProtocolError::BadValue("gear"));
+    }
+    let aero_mode = aero_mode_from(r.u8()?)?;
+    let brake_migration = r.u8()?;
+    if brake_migration > BRAKE_MIGRATION_MAX {
+        return Err(ProtocolError::BadValue("brake_migration"));
+    }
+    let diff_entry = r.u8()?;
+    let diff_mid = r.u8()?;
+    let diff_exit = r.u8()?;
+    if diff_entry > DIFF_MAX_LEVEL || diff_mid > DIFF_MAX_LEVEL || diff_exit > DIFF_MAX_LEVEL {
+        return Err(ProtocolError::BadValue("diff"));
+    }
+    let diff_phase = diff_phase_from(r.u8()?)?;
+    let engine_map = engine_map_from(r.u8()?)?;
+    let overtake_active = r.bool()?;
+    let slip_ratio = read_f64x4(r)?;
+    let slip_angle = read_f64x4(r)?;
+    let wheel_load = read_f64x4(r)?;
+    let tyre_fx = read_f64x4(r)?;
+    let tyre_fy = read_f64x4(r)?;
+    let locked_bits = r.u8()?;
+    if locked_bits & !0x0f != 0 {
+        return Err(ProtocolError::BadValue("locked"));
+    }
+    let locked = [
+        locked_bits & 1 != 0,
+        locked_bits & 2 != 0,
+        locked_bits & 4 != 0,
+        locked_bits & 8 != 0,
+    ];
+    Ok(CarStateCheckpoint {
+        x: scalars[0],
+        y: scalars[1],
+        yaw: scalars[2],
+        u: scalars[3],
+        v: scalars[4],
+        yaw_rate: scalars[5],
+        wheels,
+        gear,
+        shift_timer: scalars[6],
+        reverse_hold: scalars[7],
+        battery_j: scalars[8],
+        battery_extra_j: scalars[9],
+        aero_mode,
+        brake_bias: scalars[10],
+        brake_migration,
+        diff_entry,
+        diff_mid,
+        diff_exit,
+        diff_phase,
+        engine_map,
+        overtake_active,
+        fuel_used_kg: scalars[11],
+        deploy_power_w: scalars[12],
+        harvest_power_w: scalars[13],
+        ax_filt: scalars[14],
+        ay_filt: scalars[15],
+        slip_ratio,
+        slip_angle,
+        wheel_load,
+        tyre_fx,
+        tyre_fy,
+        locked,
+        engine_rpm: scalars[16],
+        drive_power_w: scalars[17],
+        help_throttle: scalars[18],
+        help_brake: scalars[19],
+    })
+}
+
+fn write_car_checkpoint(w: &mut Writer, car: &CarCheckpoint) -> Result<(), ProtocolError> {
+    let CarCheckpoint {
+        state,
+        grip_scale,
+        compound,
+        weather,
+        tyre_wear,
+        aero_damage,
+        launch_bog_s,
+        launch_wheelspin_s,
+    } = car;
+    write_car_state_checkpoint(w, state)?;
+    for &value in &[*grip_scale, *tyre_wear, *launch_bog_s, *launch_wheelspin_s] {
+        write_checkpoint_f64(w, value)?;
+    }
+    w.u8(compound.as_u8());
+    w.u8(weather.as_u8());
+    let damage = u8::from(aero_damage.front_wing) | (u8::from(aero_damage.floor) << 1);
+    w.u8(damage);
+    Ok(())
+}
+
+fn read_car_checkpoint(r: &mut Reader<'_>) -> Result<CarCheckpoint, ProtocolError> {
+    let state = read_car_state_checkpoint(r)?;
+    let grip_scale = read_checkpoint_f64(r)?;
+    let tyre_wear = read_checkpoint_f64(r)?;
+    let launch_bog_s = read_checkpoint_f64(r)?;
+    let launch_wheelspin_s = read_checkpoint_f64(r)?;
+    let compound = compound_from(r.u8()?)?;
+    let weather = weather_from(r.u8()?)?;
+    let damage = r.u8()?;
+    if damage & !0x03 != 0 {
+        return Err(ProtocolError::BadValue("aero_damage"));
+    }
+    Ok(CarCheckpoint {
+        state,
+        grip_scale,
+        compound,
+        weather,
+        tyre_wear,
+        aero_damage: AeroDamage {
+            front_wing: damage & 1 != 0,
+            floor: damage & 2 != 0,
+        },
+        launch_bog_s,
+        launch_wheelspin_s,
+    })
+}
+
+fn write_driver_checkpoint(
+    w: &mut Writer,
+    driver: &DriverInputCheckpoint,
+) -> Result<(), ProtocolError> {
+    let DriverInputCheckpoint {
+        steer,
+        throttle,
+        brake,
+        steer_angle,
+    } = driver;
+    for &value in &[*steer, *throttle, *brake, *steer_angle] {
+        write_checkpoint_f64(w, value)?;
+    }
+    Ok(())
+}
+
+fn read_driver_checkpoint(r: &mut Reader<'_>) -> Result<DriverInputCheckpoint, ProtocolError> {
+    let steer = read_checkpoint_f64(r)?;
+    let throttle = read_checkpoint_f64(r)?;
+    let brake = read_checkpoint_f64(r)?;
+    let steer_angle = read_checkpoint_f64(r)?;
+    Ok(DriverInputCheckpoint {
+        steer,
+        throttle,
+        brake,
+        steer_angle,
+    })
+}
+
+fn write_sim_checkpoint(w: &mut Writer, sim: &DriveSimCheckpoint) -> Result<(), ProtocolError> {
+    let DriveSimCheckpoint {
+        config,
+        car,
+        driver,
+        tick,
+        track_point,
+        prev_s,
+        off_track,
+        off_track_ticks,
+        off_track_recovery_ticks,
+        assist_brake,
+        laps_completed,
+        lap_start_tick,
+        last_lap_ms,
+        best_lap_ms,
+        penalty_ms,
+        resets,
+        lap_invalid,
+        last_lap_invalid,
+        invalidate_laps,
+        reset_penalty_ms,
+        aero_requested,
+        boost_active,
+        limiter_kmh,
+        history_hash,
+    } = sim;
+    let engine::sim::SimConfig {
+        preset,
+        calibration,
+        substeps,
+        seed,
+        weather,
+        compound,
+    } = *config;
+    w.u8(preset.as_u8());
+    w.u8(calibration.as_u8());
+    w.varint(u64::from(substeps));
+    w.varint(seed);
+    w.u8(weather.as_u8());
+    w.u8(compound.as_u8());
+    write_car_checkpoint(w, car)?;
+    write_driver_checkpoint(w, driver)?;
+    w.varint(*tick);
+    write_checkpoint_f64(w, track_point.s)?;
+    write_checkpoint_f64(w, track_point.d)?;
+    write_checkpoint_f64(w, *prev_s)?;
+    w.bool(*off_track);
+    w.varint(*off_track_ticks);
+    w.varint(*off_track_recovery_ticks);
+    write_checkpoint_f64(w, *assist_brake)?;
+    w.varint(u64::from(*laps_completed));
+    w.varint(*lap_start_tick);
+    w.opt_u64(*last_lap_ms);
+    w.opt_u64(*best_lap_ms);
+    w.varint(*penalty_ms);
+    w.varint(u64::from(*resets));
+    w.bool(*lap_invalid);
+    w.bool(*last_lap_invalid);
+    w.bool(*invalidate_laps);
+    w.varint(*reset_penalty_ms);
+    w.bool(*aero_requested);
+    w.bool(*boost_active);
+    match *limiter_kmh {
+        None => w.bool(false),
+        Some(limit) => {
+            w.bool(true);
+            write_checkpoint_f64(w, limit)?;
+        }
+    }
+    w.varint(*history_hash);
+    Ok(())
+}
+
+/// Wire codec helper: exhaustively checks `SimConfig` fields on decode.
+fn read_sim_checkpoint(r: &mut Reader<'_>) -> Result<DriveSimCheckpoint, ProtocolError> {
+    let preset = preset_from(r.u8()?)?;
+    let calibration = calibration_from(r.u8()?)?;
+    let substeps = u32::try_from(r.varint()?).map_err(|_| ProtocolError::BadValue("substeps"))?;
+    if !(1..=MAX_CHECKPOINT_SUBSTEPS).contains(&substeps) {
+        return Err(ProtocolError::BadValue("substeps"));
+    }
+    let seed = r.varint()?;
+    let weather = weather_from(r.u8()?)?;
+    let compound = compound_from(r.u8()?)?;
+    let config = engine::sim::SimConfig {
+        preset,
+        calibration,
+        substeps,
+        seed,
+        weather,
+        compound,
+    };
+    let car = read_car_checkpoint(r)?;
+    let driver = read_driver_checkpoint(r)?;
+    let tick = r.varint()?;
+    check_tick(tick, "checkpoint session tick")?;
+    let track_point = engine::track::TrackPoint {
+        s: read_checkpoint_f64(r)?,
+        d: read_checkpoint_f64(r)?,
+    };
+    let prev_s = read_checkpoint_f64(r)?;
+    let off_track = r.bool()?;
+    let off_track_ticks = r.varint()?;
+    let off_track_recovery_ticks = r.varint()?;
+    let assist_brake = read_checkpoint_f64(r)?;
+    let laps_completed =
+        u32::try_from(r.varint()?).map_err(|_| ProtocolError::BadValue("laps_completed"))?;
+    if laps_completed > MAX_TOTAL_LAPS_LIMIT {
+        return Err(ProtocolError::BadValue("laps_completed"));
+    }
+    let lap_start_tick = r.varint()?;
+    if lap_start_tick > tick {
+        return Err(ProtocolError::BadTick("lap_start_tick"));
+    }
+    let last_lap_ms = r.opt_u64()?;
+    let best_lap_ms = r.opt_u64()?;
+    if last_lap_ms.is_some_and(|ms| ms > MAX_TIME_MS)
+        || best_lap_ms.is_some_and(|ms| ms > MAX_TIME_MS)
+    {
+        return Err(ProtocolError::BadValue("lap time"));
+    }
+    let penalty_ms = r.varint()?;
+    let resets = u32::try_from(r.varint()?).map_err(|_| ProtocolError::BadValue("resets"))?;
+    let lap_invalid = r.bool()?;
+    let last_lap_invalid = r.bool()?;
+    let invalidate_laps = r.bool()?;
+    let reset_penalty_ms = r.varint()?;
+    if penalty_ms > MAX_TIME_MS || reset_penalty_ms > MAX_TIME_MS {
+        return Err(ProtocolError::BadValue("penalty time"));
+    }
+    let aero_requested = r.bool()?;
+    let boost_active = r.bool()?;
+    let limiter_kmh = if r.bool()? {
+        Some(read_checkpoint_f64(r)?)
+    } else {
+        None
+    };
+    let history_hash = r.varint()?;
+    Ok(DriveSimCheckpoint {
+        config,
+        car,
+        driver,
+        tick,
+        track_point,
+        prev_s,
+        off_track,
+        off_track_ticks,
+        off_track_recovery_ticks,
+        assist_brake,
+        laps_completed,
+        lap_start_tick,
+        last_lap_ms,
+        best_lap_ms,
+        penalty_ms,
+        resets,
+        lap_invalid,
+        last_lap_invalid,
+        invalidate_laps,
+        reset_penalty_ms,
+        aero_requested,
+        boost_active,
+        limiter_kmh,
+        history_hash,
+    })
+}
+
+fn write_sector_times(w: &mut Writer, times: &[Option<u64>; SECTOR_COUNT]) {
+    for slot in times {
+        w.opt_u64(*slot);
+    }
+}
+
+fn read_sector_times(r: &mut Reader<'_>) -> Result<[Option<u64>; SECTOR_COUNT], ProtocolError> {
+    let mut times = [None; SECTOR_COUNT];
+    for slot in &mut times {
+        let value = r.opt_u64()?;
+        if value.is_some_and(|ms| ms > MAX_TIME_MS) {
+            return Err(ProtocolError::BadValue("sector time"));
+        }
+        *slot = value;
+    }
+    Ok(times)
+}
+
+fn write_session_checkpoint(
+    w: &mut Writer,
+    session: &SessionCheckpoint,
+) -> Result<(), ProtocolError> {
+    let SessionCheckpoint {
+        sim,
+        paused,
+        sector_times,
+        sector_start_ms,
+        last_sector_times,
+        best_sector_times,
+        mfd,
+        car_ahead_gap_s,
+        leader_crossed_detection,
+        overtake_pending,
+        overtake_available,
+        overtake_active,
+        pit_phase,
+        pit_limiter_on,
+        pit_compound,
+        pit_box_slot,
+        pit_stop_ticks,
+        grid_start,
+        grid_roll_off_done,
+        grid_start_tick,
+    } = session;
+    write_sim_checkpoint(w, sim)?;
+    w.bool(*paused);
+    write_sector_times(w, sector_times);
+    w.varint(*sector_start_ms);
+    match last_sector_times {
+        None => w.bool(false),
+        Some(times) => {
+            w.bool(true);
+            for time in times {
+                w.varint(*time);
+            }
+        }
+    }
+    write_sector_times(w, best_sector_times);
+    w.bool(mfd.open);
+    w.u8(mfd_page_as_u8(mfd.page));
+    w.varint(mfd.row as u64);
+    match *car_ahead_gap_s {
+        None => w.bool(false),
+        Some(gap) => {
+            w.bool(true);
+            write_checkpoint_f64(w, gap)?;
+        }
+    }
+    w.bool(*leader_crossed_detection);
+    w.bool(*overtake_pending);
+    w.bool(*overtake_available);
+    w.bool(*overtake_active);
+    w.u8(pit_phase_as_u8(*pit_phase));
+    w.bool(*pit_limiter_on);
+    w.u8(pit_compound.as_u8());
+    w.u8(*pit_box_slot);
+    w.varint(u64::from(*pit_stop_ticks));
+    w.bool(*grid_start);
+    w.bool(*grid_roll_off_done);
+    w.varint(*grid_start_tick);
+    Ok(())
+}
+
+fn read_session_checkpoint(r: &mut Reader<'_>) -> Result<SessionCheckpoint, ProtocolError> {
+    let sim = read_sim_checkpoint(r)?;
+    let paused = r.bool()?;
+    let sector_times = read_sector_times(r)?;
+    let sector_start_ms = r.varint()?;
+    let last_sector_times = if r.bool()? {
+        let mut times = [0u64; SECTOR_COUNT];
+        for time in &mut times {
+            *time = r.varint()?;
+            if *time > MAX_TIME_MS {
+                return Err(ProtocolError::BadValue("sector time"));
+            }
+        }
+        Some(times)
+    } else {
+        None
+    };
+    let best_sector_times = read_sector_times(r)?;
+    if sector_start_ms > MAX_TIME_MS {
+        return Err(ProtocolError::BadValue("sector_start_ms"));
+    }
+    let mfd = MfdState {
+        open: r.bool()?,
+        page: mfd_page_from(r.u8()?)?,
+        row: usize::try_from(r.varint()?).map_err(|_| ProtocolError::BadValue("mfd row"))?,
+    };
+    if mfd.row > 8 {
+        return Err(ProtocolError::BadValue("mfd row"));
+    }
+    let car_ahead_gap_s = if r.bool()? {
+        Some(read_checkpoint_f64(r)?)
+    } else {
+        None
+    };
+    let leader_crossed_detection = r.bool()?;
+    let overtake_pending = r.bool()?;
+    let overtake_available = r.bool()?;
+    let overtake_active = r.bool()?;
+    let pit_phase = pit_phase_from(r.u8()?)?;
+    let pit_limiter_on = r.bool()?;
+    let pit_compound = compound_from(r.u8()?)?;
+    let pit_box_slot = r.u8()?;
+    if !(1..=250).contains(&pit_box_slot) {
+        return Err(ProtocolError::BadValue("pit_box_slot"));
+    }
+    let pit_stop_ticks =
+        u32::try_from(r.varint()?).map_err(|_| ProtocolError::BadValue("pit_stop_ticks"))?;
+    let grid_start = r.bool()?;
+    let grid_roll_off_done = r.bool()?;
+    let grid_start_tick = r.varint()?;
+    check_tick(grid_start_tick, "grid_start_tick")?;
+    Ok(SessionCheckpoint {
+        sim,
+        paused,
+        sector_times,
+        sector_start_ms,
+        last_sector_times,
+        best_sector_times,
+        mfd,
+        car_ahead_gap_s,
+        leader_crossed_detection,
+        overtake_pending,
+        overtake_available,
+        overtake_active,
+        pit_phase,
+        pit_limiter_on,
+        pit_compound,
+        pit_box_slot,
+        pit_stop_ticks,
+        grid_start,
+        grid_roll_off_done,
+        grid_start_tick,
+    })
+}
+
+fn write_human_state(w: &mut Writer, state: &HumanCarState) -> Result<(), ProtocolError> {
+    let HumanCarState {
+        session,
+        launch,
+        roll_off_done,
+        finish_time_ms,
+        pit_stops,
+        was_stopped,
+        off_track_ticks,
+        jump_start_tick,
+        dnf,
+        contacts,
+        penalty,
+    } = state;
+    write_session_checkpoint(w, session)?;
+    let LaunchCheckpoint {
+        rev_rpm,
+        clutch_out,
+        brake_was_held,
+        moved_before_start,
+    } = launch;
+    write_checkpoint_f64(w, *rev_rpm)?;
+    w.bool(*clutch_out);
+    w.bool(*brake_was_held);
+    w.bool(*moved_before_start);
+    w.bool(*roll_off_done);
+    w.opt_u64(*finish_time_ms);
+    w.u8(*pit_stops);
+    w.bool(*was_stopped);
+    w.varint(*off_track_ticks);
+    w.opt_u64(*jump_start_tick);
+    w.bool(*dnf);
+    w.varint(u64::from(*contacts));
+    let PenaltyState {
+        penalty_ms,
+        track_limit_strikes,
+        off_track,
+        pit_speeding,
+    } = penalty;
+    w.varint(*penalty_ms);
+    w.varint(u64::from(*track_limit_strikes));
+    w.bool(*off_track);
+    w.bool(*pit_speeding);
+    Ok(())
+}
+
+fn read_human_state(r: &mut Reader<'_>) -> Result<HumanCarState, ProtocolError> {
+    let session = read_session_checkpoint(r)?;
+    let rev_rpm = read_checkpoint_f64(r)?;
+    let clutch_out = r.bool()?;
+    let brake_was_held = r.bool()?;
+    let moved_before_start = r.bool()?;
+    let roll_off_done = r.bool()?;
+    let finish_time_ms = r.opt_u64()?;
+    if finish_time_ms.is_some_and(|ms| ms > MAX_TIME_MS) {
+        return Err(ProtocolError::BadValue("finish_time_ms"));
+    }
+    let pit_stops = r.u8()?;
+    let was_stopped = r.bool()?;
+    let off_track_ticks = r.varint()?;
+    let jump_start_tick = r.opt_u64()?;
+    if jump_start_tick.is_some_and(|tick| tick > MAX_TICK) {
+        return Err(ProtocolError::BadTick("jump_start_tick"));
+    }
+    let dnf = r.bool()?;
+    let contacts = u32::try_from(r.varint()?).map_err(|_| ProtocolError::BadValue("contacts"))?;
+    let penalty_ms = r.varint()?;
+    let track_limit_strikes =
+        u32::try_from(r.varint()?).map_err(|_| ProtocolError::BadValue("track_limit_strikes"))?;
+    let off_track = r.bool()?;
+    let pit_speeding = r.bool()?;
+    if penalty_ms > MAX_TIME_MS {
+        return Err(ProtocolError::BadValue("penalty_ms"));
+    }
+    Ok(HumanCarState {
+        session,
+        launch: LaunchCheckpoint {
+            rev_rpm,
+            clutch_out,
+            brake_was_held,
+            moved_before_start,
+        },
+        roll_off_done,
+        finish_time_ms,
+        pit_stops,
+        was_stopped,
+        off_track_ticks,
+        jump_start_tick,
+        dnf,
+        contacts,
+        penalty: PenaltyState {
+            penalty_ms,
+            track_limit_strikes,
+            off_track,
+            pit_speeding,
+        },
+    })
+}
+
+fn encode_checkpoint(checkpoint: &Checkpoint) -> Result<Vec<u8>, ProtocolError> {
+    if checkpoint.seat >= MAX_LIVE_SEATS as u8 {
+        return Err(ProtocolError::BadValue("checkpoint seat"));
+    }
+    check_tick(checkpoint.tick, "checkpoint tick")?;
+    let mut w = Writer::new(KIND_CHECKPOINT);
+    w.u8(checkpoint.seat);
+    w.varint(checkpoint.tick);
+    write_human_state(&mut w, &checkpoint.state)?;
+    w.finish(MAX_CHECKPOINT_BYTES)
+}
+
+fn decode_checkpoint(r: &mut Reader<'_>) -> Result<Checkpoint, ProtocolError> {
+    let seat = r.u8()?;
+    if seat >= MAX_LIVE_SEATS as u8 {
+        return Err(ProtocolError::BadValue("checkpoint seat"));
+    }
+    let tick = r.varint()?;
+    check_tick(tick, "checkpoint tick")?;
+    let state = read_human_state(r)?;
+    Ok(Checkpoint { seat, tick, state })
+}
+
+// ---------------------------------------------------------------------------
 // Message encode / decode
 // ---------------------------------------------------------------------------
 
@@ -2862,6 +3628,7 @@ pub fn encode_message(message: &Message) -> Result<Vec<u8>, ProtocolError> {
             w.u8(bye.reason.as_u8());
             w.finish(MAX_CONTROL_BYTES)
         }
+        Message::Checkpoint(checkpoint) => encode_checkpoint(checkpoint),
     }
 }
 
@@ -2923,6 +3690,7 @@ pub fn decode_message(bytes: &[u8]) -> Result<Message, ProtocolError> {
             let reason = ByeReason::from_u8(raw).ok_or(ProtocolError::BadValue("bye reason"))?;
             Message::Bye(Bye { reason })
         }
+        KIND_CHECKPOINT => Message::Checkpoint(decode_checkpoint(&mut r)?),
         _ => return Err(ProtocolError::UnknownKind(kind)),
     };
     if r.remaining() != 0 {

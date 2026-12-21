@@ -335,6 +335,38 @@ impl GhostReplay {
     }
 }
 
+/// One session's complete mutable authoritative state in a plain exported form
+/// for prediction checkpoints. The immutable track geometry and car parameters
+/// are rebuilt locally from the circuit pack instead of being carried.
+///
+/// `lap_trace` and `best_trace` are derived timing history for the live delta
+/// readout; they never steer physics or rules, so they are not part of the
+/// checkpoint. Timing and delta on the HUD come from host snapshots, and
+/// `restore_checkpoint` clears the local traces.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionCheckpoint {
+    pub sim: crate::sim::DriveSimCheckpoint,
+    pub paused: bool,
+    pub sector_times: [Option<u64>; SECTOR_COUNT],
+    pub sector_start_ms: u64,
+    pub last_sector_times: Option<[u64; SECTOR_COUNT]>,
+    pub best_sector_times: [Option<u64>; SECTOR_COUNT],
+    pub mfd: MfdState,
+    pub car_ahead_gap_s: Option<f64>,
+    pub leader_crossed_detection: bool,
+    pub overtake_pending: bool,
+    pub overtake_available: bool,
+    pub overtake_active: bool,
+    pub pit_phase: PitPhase,
+    pub pit_limiter_on: bool,
+    pub pit_compound: Compound,
+    pub pit_box_slot: u8,
+    pub pit_stop_ticks: u32,
+    pub grid_start: bool,
+    pub grid_roll_off_done: bool,
+    pub grid_start_tick: u64,
+}
+
 /// A running production session: one car on a track pack.
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -620,6 +652,122 @@ impl Session {
 
     pub fn track(&self) -> &TrackGeometry {
         &self.sim.track
+    }
+
+    /// Exports every mutable session field needed to continue this car's
+    /// simulation exactly on another process with the same track pack and car
+    /// parameters. Returns `None` when a Ghost replay is attached (live races
+    /// never attach one; a Ghost is a separate session that is not exported).
+    pub fn export_checkpoint(&self) -> Option<SessionCheckpoint> {
+        let Session {
+            sim,
+            paused,
+            sector_times,
+            sector_start_ms,
+            last_sector_times,
+            best_sector_times,
+            lap_trace: _,
+            best_trace: _,
+            mfd,
+            car_ahead_gap_s,
+            leader_crossed_detection,
+            overtake_pending,
+            overtake_available,
+            overtake_active,
+            pit_phase,
+            pit_limiter_on,
+            pit_compound,
+            pit_box_slot,
+            pit_stop_ticks,
+            grid_start,
+            grid_roll_off_done,
+            grid_start_tick,
+            ghost,
+        } = self;
+        if ghost.is_some() {
+            return None;
+        }
+        Some(SessionCheckpoint {
+            sim: sim.export_checkpoint(),
+            paused: *paused,
+            sector_times: *sector_times,
+            sector_start_ms: *sector_start_ms,
+            last_sector_times: *last_sector_times,
+            best_sector_times: *best_sector_times,
+            mfd: *mfd,
+            car_ahead_gap_s: *car_ahead_gap_s,
+            leader_crossed_detection: *leader_crossed_detection,
+            overtake_pending: *overtake_pending,
+            overtake_available: *overtake_available,
+            overtake_active: *overtake_active,
+            pit_phase: *pit_phase,
+            pit_limiter_on: *pit_limiter_on,
+            pit_compound: *pit_compound,
+            pit_box_slot: *pit_box_slot,
+            pit_stop_ticks: *pit_stop_ticks,
+            grid_start: *grid_start,
+            grid_roll_off_done: *grid_roll_off_done,
+            grid_start_tick: *grid_start_tick,
+        })
+    }
+
+    /// Restores a checkpoint exported from an identical session (same track
+    /// pack and car parameters), keeping the local track geometry. Clears the
+    /// derived lap traces. Returns `false` without changing anything when a
+    /// Ghost replay is attached or the checkpoint was taken with a Ghost.
+    pub fn restore_checkpoint(&mut self, checkpoint: &SessionCheckpoint) -> bool {
+        if self.ghost.is_some() {
+            return false;
+        }
+        let Session {
+            sim,
+            paused,
+            sector_times,
+            sector_start_ms,
+            last_sector_times,
+            best_sector_times,
+            lap_trace,
+            best_trace,
+            mfd,
+            car_ahead_gap_s,
+            leader_crossed_detection,
+            overtake_pending,
+            overtake_available,
+            overtake_active,
+            pit_phase,
+            pit_limiter_on,
+            pit_compound,
+            pit_box_slot,
+            pit_stop_ticks,
+            grid_start,
+            grid_roll_off_done,
+            grid_start_tick,
+            ghost,
+        } = self;
+        sim.apply_checkpoint(&checkpoint.sim);
+        *paused = checkpoint.paused;
+        *sector_times = checkpoint.sector_times;
+        *sector_start_ms = checkpoint.sector_start_ms;
+        *last_sector_times = checkpoint.last_sector_times;
+        *best_sector_times = checkpoint.best_sector_times;
+        lap_trace.clear();
+        best_trace.clear();
+        *mfd = checkpoint.mfd;
+        *car_ahead_gap_s = checkpoint.car_ahead_gap_s;
+        *leader_crossed_detection = checkpoint.leader_crossed_detection;
+        *overtake_pending = checkpoint.overtake_pending;
+        *overtake_available = checkpoint.overtake_available;
+        *overtake_active = checkpoint.overtake_active;
+        *pit_phase = checkpoint.pit_phase;
+        *pit_limiter_on = checkpoint.pit_limiter_on;
+        *pit_compound = checkpoint.pit_compound;
+        *pit_box_slot = checkpoint.pit_box_slot;
+        *pit_stop_ticks = checkpoint.pit_stop_ticks;
+        *grid_start = checkpoint.grid_start;
+        *grid_roll_off_done = checkpoint.grid_roll_off_done;
+        *grid_start_tick = checkpoint.grid_start_tick;
+        *ghost = None;
+        true
     }
 
     pub fn paused(&self) -> bool {

@@ -21,10 +21,10 @@ use engine::track::TrackGeometry;
 use crate::PathInfo;
 use crate::buffer::{SnapshotBuffer, SnapshotFrame};
 use crate::codec::{
-    Bye, ByeReason, Hello, InputFrame, Lobby, LobbyConfig, MAX_INPUT_FRAME_TICKS, MAX_TICK,
-    Message, Ping, PlayerChoice, Pong, ProtocolError, Reject, RejectReason, Snapshot, Start,
-    Welcome, decode_message, encode_message, hold_repeat, validate_app_version, validate_choice,
-    validate_player_name,
+    Bye, ByeReason, Checkpoint, Hello, InputFrame, Lobby, LobbyConfig, MAX_INPUT_FRAME_TICKS,
+    MAX_TICK, Message, Ping, PlayerChoice, Pong, ProtocolError, Reject, RejectReason, Snapshot,
+    Start, Welcome, decode_message, encode_message, hold_repeat, validate_app_version,
+    validate_choice, validate_player_name,
 };
 use crate::lobby::LobbyState;
 use crate::transport::{ConnId, NetTransport, TransportEvent};
@@ -57,6 +57,26 @@ pub const CONTROL_RATE_REFILL_TICKS: u64 = 25;
 pub const PING_INTERVAL_TICKS: u64 = 125;
 /// Input ticks accepted ahead of the current host race tick.
 pub const MAX_INPUT_FUTURE_TICKS: u64 = 192;
+/// Largest host self-input delay accepted, ticks (matches the client input
+/// lead cap of 160 ticks = 320 ms).
+pub const MAX_HOST_INPUT_DELAY_TICKS: u64 = crate::client::MAX_INPUT_LEAD_TICKS;
+
+/// How the host delays applying its own input so its car feels the same lead
+/// as clients' cars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostInputDelay {
+    /// Host input applies on the tick it is sampled: zero extra delay. This is
+    /// the default and keeps Quick Race and existing live-race behaviour
+    /// unchanged.
+    #[default]
+    Off,
+    /// Fixed delay in 500 Hz ticks, capped at [`MAX_HOST_INPUT_DELAY_TICKS`].
+    Ticks(u64),
+    /// Resolved when the race starts from the lobby's measured client round
+    /// trips: the largest client input lead (`ceil(RTT/2) + input period +
+    /// default margin`) among connected clients.
+    Auto,
+}
 
 /// Lifecycle phase of [`HostSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +156,9 @@ pub struct HostConfig {
     pub seed: u64,
     pub input_period_ticks: u8,
     pub start_lead_ticks: u64,
+    /// Optional delay for the host's own input ([`HostInputDelay::Off`] by
+    /// default; Quick Race never uses this type).
+    pub host_input_delay: HostInputDelay,
 }
 
 impl HostConfig {
@@ -159,6 +182,7 @@ impl HostConfig {
             seed,
             input_period_ticks: DEFAULT_INPUT_PERIOD_TICKS,
             start_lead_ticks: DEFAULT_START_LEAD_TICKS,
+            host_input_delay: HostInputDelay::Off,
         }
     }
 }
@@ -185,7 +209,11 @@ struct HostRace {
     pending_inputs: Vec<BTreeMap<u64, ActionState>>,
     last_input_seen: Vec<u64>,
     host_block_next_start: u64,
-    host_block_sample: ActionState,
+    host_last_action: ActionState,
+    /// Host self-input delay resolved at race start, in engine ticks.
+    host_input_delay_ticks: u64,
+    /// Host self-input actions scheduled ahead by `host_input_delay_ticks`.
+    host_scheduled: BTreeMap<u64, ActionState>,
     snapshot_buffer: SnapshotBuffer,
     final_snapshot: Option<RaceSnapshot>,
     finished: bool,
@@ -203,6 +231,7 @@ pub struct HostSession {
     seed: u64,
     input_period_ticks: u64,
     start_lead_ticks: u64,
+    host_input_delay: HostInputDelay,
     connections: BTreeMap<ConnId, ConnState>,
     conn_by_seat: Vec<Option<ConnId>>,
     next_ping_tick: u64,
@@ -267,6 +296,7 @@ impl HostSession {
             seed: config.seed,
             input_period_ticks: u64::from(config.input_period_ticks),
             start_lead_ticks: config.start_lead_ticks,
+            host_input_delay: config.host_input_delay,
             connections: BTreeMap::new(),
             conn_by_seat: vec![None],
             next_ping_tick: 0,
@@ -298,6 +328,37 @@ impl HostSession {
     pub fn player_path(&self, seat: u8) -> Option<PathInfo> {
         let conn = (*self.conn_by_seat.get(usize::from(seat))?)?;
         self.transport.path_info(conn)
+    }
+
+    /// Host self-input delay that matches the current lobby's connected
+    /// clients: the largest client input lead (`ceil(RTT/2) + input period +
+    /// default input margin`, capped at 160 ticks). Clients without a ping yet
+    /// count as the client's assumed 100 ms RTT. Returns 0 with no clients.
+    #[must_use]
+    pub fn recommended_host_input_delay_ticks(&self) -> u64 {
+        let margin = u64::from(crate::client::DEFAULT_INPUT_MARGIN_TICKS);
+        let assumed_rtt_us = crate::client::DEFAULT_ASSUMED_RTT_TICKS * 2000;
+        self.lobby
+            .players()
+            .iter()
+            .skip(1)
+            .filter(|player| player.connected)
+            .map(|player| {
+                let rtt_us = player
+                    .ping_ms
+                    .map_or(assumed_rtt_us, |ms| u64::from(ms) * 1000);
+                crate::client::input_lead_ticks(Some(rtt_us), self.input_period_ticks, margin)
+            })
+            .max()
+            .unwrap_or(0)
+            .min(MAX_HOST_INPUT_DELAY_TICKS)
+    }
+
+    /// Resolved host self-input delay for the started race in engine ticks, or
+    /// `None` before the race starts.
+    #[must_use]
+    pub fn host_input_delay_ticks(&self) -> Option<u64> {
+        self.race.as_ref().map(|race| race.host_input_delay_ticks)
     }
 
     /// True when the start rule is satisfied (at least 2 players, all clients
@@ -409,6 +470,11 @@ impl HostSession {
             team: host.team,
             grid_slot: 0,
         };
+        let host_input_delay_ticks = match self.host_input_delay {
+            HostInputDelay::Off => 0,
+            HostInputDelay::Ticks(ticks) => ticks.min(MAX_HOST_INPUT_DELAY_TICKS),
+            HostInputDelay::Auto => self.recommended_host_input_delay_ticks(),
+        };
         let session = RaceSession::new_live(self.track.clone(), race_config, &seats);
         let names: Vec<String> = players.iter().map(|player| player.name.clone()).collect();
         let count = seats.len();
@@ -423,6 +489,7 @@ impl HostSession {
         let mut buffer = SnapshotBuffer::new();
         buffer.insert(0, host_snap.tick, now_us, host_snap);
         let mut snapshots: Vec<(ConnId, Vec<u8>)> = Vec::new();
+        let mut checkpoints: Vec<(ConnId, Vec<u8>)> = Vec::new();
         for seat in 1..count {
             let Some(conn) = self.conn_by_seat.get(seat).copied().flatten() else {
                 continue;
@@ -435,6 +502,15 @@ impl HostSession {
                 continue;
             };
             snapshots.push((conn, bytes));
+            if let Some(state) = session.export_human(seat as u8)
+                && let Ok(bytes) = encode_message(&Message::Checkpoint(Checkpoint {
+                    seat: seat as u8,
+                    tick: named.tick,
+                    state,
+                }))
+            {
+                checkpoints.push((conn, bytes));
+            }
         }
         self.race = Some(HostRace {
             session,
@@ -447,7 +523,9 @@ impl HostSession {
             pending_inputs: (0..count).map(|_| BTreeMap::new()).collect(),
             last_input_seen: vec![start_tick; count],
             host_block_next_start: 1,
-            host_block_sample: ActionState::default(),
+            host_last_action: ActionState::default(),
+            host_input_delay_ticks,
+            host_scheduled: BTreeMap::new(),
             snapshot_buffer: buffer,
             final_snapshot: None,
             finished: false,
@@ -463,6 +541,9 @@ impl HostSession {
             let _ = self.transport.send_control(now, conn, &start_bytes);
         }
         for (conn, bytes) in snapshots {
+            let _ = self.transport.send_datagram(now, conn, &bytes);
+        }
+        for (conn, bytes) in checkpoints {
             let _ = self.transport.send_datagram(now, conn, &bytes);
         }
         self.pending_events.push_back(HostEvent::RaceStarted {
@@ -991,12 +1072,28 @@ impl HostSession {
             timed_out = late_seats;
             let mut inputs = vec![ActionState::default(); count];
             if engine_tick == race.host_block_next_start {
-                race.host_block_sample = ActionState::from_bits(local_input().bits());
+                // Sample the host player's held keys on the fixed block timer;
+                // apply the block immediately (delay 0) or at the same lead
+                // clients' inputs have (`host_input_delay_ticks`).
+                let sampled = ActionState::from_bits(local_input().bits());
                 race.host_block_next_start = engine_tick + period;
-                inputs[0] = race.host_block_sample;
-            } else {
-                inputs[0] = hold_repeat(race.host_block_sample);
+                let first_tick = engine_tick + race.host_input_delay_ticks;
+                for offset in 0..period {
+                    let action = if offset == 0 {
+                        sampled
+                    } else {
+                        hold_repeat(sampled)
+                    };
+                    race.host_scheduled.insert(first_tick + offset, action);
+                }
             }
+            inputs[0] = match race.host_scheduled.remove(&engine_tick) {
+                Some(action) => {
+                    race.host_last_action = action;
+                    action
+                }
+                None => hold_repeat(race.host_last_action),
+            };
             for seat in 1..count {
                 inputs[seat] = if let Some(action) = race.pending_inputs[seat].remove(&engine_tick)
                 {
@@ -1174,13 +1271,25 @@ impl HostSession {
             };
             let snapshot = race.session.snapshot_for(seat as u8);
             let named = name_snapshot(&snapshot, &names);
-            let Ok(message) = Snapshot::from_race(seq, named.tick, named.tick, &named) else {
+            let tick = named.tick;
+            let Ok(message) = Snapshot::from_race(seq, tick, tick, &named) else {
                 continue;
             };
             let Ok(bytes) = encode_message(&Message::Snapshot(message)) else {
                 continue;
             };
+            let checkpoint = race.session.export_human(seat as u8).and_then(|state| {
+                encode_message(&Message::Checkpoint(Checkpoint {
+                    seat: seat as u8,
+                    tick,
+                    state,
+                }))
+                .ok()
+            });
             let _ = self.transport.send_datagram(now, conn, &bytes);
+            if let Some(checkpoint) = checkpoint {
+                let _ = self.transport.send_datagram(now, conn, &checkpoint);
+            }
         }
     }
 
