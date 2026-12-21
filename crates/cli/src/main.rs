@@ -1991,6 +1991,12 @@ impl App {
                                 state.message = Some("No client selected to remove.".to_string());
                             }
                         }
+                        KeyCode::Char('c') | KeyCode::Char('C') => {
+                            state.message = Some(match multiplayer::copy_ticket(&state.ticket) {
+                                Ok(()) => "Ticket copied to clipboard.".to_string(),
+                                Err(err) => format!("Could not copy the ticket: {err}"),
+                            });
+                        }
                         KeyCode::Enter => match state.session.start_race(now) {
                             Ok(_) => {
                                 multiplayer::apply_live_fast_start(&mut state.session);
@@ -2053,6 +2059,12 @@ impl App {
                         }
                         KeyCode::Char('r') | KeyCode::Char('R') if joined => {
                             client_lobby_toggle_ready(state);
+                        }
+                        KeyCode::Char('c') | KeyCode::Char('C') => {
+                            state.message = Some(match multiplayer::copy_ticket(&state.ticket) {
+                                Ok(()) => "Ticket copied to clipboard.".to_string(),
+                                Err(err) => format!("Could not copy the ticket: {err}"),
+                            });
                         }
                         _ => {}
                     }
@@ -3195,7 +3207,7 @@ impl App {
 
     fn draw_host_lobby(&self, grid: &mut Grid, cols: usize, rows: usize) {
         let header = self.header();
-        let hints = "Up/Down select  K remove  Enter start race  Esc leave";
+        let hints = "Up/Down select  K remove  C copy  Enter start race  Esc leave";
         let shell = paddock::begin(grid, cols, rows, header.as_ref(), hints);
         let body = shell.body;
         if body.is_empty() {
@@ -3282,7 +3294,9 @@ impl App {
                         TextLine::dim(""),
                         TextLine::new(status.clone()),
                         TextLine::dim(""),
-                        TextLine::new("Up/Down selects a client; K removes the waiting client."),
+                        TextLine::new(
+                            "Up/Down selects a client; K removes it; C copies the ticket.",
+                        ),
                     ],
                 );
                 paddock::draw_side_card(
@@ -3398,13 +3412,13 @@ impl App {
         if let Some(message) = &state.message
             && py < inner.bottom()
         {
-            paddock::put_clipped(grid, inner.x, py, inner.w, message, INK_BAD, true);
+            paddock::put_clipped(grid, inner.x, py, inner.w, message, INK_ACCENT, true);
         }
     }
 
     fn draw_client_lobby(&self, grid: &mut Grid, cols: usize, rows: usize) {
         let header = self.header();
-        let hints = "Up/Down move  Left/Right change  R ready  Esc leave";
+        let hints = "Up/Down move  Left/Right change  R ready  C copy  Esc leave";
         let shell = paddock::begin(grid, cols, rows, header.as_ref(), hints);
         let body = shell.body;
         if body.is_empty() {

@@ -47,12 +47,14 @@ shares a ticket and the client pastes it.
    name and team with the Beginner scheme, steering calibration X and Medium
    starting Compound; clients pick their own car in the lobby.
 3. **Host lobby** shows the join ticket (wrapped across lines, never
-   truncated), the chosen setup and a `PLAYERS n/8` table: seat, team colour
-   swatch, driver name, team, ready flag, ping in milliseconds and the
-   client's Direct/Relayed path. Share the ticket with the players through a
-   private channel; the ticket is a secret. Up/Down selects a waiting client
-   row, `K` (or Backspace) removes that waiting client, and Esc leaves the
-   lobby. A status line tells you whether the race can start.
+   truncated; the wrapping is display only), the chosen setup and a
+   `PLAYERS n/8` table: seat, team colour swatch, driver name, team, ready
+   flag, ping in milliseconds and the client's Direct/Relayed path. Share the
+   ticket with the players through a private channel; the ticket is a secret.
+   Up/Down selects a waiting client row, `K` (or Backspace) removes that
+   waiting client, `C` (or `c`) copies the exact unwrapped ticket to the
+   system clipboard (see [Copying the ticket](#copying-the-ticket)), and Esc
+   leaves the lobby. A status line tells you whether the race can start.
 4. Press **Enter** when at least two players are present and every client is
    ready. The race starts for everyone and opens the shared race screen
    (Textmode or the 3D view on each terminal).
@@ -64,9 +66,12 @@ shares a ticket and the client pastes it.
    **Enter**. Long tickets scroll horizontally so the newest characters stay
    visible. Esc goes back. A malformed, empty, over-long or space-containing
    ticket shows an inline error; an Online ticket and a Direct ticket use the
-   same field.
+   same field. `c` and `C` are ordinary typed characters on this screen, not
+   copy keys.
 3. The **join lobby** shows `JOINING` while the connection and handshake run.
-   Once welcomed, it shows the host's setup, the ticket, the player list
+   `C` (or `c`) copies the exact unwrapped ticket and shows the confirmation
+   on the `JOINING` panel too. Once welcomed, it shows the host's setup, the
+   ticket, the player list
    (your own seat highlighted, your own row showing the Direct/Relayed path)
    and your link tag (`DIRECT 8 ms` / `RELAY 41 ms`, or `8 ms` before the
    path is known). Five rows are yours to change:
@@ -77,7 +82,8 @@ shares a ticket and the client pastes it.
      presets force Intermediate or Wet tyres in the race.
    - **Ready**: `No` / `Yes`.
    Up/Down moves the red bar, Left/Right changes the value, and Enter on
-   Ready or `R` toggles Ready. Every change goes to the host. Your defaults
+   Ready or `R` toggles Ready. `C` (or `c`) copies the exact unwrapped ticket
+   again. Every change goes to the host. Your defaults
    come from the Player profile: profile team, Beginner, calibration X,
    Medium. Esc leaves the lobby (the host sees you leave).
 4. A rejected join returns to the Join race screen with the ticket still in
@@ -88,6 +94,28 @@ shares a ticket and the client pastes it.
    message.
 5. When the host starts the race, your app enters the same live race screen
    as the host.
+
+### Copying the ticket
+
+The ticket is shown wrapped across lines at narrow widths and in the side
+card; that wrapping is display only. In both lobbies, `C` (or `c`) copies the
+exact unwrapped ticket to the system clipboard and shows `Ticket copied to
+clipboard.` (or `Could not copy the ticket: ...`), including on the client
+`JOINING` panel before the handshake finishes. The footer hints list `C copy`.
+
+130R copies through the terminal clipboard escape OSC 52
+(`ESC ] 52 ; c ; <base64(ticket)> BEL`). On macOS Terminal.app, which ignores
+OSC 52, the ticket is also piped to `pbcopy`. Other terminals use OSC 52 only.
+On Terminal.app the copy succeeds when `pbcopy` succeeds and reports an error
+when `pbcopy` fails (OSC 52 alone does nothing there); on other terminals the
+confirmation means the escape was written and the terminal must allow
+clipboard writes for it to land. A failed terminal write shows
+`Could not copy the ticket: ...`.
+
+On the Join race screen, paste the copied ticket and press Enter. Wrapped
+multi-line text selected by hand from the lobby still contains spaces and
+newlines and is rejected, and `c`/`C` type into the Join race field instead of
+copying.
 
 ### Lobby rules and start rule
 
@@ -178,7 +206,10 @@ shares a ticket and the client pastes it.
 - **A ticket is a bearer secret.** Anyone who has the ticket can try to join
   while the lobby is open. The app never logs tickets: `JoinInfo`'s debug
   output is redacted, the probes print only ticket lengths, and the CLI does
-  not write tickets to logs. Keep it out of public chats and streams.
+  not write tickets to logs. Keep it out of public chats and streams. After
+  `C` copies it, the ticket also sits on your system clipboard until you clear
+  or overwrite the clipboard, so do that after sharing it and avoid copying
+  while screen-sharing.
 - **The N0 public relays are free, rate-limited and carry no SLA.** Their
   limits are unpublished, they can be slow when loaded (a relayed run here
   showed path RTT rising from about 0.3 s to 2.6 s), and none is in India.

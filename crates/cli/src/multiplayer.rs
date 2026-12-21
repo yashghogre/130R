@@ -11,10 +11,14 @@
 //! protocol peers, and the client side runs an embedded in-memory host with
 //! optional scripted scenarios.
 
-#[cfg(debug_assertions)]
 use std::env;
+use std::io;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use engine::car::Compound;
 use engine::input::{Preset, SteeringCalibration};
 use engine::track::TrackGeometry;
@@ -398,6 +402,74 @@ pub(crate) fn validate_ticket(text: &str) -> Result<String, String> {
     net::JoinInfo::parse(trimmed)
         .map(|_| trimmed.to_string())
         .map_err(|_| "That is not a valid ticket or Direct address.".to_string())
+}
+
+/// OSC 52 clipboard sequence for the exact ticket:
+/// `ESC ] 52 ; c ; <base64(ticket)> BEL`.
+pub(crate) fn ticket_clipboard_sequence(ticket: &str) -> String {
+    format!("\x1b]52;c;{}\x07", BASE64.encode(ticket.as_bytes()))
+}
+
+/// True only on macOS Terminal.app, which ignores OSC 52 and needs `pbcopy`.
+fn needs_pbcopy(macos: bool, term_program: Option<&str>) -> bool {
+    macos && term_program == Some("Apple_Terminal")
+}
+
+/// Combines the OSC 52 write and the optional Terminal.app `pbcopy` result.
+/// The copy succeeds when the applicable path succeeds; on Terminal.app a
+/// `pbcopy` failure is an error because the terminal ignores OSC 52.
+fn combine_copy_results(
+    osc: Result<(), String>,
+    fallback: Option<Result<(), String>>,
+) -> Result<(), String> {
+    match fallback {
+        Some(Ok(())) => Ok(()),
+        Some(Err(fallback_err)) => Err(match osc {
+            Ok(()) => fallback_err,
+            Err(osc_err) => format!("{osc_err}; {fallback_err}"),
+        }),
+        None => osc,
+    }
+}
+
+fn write_osc52(sequence: &str) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    out.write_all(sequence.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|err| format!("terminal clipboard write failed: {err}"))
+}
+
+fn pbcopy(ticket: &str) -> Result<(), String> {
+    let mut child = Command::new("pbcopy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("pbcopy could not start: {err}"))?;
+    let write_result = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(ticket.as_bytes()),
+        None => Ok(()),
+    };
+    let status = child
+        .wait()
+        .map_err(|err| format!("pbcopy did not finish: {err}"))?;
+    write_result.map_err(|err| format!("pbcopy could not read the ticket: {err}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("pbcopy exited with {status}"))
+    }
+}
+
+/// Copies the exact unwrapped ticket to the terminal clipboard through
+/// OSC 52. On macOS Terminal.app, which ignores OSC 52, the ticket is also
+/// piped to `pbcopy`; other terminals and tests never call `pbcopy`.
+pub(crate) fn copy_ticket(ticket: &str) -> Result<(), String> {
+    let osc = write_osc52(&ticket_clipboard_sequence(ticket));
+    let term_program = env::var("TERM_PROGRAM").ok();
+    let fallback =
+        needs_pbcopy(cfg!(target_os = "macos"), term_program.as_deref()).then(|| pbcopy(ticket));
+    combine_copy_results(osc, fallback)
 }
 
 /// Plain-English reason shown when a host rejects a join request.
@@ -806,6 +878,8 @@ mod test_net {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
     use engine::car::{Compound, WeatherPreset};
     use engine::input::{ActionState, Preset, SteeringCalibration};
     use engine::log::TrackId;
@@ -817,8 +891,9 @@ mod tests {
 
     use super::{
         ClientLink, HostConnection, HostLink, LinkPath, LinkTag, MpRuntime, RELAY_URL_ENV,
-        app_host_config, client_transport_config, create_client_link, create_host_link,
-        host_transport_config, path_kind, relay_only_probe_config,
+        app_host_config, client_transport_config, combine_copy_results, create_client_link,
+        create_host_link, host_transport_config, needs_pbcopy, path_kind, relay_only_probe_config,
+        ticket_clipboard_sequence,
     };
     use crate::session_ui::load_track;
 
@@ -828,6 +903,66 @@ mod tests {
             is_selected: true,
             rtt: Duration::from_millis(rtt_ms),
         }
+    }
+
+    #[test]
+    fn ticket_clipboard_sequence_frames_exact_ticket_as_osc52_base64() {
+        let sequence = ticket_clipboard_sequence("inmem:130");
+        assert_eq!(sequence, "\x1b]52;c;aW5tZW06MTMw\x07");
+        let payload = sequence
+            .strip_prefix("\x1b]52;c;")
+            .and_then(|rest| rest.strip_suffix("\x07"))
+            .expect("OSC 52 prefix and BEL suffix");
+        assert_eq!(
+            BASE64.decode(payload).expect("base64 payload"),
+            b"inmem:130"
+        );
+    }
+
+    #[test]
+    fn ticket_clipboard_sequence_round_trips_a_long_ticket_on_one_line() {
+        let ticket = format!("endpoint-{}-TAIL", "a".repeat(240));
+        let sequence = ticket_clipboard_sequence(&ticket);
+        let payload = sequence
+            .strip_prefix("\x1b]52;c;")
+            .and_then(|rest| rest.strip_suffix("\x07"))
+            .expect("OSC 52 prefix and BEL suffix");
+        assert!(!payload.contains('\n') && !payload.contains('\r'));
+        assert_eq!(
+            BASE64.decode(payload).expect("base64 payload"),
+            ticket.as_bytes()
+        );
+    }
+
+    #[test]
+    fn pbcopy_fallback_is_used_only_for_apple_terminal_on_macos() {
+        assert!(needs_pbcopy(true, Some("Apple_Terminal")));
+        assert!(!needs_pbcopy(true, Some("ghostty")));
+        assert!(!needs_pbcopy(true, Some("apple_terminal")));
+        assert!(!needs_pbcopy(true, None));
+        assert!(!needs_pbcopy(false, Some("Apple_Terminal")));
+    }
+
+    #[test]
+    fn copy_result_reports_only_a_failed_applicable_clipboard_path() {
+        assert!(combine_copy_results(Ok(()), None).is_ok());
+        assert_eq!(
+            combine_copy_results(Err("osc failed".to_string()), None).unwrap_err(),
+            "osc failed"
+        );
+        assert!(combine_copy_results(Err("osc failed".to_string()), Some(Ok(()))).is_ok());
+        assert_eq!(
+            combine_copy_results(Ok(()), Some(Err("pbcopy failed".to_string()))).unwrap_err(),
+            "pbcopy failed"
+        );
+        assert_eq!(
+            combine_copy_results(
+                Err("osc failed".to_string()),
+                Some(Err("pbcopy failed".to_string()))
+            )
+            .unwrap_err(),
+            "osc failed; pbcopy failed"
+        );
     }
 
     #[test]

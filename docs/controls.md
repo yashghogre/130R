@@ -74,14 +74,21 @@ quits the app.
 
 The Multiplayer hub (`Host race`, `Join race`) uses Up/Down, Enter and Esc.
 Host setup uses Up/Down, Left/Right and Enter (Esc back). In the host lobby,
-Up/Down selects a waiting client row, `K` (or Backspace) removes it, Enter
+Up/Down selects a waiting client row, `K` (or Backspace) removes it, `C` (or
+`c`) copies the exact unwrapped ticket to the system clipboard (showing
+`Ticket copied to clipboard.` or `Could not copy the ticket: ...`), Enter
 starts the race once at least two players are connected and every client is
 ready, and Esc leaves the lobby (sending `Bye`). On the Join race screen,
 type or paste the ticket or Direct address, Enter joins, Esc goes back; long
-inputs scroll horizontally to show the latest characters. In the client
+inputs scroll horizontally to show the latest characters, and `c`/`C` type as
+ordinary characters instead of copying. In the client
 lobby, Up/Down selects Team, Scheme, Steering calibration, Starting compound
 or Ready, Left/Right changes the value (or toggles Ready), Enter on Ready or
-`R` toggles Ready, and Esc leaves the lobby with `Bye`. Lobby and join
+`R` toggles Ready, `C` (or `c`) copies the exact ticket (also while the
+`JOINING` panel is showing), and Esc leaves the lobby with `Bye`. The ticket
+is copied with the terminal clipboard escape OSC 52; on macOS Terminal.app it
+is also piped to `pbcopy`. A copied ticket stays on the system clipboard until
+you clear or overwrite it, so treat the clipboard as a secret too. Lobby and join
 screens update from a 25 ms poll-driven idle tick, so joins, ready flags, ping
 and path changes, host closing and rejections appear without pressing a key.
 
