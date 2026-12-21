@@ -2682,23 +2682,27 @@ fn quick_race_beginner_textmode_shows_lights_race_hud_and_results() {
     );
 
     // Keep W held: the player crosses the line on the final lap and the
-    // results screen lists the finishing order and times.
+    // Paddock results screen lists the finishing order and times.
     session.hold_keys_until(
         b"w",
         Duration::from_secs(10),
         &[
-            "130R - Quick Race - Results",
+            "Quick Race · Results · Monza",
             "Press Enter to return to the main menu.",
         ],
     );
     let results = session.parser.screen().contents();
     for needle in [
-        "Player: Yash",
-        "Team: Asterion Motorsport",
+        "Terminal Formula Racing",
+        "Player profile: Yash",
+        "■ Asterion Motorsport",
+        "Sound: On",
+        "Quick Race · Results · Monza",
+        "RACE SUMMARY",
         "Circuit: Monza",
         "Race distance: Short (3 laps)",
         "AI difficulty: Pro",
-        "Weather: Dry",
+        "Weather preset: Dry",
         "POS",
         "DRIVER",
         "TEAM",
@@ -2706,6 +2710,7 @@ fn quick_race_beginner_textmode_shows_lights_race_hud_and_results() {
         "BEST LAP",
         "TYRE",
         "STOPS",
+        "PEN",
         "Yash",
         "M. Quintero",
         "K. Vale",
@@ -2718,8 +2723,12 @@ fn quick_race_beginner_textmode_shows_lights_race_hud_and_results() {
         "Verdant Competition",
         "Violet Aero Works",
         "Tidewater Racing",
-        "Fastest lap:",
+        "PODIUM",
+        "YOUR RACE",
+        "FASTEST LAP",
         "Press Enter to return to the main menu.",
+        "Esc/Q menu",
+        "Ctrl-C quit",
     ] {
         assert!(
             results.contains(needle),
@@ -2921,14 +2930,14 @@ fn quick_race_advanced_reset_shows_penalty_notice_and_results_penalty() {
         b"w",
         Duration::from_secs(12),
         &[
-            "130R - Quick Race - Results",
+            "Quick Race · Results · Monza",
             "Press Enter to return to the main menu.",
         ],
     );
     let results = session.parser.screen().contents();
     assert!(
-        results.contains("PEN"),
-        "results screen has a penalty column; screen:\n{results}"
+        results.contains("PEN") && results.contains("Penalty: +5s"),
+        "results screen shows the player's penalty in the table and summary; screen:\n{results}"
     );
     assert!(
         results.lines().any(|line| row_text(line).starts_with('>')
@@ -2999,19 +3008,21 @@ fn quick_race_team_picker_sets_livery_teammate_and_excludes_the_players_seat_dri
         b"w",
         Duration::from_secs(10),
         &[
-            "130R - Quick Race - Results",
+            "Quick Race · Results · Monza",
             "Press Enter to return to the main menu.",
         ],
     );
     let results = session.parser.screen().contents();
     for needle in [
-        "Player: Yash   Team: Boreal Racing",
+        "Player profile: Yash",
+        "■ Boreal Racing",
+        "Sound: On",
         "TEAM",
         "K. Vale",
         "Boreal Racing",
         "Asterion Motorsport",
         "M. Quintero",
-        "Fastest lap:",
+        "FASTEST LAP",
     ] {
         assert!(
             results.contains(needle),
@@ -3031,6 +3042,262 @@ fn quick_race_team_picker_sets_livery_teammate_and_excludes_the_players_seat_dri
 
     session.send(b"\r");
     session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn narrow_80x24_race_results_show_all_twenty_rows_and_player_highlight() {
+    let dir = TempDir::new("quick-narrow-results");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn_sized(
+        &[
+            ("130R_CONFIG_DIR", config),
+            ("130R_RACE_FAST_START", "1"),
+            ("130R_RACE_SEED", "130"),
+            ("COLORTERM", "truecolor"),
+        ],
+        24,
+        80,
+    );
+    // Narrow main menu: compact header without the "Player profile:" label.
+    session.wait_for_screen(&[
+        "Terminal Formula Racing",
+        "Quick Race",
+        "Press q to quit",
+        "Ctrl-C quit",
+    ]);
+    session.send(DOWN);
+    session.wait_until("Quick Race highlighted on the main menu", |screen| {
+        screen
+            .lines()
+            .any(|line| row_text(line).starts_with("> Quick Race"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Quick Race - Setup", "Enter start race", "Esc back"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["POS", "LAP 3/3"]);
+    let before_results = session.raw.len();
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(12),
+        &[
+            "Quick Race · Results · Monza",
+            "Press Enter to return to the main menu.",
+        ],
+    );
+    let results = session.screen();
+    let lines: Vec<&str> = results.lines().collect();
+    assert_eq!(lines.len(), 24, "80x24 stays 24 rows:\n{results}");
+    assert!(
+        lines.iter().all(|line| line.chars().count() <= 80),
+        "80x24 lines must fit 80 columns:\n{results}"
+    );
+    // The whole title, header, 20 classification rows, compact summary and
+    // footer stay on screen without scrolling.
+    for needle in [
+        "Terminal Formula Racing",
+        "Yash",
+        "■ Asterion Motorsport",
+        "Sound: On",
+        "Quick Race · Results · Monza",
+        "POS",
+        "DRIVER",
+        "TEAM",
+        "TIME / GAP",
+        "PEN",
+        "SUMMARY",
+        "PODIUM",
+        "YOUR RACE",
+        "TYRE · STOPS",
+        "FASTEST LAP",
+        "Press Enter to return to the main menu.",
+        "Esc/Q menu",
+        "Ctrl-C quit",
+    ] {
+        assert!(
+            results.contains(needle),
+            "80x24 results screen is missing {needle:?}; screen:\n{results}"
+        );
+    }
+    assert!(
+        !results.contains("RACE SUMMARY"),
+        "80x24 uses one column with the compact summary:\n{results}"
+    );
+    let header_index = lines
+        .iter()
+        .position(|line| line.contains("POS") && line.contains("DRIVER"))
+        .expect("classification header row");
+    let rows = &lines[header_index + 1..header_index + 21];
+    assert_eq!(rows.len(), 20, "all 20 classification rows fit:\n{results}");
+    let expected_names: Vec<&str> = std::iter::once("Yash")
+        .chain(
+            TEAMS
+                .iter()
+                .flat_map(|team| team.drivers.iter().copied())
+                .enumerate()
+                .filter(|(index, _)| *index != 0)
+                .map(|(_, name)| name),
+        )
+        .collect();
+    for (index, line) in rows.iter().enumerate() {
+        assert!(
+            line.contains(&format!("{}", index + 1)),
+            "row {} shows its position: {line}",
+            index + 1
+        );
+        assert!(
+            expected_names.iter().any(|name| line.contains(*name)),
+            "row {} shows its driver: {line}",
+            index + 1
+        );
+        assert!(
+            TEAMS.iter().any(|team| line.contains(team.name)),
+            "row {} shows its team: {line}",
+            index + 1
+        );
+    }
+    let rows_text = rows.join("\n");
+    for name in &expected_names {
+        assert!(
+            rows_text.contains(name),
+            "driver {name} is visible in the 80x24 classification:\n{results}"
+        );
+    }
+    for team in &TEAMS {
+        assert!(
+            rows_text.contains(team.name),
+            "team {} is visible in the 80x24 classification:\n{results}",
+            team.name
+        );
+    }
+    let player_row = rows
+        .iter()
+        .find(|line| row_text(line).starts_with('>'))
+        .expect("player row carries the > marker at 80x24");
+    assert!(
+        player_row.contains("Yash") && player_row.contains("Asterion Motorsport"),
+        "player row names the Player profile driver and team: {player_row}"
+    );
+    // The player's row is highlighted with the 24-bit red selection background
+    // and bold white text, not only the `>` marker.
+    let tail = String::from_utf8_lossy(&session.raw[before_results..]).into_owned();
+    assert!(
+        tail.contains("\x1b[48;2;190;28;36m"),
+        "24-bit red highlight background missing from the 80x24 results"
+    );
+    assert!(
+        tail.contains("\x1b[38;2;255;255;255m"),
+        "24-bit white highlight text missing from the 80x24 results"
+    );
+    assert!(
+        !tail.contains("\x1b_G"),
+        "results screens draw no Kitty graphics"
+    );
+
+    session.send(b"\r");
+    session.wait_for_screen(&["Terminal Formula Racing", "Quick Race", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn narrow_256_colour_results_are_readable_and_use_the_colour_fallback() {
+    let dir = TempDir::new("quick-narrow-256-results");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn_sized(
+        &[
+            ("130R_CONFIG_DIR", config),
+            ("130R_RACE_FAST_START", "1"),
+            ("130R_RACE_SEED", "130"),
+            ("COLORTERM", ""),
+        ],
+        24,
+        80,
+    );
+    session.wait_for_screen(&["Terminal Formula Racing", "Quick Race", "Press q to quit"]);
+    session.send(DOWN);
+    session.wait_until("Quick Race highlighted on the main menu", |screen| {
+        screen
+            .lines()
+            .any(|line| row_text(line).starts_with("> Quick Race"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Quick Race - Setup", "Enter start race"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["POS", "LAP 3/3"]);
+    let before_results = session.raw.len();
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(12),
+        &[
+            "Quick Race · Results · Monza",
+            "Press Enter to return to the main menu.",
+        ],
+    );
+    let results = session.screen();
+    for needle in [
+        "Terminal Formula Racing",
+        "Yash",
+        "■ Asterion Motorsport",
+        "Sound: On",
+        "Quick Race · Results · Monza",
+        "POS",
+        "DRIVER",
+        "TEAM",
+        "TIME / GAP",
+        "PEN",
+        "SUMMARY",
+        "PODIUM",
+        "YOUR RACE",
+        "FASTEST LAP",
+        "Press Enter to return to the main menu.",
+        "Esc/Q menu",
+        "Ctrl-C quit",
+    ] {
+        assert!(
+            results.contains(needle),
+            "256-colour results screen is missing {needle:?}; screen:\n{results}"
+        );
+    }
+    assert!(
+        results.lines().any(|line| row_text(line).starts_with('>')
+            && line.contains("Yash")
+            && line.contains("Asterion Motorsport")),
+        "the player row carries the > marker in 256-colour mode:\n{results}"
+    );
+    let rows = results
+        .lines()
+        .filter(|line| TEAMS.iter().any(|team| line.contains(team.name)))
+        .count();
+    assert!(
+        rows >= 20,
+        "all 20 classification rows with team names stay visible in 256 colours:\n{results}"
+    );
+    let tail = String::from_utf8_lossy(&session.raw[before_results..]).into_owned();
+    assert!(
+        tail.contains("\x1b[48;5;160m"),
+        "256-colour red highlight background missing from the results screen"
+    );
+    assert!(
+        !tail.contains("\x1b[38;2;") && !tail.contains("\x1b[48;2;"),
+        "256-colour fallback must not emit 24-bit escapes on results screens"
+    );
+    assert!(
+        tail.contains("\x1b[38;5;"),
+        "256-colour foreground escapes missing from the results screen"
+    );
+
+    session.send(b"\r");
+    session.wait_for_screen(&["Terminal Formula Racing", "Quick Race", "Press q to quit"]);
     session.send(b"q");
     let status = session.wait_for_exit();
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
@@ -3705,14 +3972,24 @@ fn grand_prix_textmode_runs_qualifying_out_lap_flying_lap_results_grid_race_and_
         b"w",
         Duration::from_secs(8),
         &[
-            "130R - Grand Prix - Qualifying classification",
+            "Grand Prix · Qualifying classification · Monza",
             "Press Enter to start the race.",
+            "Esc/Q menu",
+            "Ctrl-C quit",
         ],
     );
     let qualifying = session.parser.screen().contents();
     for needle in [
-        "Player: Yash   Team: Asterion Motorsport",
-        "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Dry",
+        "Terminal Formula Racing",
+        "Player profile: Yash",
+        "■ Asterion Motorsport",
+        "Sound: On",
+        "Grand Prix · Qualifying classification · Monza",
+        "QUALIFYING SUMMARY",
+        "Circuit: Monza",
+        "Race distance: Short (3 laps)",
+        "AI difficulty: Pro",
+        "Weather preset: Dry",
         "GRID",
         "DRIVER",
         "TEAM",
@@ -3722,7 +3999,12 @@ fn grand_prix_textmode_runs_qualifying_out_lap_flying_lap_results_grid_race_and_
         "Onyx Competition",
         "M. Quintero",
         "Asterion Motorsport",
+        "POLE SITTER",
+        "YOUR GRID",
+        "Grid slot: P1 of 20",
         "Press Enter to start the race.",
+        "Esc/Q menu",
+        "Ctrl-C quit",
     ] {
         assert!(
             qualifying.contains(needle),
@@ -3769,14 +4051,21 @@ fn grand_prix_textmode_runs_qualifying_out_lap_flying_lap_results_grid_race_and_
         b"w",
         Duration::from_secs(12),
         &[
-            "130R - Grand Prix - Results",
+            "Grand Prix · Results · Monza",
             "Press Enter for the Qualifying classification.",
         ],
     );
     let results = session.parser.screen().contents();
     for needle in [
-        "Player: Yash   Team: Asterion Motorsport",
-        "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Dry",
+        "Terminal Formula Racing",
+        "Player profile: Yash",
+        "■ Asterion Motorsport",
+        "Grand Prix · Results · Monza",
+        "RACE SUMMARY",
+        "Circuit: Monza",
+        "Race distance: Short (3 laps)",
+        "AI difficulty: Pro",
+        "Weather preset: Dry",
         "POS",
         "DRIVER",
         "TEAM",
@@ -3785,7 +4074,7 @@ fn grand_prix_textmode_runs_qualifying_out_lap_flying_lap_results_grid_race_and_
         "Yash",
         "R. Delacroix",
         "Meridian Motori",
-        "Fastest lap:",
+        "FASTEST LAP",
         "Press Enter for the Qualifying classification.",
     ] {
         assert!(
@@ -3803,8 +4092,10 @@ fn grand_prix_textmode_runs_qualifying_out_lap_flying_lap_results_grid_race_and_
     // Enter shows the Qualifying classification again after the race.
     session.send(b"\r");
     session.wait_for_screen(&[
-        "130R - Grand Prix - Qualifying classification",
+        "Grand Prix · Qualifying classification · Monza",
         "Press Enter to return to the main menu.",
+        "Esc/Q menu",
+        "Ctrl-C quit",
     ]);
     let qualifying_after = session.parser.screen().contents();
     assert!(
@@ -3875,18 +4166,30 @@ fn grand_prix_invalidated_flying_lap_shows_warning_no_time_and_starts_last() {
         b"w",
         Duration::from_secs(8),
         &[
-            "130R - Grand Prix - Qualifying classification",
+            "Grand Prix · Qualifying classification · Monza",
             "Press Enter to start the race.",
             "NO TIME",
+            "Esc/Q menu",
+            "Ctrl-C quit",
         ],
     );
     let qualifying = session.parser.screen().contents();
+    for needle in [
+        "Grid slot: P20 of 20",
+        "Time: NO TIME",
+        "Lap invalidated by Track limits",
+    ] {
+        assert!(
+            qualifying.contains(needle),
+            "the invalidated Qualifying summary is missing {needle:?}; screen:\n{qualifying}"
+        );
+    }
     let player_row = qualifying
         .lines()
         .find(|line| row_text(line).starts_with('>'))
         .expect("the player's Qualifying row carries the > marker");
     assert!(
-        row_text(player_row).starts_with("> 20 ") && player_row.contains("Yash"),
+        row_text(player_row).starts_with(">20 ") && player_row.contains("Yash"),
         "an invalidated flying lap starts the player last (P20); row:\n{player_row}"
     );
     assert!(
@@ -4141,20 +4444,33 @@ fn career_textmode_runs_setup_intro_weather_qualifying_classification_race_resul
         b"w",
         Duration::from_secs(8),
         &[
-            "130R - Career - Round 1/5 - Qualifying classification",
+            "Career Round 1/5 · Qualifying classification · Monza",
             "Press Enter to start the race.",
+            "Esc/Q menu",
+            "Ctrl-C quit",
         ],
     );
     let qualifying = session.screen();
     for needle in [
-        "Player: Yash   Team: Asterion Motorsport",
-        "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Light rain",
+        "Terminal Formula Racing",
+        "Player profile: Yash",
+        "■ Asterion Motorsport",
+        "Sound: On",
+        "Career Round 1/5 · Qualifying classification · Monza",
+        "QUALIFYING SUMMARY",
+        "Circuit: Monza",
+        "Race distance: Short (3 laps)",
+        "AI difficulty: Pro",
+        "Weather preset: Light rain",
         "GRID",
         "DRIVER",
         "TEAM",
         "TIME",
         "Y. Takeda",
         "Onyx Competition",
+        "POLE SITTER",
+        "YOUR GRID",
+        "Grid slot: P1 of 20",
         "Press Enter to start the race.",
     ] {
         assert!(
@@ -4203,21 +4519,30 @@ fn career_textmode_runs_setup_intro_weather_qualifying_classification_race_resul
         b"w",
         Duration::from_secs(20),
         &[
-            "130R - Career - Round 1/5 - Results",
+            "Career Round 1/5 · Results · Monza",
             "Press Enter for the standings.",
         ],
     );
     let results = session.screen();
     for needle in [
-        "Player: Yash   Team: Asterion Motorsport",
-        "Circuit: Monza   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: Light rain",
+        "Terminal Formula Racing",
+        "Player profile: Yash",
+        "■ Asterion Motorsport",
+        "Career Round 1/5 · Results · Monza",
+        "RACE SUMMARY",
+        "Circuit: Monza",
+        "Race distance: Short (3 laps)",
+        "AI difficulty: Pro",
+        "Weather preset: Light rain",
         "POS",
         "DRIVER",
         "TEAM",
         "TIME / GAP",
         "BEST LAP",
         "Yash",
-        "Fastest lap:",
+        "YOUR RACE",
+        "Points: +25 pts",
+        "FASTEST LAP",
         "Press Enter for the standings.",
     ] {
         assert!(
@@ -4426,8 +4751,10 @@ fn career_quit_mid_round_saves_nothing_and_restart_keeps_weather_and_seed() {
         b"w",
         Duration::from_secs(8),
         &[
-            "130R - Career - Round 1/5 - Qualifying classification",
+            "Career Round 1/5 · Qualifying classification · Monza",
             "Press Enter to start the race.",
+            "Esc/Q menu",
+            "Ctrl-C quit",
         ],
     );
     session.send(b"\r");
@@ -4663,22 +4990,32 @@ fn career_full_short_season_completes_five_rounds_with_a_champion() {
         let weather_hud = format!("WEATHER {weather_label}");
         session.wait_for_screen_within(Duration::from_secs(5), &[&qualifying_title, &weather_hud]);
         let classification_title = format!(
-            "130R - Career - Round {}/5 - Qualifying classification",
+            "Career Round {}/5 · Qualifying classification · {circuit}",
             round + 1
         );
         session.hold_keys_until(
             b"w",
             Duration::from_secs(10),
-            &[&classification_title, "Press Enter to start the race."],
+            &[
+                &classification_title,
+                "Press Enter to start the race.",
+                "Esc/Q menu",
+                "Ctrl-C quit",
+            ],
         );
         let classification = session.screen();
-        let qualifying_header = format!(
-            "Circuit: {circuit}   Race distance: Short (3 laps)   AI difficulty: Pro   Weather: {weather_label}"
-        );
-        assert!(
-            classification.contains(&qualifying_header),
-            "Qualifying classification shows the drawn weather; screen:\n{classification}"
-        );
+        for needle in [
+            format!("Circuit: {circuit}"),
+            "Race distance: Short (3 laps)".to_string(),
+            "AI difficulty: Pro".to_string(),
+            format!("Weather preset: {weather_label}"),
+            "Grid slot: P1 of 20".to_string(),
+        ] {
+            assert!(
+                classification.contains(&needle),
+                "Qualifying classification is missing {needle:?}; screen:\n{classification}"
+            );
+        }
         assert!(
             classification
                 .lines()
@@ -4689,8 +5026,8 @@ fn career_full_short_season_completes_five_rounds_with_a_champion() {
         // Race: the fast-start hook puts the player 20 m from the line on the
         // final lap, so the race finishes shortly after Enter.
         session.send(b"\r");
-        let results_title = format!("130R - Career - Round {}/5 - Results", round + 1);
-        let results_weather = format!("Weather: {weather_label}");
+        let results_title = format!("Career Round {}/5 · Results · {circuit}", round + 1);
+        let results_weather = format!("Weather preset: {weather_label}");
         session.wait_for_screen_within(
             Duration::from_secs(10),
             &[
@@ -4700,10 +5037,17 @@ fn career_full_short_season_completes_five_rounds_with_a_champion() {
             ],
         );
         let results = session.screen();
-        assert!(
-            results.contains("Player: Yash   Team: Asterion Motorsport"),
-            "results header; screen:\n{results}"
-        );
+        for needle in [
+            "Player profile: Yash",
+            "■ Asterion Motorsport",
+            "Points: +25 pts",
+            "FASTEST LAP",
+        ] {
+            assert!(
+                results.contains(needle),
+                "Career results are missing {needle:?}; screen:\n{results}"
+            );
+        }
         assert!(
             results
                 .lines()
