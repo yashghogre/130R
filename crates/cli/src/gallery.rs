@@ -386,6 +386,8 @@ fn scene_params<'a>(
         sun_intensity: look.sun_intensity,
         time,
         pit_highlight: None,
+        // Gallery frames keep all five start gantry lamps lit (committed PNG files).
+        start_lamps_lit: 0b1_1111,
     }
 }
 
@@ -520,6 +522,16 @@ mod tests {
 
     fn monaco() -> TrackGeometry {
         load_track(TrackId::Monaco).expect("Monaco pack")
+    }
+
+    #[test]
+    fn gallery_scene_params_light_all_five_start_gantry_lamps() {
+        use super::scene_params;
+        use crate::render::camera::CameraPose;
+        use crate::render::math::Vec3;
+        let camera = CameraPose::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.5, 1.5);
+        let params = scene_params(&camera, &[], 0, Vec3::ZERO, false, 0.0);
+        assert_eq!(params.start_lamps_lit, 0b1_1111);
     }
 
     #[test]

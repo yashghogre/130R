@@ -157,6 +157,7 @@ pub fn frame_params<'a>(
         sun_intensity: SUN_INTENSITY,
         time: time_s,
         pit_highlight: None,
+        start_lamps_lit: 0,
     }
 }
 
@@ -537,6 +538,7 @@ mod tests {
         assert_eq!(params.car_count, 1);
         assert!(params.wetness.abs() < 1e-6, "showroom is always dry");
         assert!(params.pit_highlight.is_none());
+        assert_eq!(params.start_lamps_lit, 0, "showroom has no start gantry");
         const {
             assert!(FOG_COLOUR[2] > FOG_COLOUR[0], "studio haze is navy");
         }

@@ -148,6 +148,8 @@ pub struct FrameParams<'a> {
     pub time: f32,
     /// Pit box ring and beam while the car is in the pit lane.
     pub pit_highlight: Option<PitHighlight>,
+    /// Five-bit start-gantry lamp mask: bit `i` lights lamp slot 11 + i.
+    pub start_lamps_lit: u8,
 }
 
 const SHADER_TEMPLATE: &str = r#"
@@ -320,6 +322,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     if (s == 10) {
         col = col * 1.3 + vec3<f32>(0.18, 0.01, 0.0);
+    }
+    // Start gantry lamps: slots 11..=15, bit (s - 11) of globals.params.w.
+    // Lit lamps keep the shaded red vertex colour; unlit ones show a dark lens.
+    if (s >= 11 && s <= 15) {
+        let lamps = u32(round(globals.params.w));
+        if (((lamps >> u32(s - 11)) & 1u) == 0u) {
+            col = vec3<f32>(0.055, 0.025, 0.025);
+        }
     }
     col = col * (1.0 - 0.20 * globals.cam_up.w);
     let dist = length(in.world - globals.cam_pos.xyz);
@@ -977,7 +987,12 @@ impl Renderer {
         );
         push_f32s(
             &mut self.globals_scratch,
-            &[1.0, params.ambient, params.sun_intensity, 0.0],
+            &[
+                1.0,
+                params.ambient,
+                params.sun_intensity,
+                f32::from(params.start_lamps_lit),
+            ],
         );
         let highlight = params.pit_highlight;
         let (highlight_centre, highlight_radius) = match highlight {
@@ -1317,6 +1332,29 @@ mod tests {
         assert!(sources.contains(&format!("{SHADOW_NORMAL_OFFSET_M:.4}")));
         assert!(sources.contains(&format!("{SHADOW_DEPTH_BIAS_NDC:.8}")));
         assert!(!sources.contains("0.0016"), "old large shader bias remains");
+    }
+
+    #[test]
+    fn start_gantry_lamp_slots_read_the_phase_mask_from_params_w() {
+        let source = shader_source();
+        assert!(
+            source.contains("let lamps = u32(round(globals.params.w));"),
+            "the lamp mask must come from the free params.w float lane"
+        );
+        assert!(source.contains("if (s >= 11 && s <= 15)"));
+        assert!(
+            source.contains("((lamps >> u32(s - 11)) & 1u) == 0u"),
+            "each lamp slot must read its own mask bit"
+        );
+        assert!(source.contains("col = vec3<f32>(0.055, 0.025, 0.025);"));
+        // Slots 11..=15 fall through resolve_colour to the red base vertex
+        // colour, so lit lamps keep the shaded look from before.
+        let resolve_start = source
+            .find("fn resolve_colour")
+            .expect("resolve_colour in shader");
+        let vs_main_start = source.find("fn vs_main").expect("vs_main in shader");
+        let resolve = &source[resolve_start..vs_main_start];
+        assert!(!resolve.contains("s == 11") && !resolve.contains("s <= 15"));
     }
 
     #[test]
