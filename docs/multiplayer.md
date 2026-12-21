@@ -135,9 +135,9 @@ copying.
 
 ### In the live race
 
-- The driving keys are the same as your chosen scheme in Beginner and
-  Advanced, in Textmode and the 3D view. `C` still cycles the 3D view camera
-  (Chase camera, T-cam, Cockpit camera).
+- The driving keys follow your chosen scheme and **Settings → Driving keys**
+  (`WASD` or `Arrows`), in Beginner and Advanced, in Textmode and the 3D view.
+  `C` still cycles the 3D view camera (Chase camera, T-cam, Cockpit camera).
 - **There is no pause.** `Esc` (or the rebound Pause action) opens
   `Leave race? Y/N` without freezing anything: the host keeps stepping the
   race and pumping the network, and the client keeps sampling inputs and
@@ -407,8 +407,7 @@ sample); `Ping` runs every 125 ticks (250 ms) in both directions. Host heartbeat
 is the input stream: a connected client that sends no valid `InputFrame` for
 more than 1000 host ticks (2.0 s at 500 Hz) is marked DNF with `withdraw(seat)`
 deterministically on the host tick (`HEARTBEAT_TIMEOUT_TICKS`, matching the
-"about 2 s" target; the parenthetical "100 host ticks" in the ticket is a typo
-for 1000 500 Hz ticks). `Bye` withdraws immediately. The client reports
+"about 2 s" target). `Bye` withdraws immediately. The client reports
 `HostLost` once after more than 1500 ticks (3 s) without a new snapshot. There is
 no pause: the race runs until finished, everyone retires, or the host leaves;
 host leaving sends `Bye { HostLeft }` to everyone and ends the race.

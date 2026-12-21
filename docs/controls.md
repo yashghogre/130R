@@ -35,10 +35,10 @@ Weather presets are documented with their numbers in
 [tyres-weather.md](tyres-weather.md); Quick Race, the fictional team roster,
 the race start and the 19 AI drivers are documented in [race.md](race.md).
 
-Sources for the rules: the 2026 regulations summary in the design research report
-(`.devlocal/research/terminal-f1-game-design.md`, §1.1, §1.2, §3.2, §5.7 and
-§7.1–§7.3). Numbers marked **tuned** are game-balance constants documented beside
-their definition in `crates/engine/src/car.rs`, `crates/engine/src/input.rs` or
+Sources for the rules: the 2026 regulations summary in the design research
+report (§1.1, §1.2, §3.2, §5.7 and §7.1–§7.3). Numbers marked **tuned** are
+game-balance constants documented beside their definition in
+`crates/engine/src/car.rs`, `crates/engine/src/input.rs` or
 `crates/engine/src/sim.rs`.
 
 ## Paddock menus and launch splash

@@ -159,7 +159,7 @@ Validation gate: closed centreline, spacing in 2–5 m, and lap length within 1 
 ### Buddh remaining uncertainty
 
 - Start/finish comes from OSM relation node `1986414860` (member role `start`), an untagged node added with the relation in 2012; it sits on way `188020620`. Treat the start line placement as provisional and confirm it with the pit boxes when hand-authoring grid slots and start/finish.
-- The six alternate-layout links are excluded only because they are outside the Grand Prix circuit relation and join interior nodes of way `188020620`. Their real-world use (separate motorcycle, short-course or national layouts) was not field-checked for this ticket; they remain in OSM for a later layout review.
+- The six alternate-layout links are excluded only because they are outside the Grand Prix circuit relation and join interior nodes of way `188020620`. Their real-world use (separate motorcycle, short-course or national layouts) was not field-checked in this pass; they remain in OSM for a later layout review.
 - Pit lane `188019426` carries no `name` or pit-lane tag of its own; its only pit-lane evidence is the relation role `pit_lane`. Its entry, exit, boxes, wall and speed limit are not tagged in OSM and remain to hand-author.
 - Widths, elevation profile (published range about 14 m), sectors, grid slots, Straight Mode zones, Overtake points, kerbs, run-off, barriers, track-limit boundary, racing line, speed profile, scenery and structures are not in this draft (`pending_production_fields`).
 - Relation `2532569` has three versions, all from 2012-10-28, and its member ways are current in the 2026-12-20 pull; if OSM changes, re-run the importer and review the diff.
@@ -170,7 +170,7 @@ Validation gate: closed centreline, spacing in 2–5 m, and lap length within 1 
 - The draft packs are a derivative database of OpenStreetMap data. They live in their own data folder (`data/tracks/drafts/`), separate from the code, and every shipped copy must keep the attribution "© OpenStreetMap contributors".
 - ODbL 1.0 is share-alike for the derived database: keep the OpenStreetMap-derived track data under ODbL 1.0 with its notice. The game code stays under MIT OR Apache-2.0.
 - Only OpenStreetMap data from the Overpass API was used for centrelines (relation `148194` and its member ways; relation `2532569` and the `highway=raceway` ways around Buddh). Official Formula 1 / FIA maps and satellite imagery were not used, traced, or consulted as sources. The 2026-08-21 OSM changeset `187780077` notes that its contributor edited from BD Ortho IGN aerial imagery; that imagery was not accessed by this importer.
-- The TUM racetrack database (widths, baseline racing lines, LGPL-3.0) was not used in this ticket; those fields are still pending hand-authoring.
+- The TUM racetrack database (widths, baseline racing lines, LGPL-3.0) was not used in this pass; those fields are still pending hand-authoring.
 - Overpass snapshot timestamps: the `osm_base_timestamp` in each pack and in the summary table above (fresh pulls on 20 December 2026). The earlier cached 17 December 2026 pull of relation `148194` has identical member geometry; the cached Buddh raceway pull is unchanged except that it predates the fresh query that found relation `2532569`.
 
 ## Still to hand-author before production

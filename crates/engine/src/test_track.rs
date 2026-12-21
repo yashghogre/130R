@@ -2,7 +2,7 @@
 //!
 //! Prototype-only geometry: two 500 m straights joined by two 120 m left-hand
 //! semicircles, 12 m wide, counter-clockwise. It is deliberately analytic so
-//! the spike has no dependency on the track pack loader (tickets 04 and 07).
+//! the prototype has no dependency on the track pack loader.
 //! Replace with the Track pack model in production.
 
 use std::f64::consts::PI;

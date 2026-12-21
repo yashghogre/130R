@@ -530,8 +530,8 @@ impl Session {
 
     /// Applies an impact from another car at `closing_speed_ms` (m/s): light
     /// impacts damage the front wing, heavy impacts also damage the floor.
-    /// Returns the severity when Aero damage was applied; race collisions in
-    /// later tickets call this from the session.
+    /// Returns the severity when Aero damage was applied; race collisions call
+    /// this from the session.
     pub fn apply_car_impact(&mut self, closing_speed_ms: f64) -> Option<ImpactSeverity> {
         self.sim.car.apply_impact(closing_speed_ms)
     }

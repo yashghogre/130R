@@ -240,7 +240,7 @@ Validation gate: closed centreline, spacing in 2–5 m, and lap length within 1 
 - The draft packs are a derivative database of OpenStreetMap data. They live in their own data folder (`data/tracks/drafts/`), separate from the code, and every shipped copy must keep the attribution "© OpenStreetMap contributors".
 - ODbL 1.0 is share-alike for the derived database: keep the OpenStreetMap-derived track data under ODbL 1.0 with its notice. The game code stays under MIT OR Apache-2.0.
 - Only OpenStreetMap centreline geometry from the Overpass API was used. Official Formula 1 / FIA maps and satellite imagery were not used, traced, or consulted as sources.
-- The TUM racetrack database (widths, baseline racing lines, LGPL-3.0) was not used in this ticket; those fields are still pending hand-authoring.
+- The TUM racetrack database (widths, baseline racing lines, LGPL-3.0) was not used in this pass; those fields are still pending hand-authoring.
 - Overpass snapshot timestamps: the `osm_base_timestamp` in each pack and in the summary table above (cached pulls from 17 December 2026). A fresh pull may differ slightly as OpenStreetMap is edited.
 
 ## Still to hand-author before production

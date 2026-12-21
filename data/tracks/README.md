@@ -20,9 +20,9 @@ licence and attribution in its `provenance` block.
 `crates/track-import`. They hold the closed centreline in local metres,
 projection, start/finish point, provenance and OSM element IDs. Widths,
 elevation, sectors, grid, pit lane, zones, kerbs, racing line and scenery are
-still hand-authored before production; see
-`docs/spikes/03a-track-import-report.md` for Monza, Suzuka and COTA and
-`docs/spikes/03b-track-import-report.md` for Monaco and Buddh.
+still hand-authored before production. The import reports (03a for Monza,
+Suzuka and COTA; 03b for Monaco and Buddh) are development notes kept in the
+development workspace and are not required to use or rebuild the data.
 
 Regenerate from the repository root:
 

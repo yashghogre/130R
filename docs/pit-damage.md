@@ -236,7 +236,7 @@ Wall contacts and car-to-car impacts apply Aero damage to `Car::aero_damage`
 - **Car impacts:** `Session::apply_car_impact(closing_speed_ms)` applies an
   impact from another car and returns `Some(ImpactSeverity::Light | Heavy)` when
   damage was applied (or `None` below the threshold). Race collisions and
-  collision penalties in later tickets call this from the session.
+  collision penalties call this from the session.
 - **Wall impacts:** `DriveSim` checks the pack barriers every tick; a wall hit
   clamps the car inside the barrier line, removes the velocity into the wall,
   scrubs speed on a damaging hit and calls the same impact damage model with the

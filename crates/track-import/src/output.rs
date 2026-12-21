@@ -327,7 +327,7 @@ pub fn render_report(imported: &[ImportedCircuit]) -> String {
     );
     out.push_str(
         "- The TUM racetrack database (widths, baseline racing lines, LGPL-3.0) was not used in \
-         this ticket; those fields are still pending hand-authoring.\n",
+         this pass; those fields are still pending hand-authoring.\n",
     );
     out.push_str(
         "- Overpass snapshot timestamps: the `osm_base_timestamp` in each pack and in the summary \
@@ -748,7 +748,7 @@ pub fn render_hard_report(imported: &[ImportedCircuit]) -> String {
     );
     out.push_str(
         "- The TUM racetrack database (widths, baseline racing lines, LGPL-3.0) was not used in \
-         this ticket; those fields are still pending hand-authoring.\n",
+         this pass; those fields are still pending hand-authoring.\n",
     );
     out.push_str(
         "- Overpass snapshot timestamps: the `osm_base_timestamp` in each pack and in the summary \
@@ -940,8 +940,8 @@ fn render_buddh_notes(out: &mut String, item: &ImportedCircuit) {
          grid slots and start/finish.\n\
          - The six alternate-layout links are excluded only because they are outside the Grand \
          Prix circuit relation and join interior nodes of way `188020620`. Their real-world use \
-         (separate motorcycle, short-course or national layouts) was not field-checked for this \
-         ticket; they remain in OSM for a later layout review.\n\
+         (separate motorcycle, short-course or national layouts) was not field-checked in this \
+         pass; they remain in OSM for a later layout review.\n\
          - Pit lane `188019426` carries no `name` or pit-lane tag of its own; its only pit-lane \
          evidence is the relation role `pit_lane`. Its entry, exit, boxes, wall and speed limit \
          are not tagged in OSM and remain to hand-author.\n\
