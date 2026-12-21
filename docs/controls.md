@@ -23,9 +23,11 @@ Ghost storage and measured numbers are in [time-trial.md](time-trial.md).
 The choices fix the key layout, the assist flags, the tyres and what the 3D
 view and Textmode draw for that session. The scheme pickers in Time Trial and
 Quick Race start on **Beginner**, and Grand Prix setup uses the same defaults;
-**Advanced** is one selection away. Every
-default key is rebindable in **Settings → Key bindings**; the Arrow layout
-keeps the same non-driving keys.
+**Advanced** is one selection away. Every default key is rebindable in
+**Settings → Key bindings** across the Beginner, Advanced and Arrow layout
+columns. **Settings → Driving keys** (`WASD` default, or `Arrows`) selects the
+driving keys for every session and view (see
+[Driving keys: WASD or Arrows](#driving-keys-wasd-or-arrows)).
 The simulation stays deterministic: all of these controls are canonical
 `ActionState` bits logged per tick (`130RLOG4`, four bytes per tick, plus the
 Weather preset and starting Compound in the header). Compounds, Tyre wear and
@@ -92,8 +94,9 @@ you clear or overwrite it, so treat the clipboard as a secret too. Lobby and joi
 screens update from a 25 ms poll-driven idle tick, so joins, ready flags, ping
 and path changes, host closing and rejections appear without pressing a key.
 
-In a live race the driving keys are the same as the chosen scheme, in Beginner
-and Advanced, in Textmode and the 3D view. **There is no pause.** Instead:
+In a live race the driving keys follow the chosen scheme and **Settings →
+Driving keys** (`WASD` or `Arrows`), in Beginner and Advanced, in Textmode and
+the 3D view. **There is no pause.** Instead:
 
 - `Esc` (or the Pause action if rebound) opens `Leave race? Y/N`. The dialog
   does not freeze anything: the host keeps ticking and pumping the network and
@@ -146,6 +149,34 @@ to the main menu, Ctrl-C quits the app).
 | `C` | Camera cycle | 3D view only: Chase camera → T-cam → Cockpit camera. |
 | `Esc` | Pause | Solo sessions: freezes the session clock; `Q` then `Y` confirms quitting. Live multiplayer races have no pause: `Esc` opens `Leave race? Y/N` instead (see above). |
 
+## Driving keys: WASD or Arrows
+
+**Settings → Driving keys** chooses `WASD` (default) or `Arrows` for every
+session — Time Trial, Quick Race, Grand Prix, Career and live Multiplayer — in
+Textmode and the 3D view:
+
+- **`WASD`** keeps each scheme's layout: Beginner uses `W`/`S`/`A`/`D` plus
+  `Space` Boost, `Esc` Pause and `C` Camera cycle; Advanced uses the full
+  default table above.
+- **`Arrows` with Advanced** uses the whole **Arrow layout** map: `↑` throttle,
+  `↓` brake, `←`/`→` steer, and every other action from the Arrow layout
+  column (the Advanced defaults unless rebound).
+- **`Arrows` with Beginner** keeps the reduced Beginner set: throttle, brake,
+  steer left and steer right come from the Arrow layout (`↑`/`↓`/`←`/`→` by
+  default), while Boost (`Space`), Pause (`Esc`) and Camera cycle (`C`) stay as
+  bound in the Beginner layout. Advanced-only actions such as manual shift,
+  Active Aero or Overtake Mode do not become active. Driving keys win if a
+  Beginner action is rebound to an arrow key.
+- The Arrow layout column in **Settings → Key bindings** is editable: rebinding
+  Throttle there changes the driving key in both `Arrows` modes, and editing
+  another Advanced Arrow action changes it in Advanced `Arrows`.
+- HUD hints, start guidance, pause/quit prompts and the 3D view status line
+  follow the active keys; the arrow keys show as `↑ ↓ ← →` in those hints and
+  prompts. Settings and the key binding editor keep the names `Up`, `Down`,
+  `Left` and `Right`.
+- The default stays `WASD`, so existing play and Player profiles are unchanged;
+  a profile without `driving_keys` loads as `WASD` at schema 3.
+
 ## Held keys and terminal key-release support
 
 Session startup asks the terminal for its Kitty keyboard protocol flags once
@@ -174,7 +205,10 @@ prototype `130r drive` command uses the same probe and modes.
 ## Beginner scheme
 
 Beginner drives with `W` throttle, `S` brake, `A`/`D` steer, `Space` Boost
-(hold), `Esc` pause and `C` camera cycle — nothing else is bound. Every aid is
+(hold), `Esc` pause and `C` camera cycle — nothing else is bound. (This is the
+default `WASD` Driving keys setting; with **Settings → Driving keys →
+Arrows**, throttle, brake and steering move to `↑`/`↓`/`←`/`→` while `Space`,
+`Esc` and `C` stay.) Every aid is
 an independent boolean flag in `Assists` (`crates/engine/src/car.rs`); the
 Beginner preset sets all of them and Advanced (`Assists::default()`) leaves all
 of them off. Launch assist runs the standing start: it holds the car on the
@@ -602,10 +636,20 @@ In **Grand Prix Qualifying** the same five HUD rows show:
   records, Ghost storage/replay, per-circuit and per-Weather separation,
   non-colliding Ghost replay and profile schema/atomic writes are covered by 7
   tests in `crates/engine/tests/time_trial.rs`; see [time-trial.md](time-trial.md).
+- Driving keys: `crates/engine/tests/profile.rs` covers `DrivingKeys` labels,
+  cycle and default, the `WASD` old-profile load and `Arrows` round-trip at
+  schema 3, and `Bindings::active_key`/`active_action` for all four
+  scheme × Driving keys combinations, edited Arrow keys and Beginner isolation
+  (the PTY tests listed under terminal and 3D view cover the setting screen and
+  arrow driving in Textmode, Quick Race start guidance, live Multiplayer and
+  the 3D view).
 - Terminal boundary: `crates/cli/tests/terminal.rs`
   (`monza_hud_shows_2026_controls_and_mfd_adjusts_without_pausing`,
   `textmode_shows_pit_lane_box_stop_and_release_states_and_damage_repair`,
   `settings_rebinds_overtake_mode_and_persists_the_new_key`,
+  `settings_driving_keys_toggle_persists_and_arrow_keys_drive_in_textmode`,
+  `quick_race_arrow_driving_keeps_start_guidance_and_hints_on_arrows`,
+  `multiplayer_live_arrows_hints_follow_driving_keys`,
   `setup_light_and_heavy_rain_force_compounds_and_show_wet_textmode_state`,
   `dry_setup_defaults_to_medium_and_player_can_pick_soft`,
   `scheme_picker_applies_beginner_with_racing_line_and_advanced_hides_it` for
@@ -619,6 +663,7 @@ In **Grand Prix Qualifying** the same five HUD rows show:
   `three_d_view_heavy_rain_selection_shows_wet_hud_and_wet_scene_stats`,
   `autostart_with_light_rain_selects_the_light_rain_scene_and_shows_wet_hud`,
   `three_d_view_quick_race_shows_grid_lights_twenty_cars_hud_and_results`,
+  `three_d_view_arrow_driving_shows_arrow_hints_and_holds_and_releases_arrows`,
   `release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_textmode`
   and
   `release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_in_3d_view`,

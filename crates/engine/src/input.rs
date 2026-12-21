@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::car;
 use crate::car::{Assists, Car, CarControls};
+use crate::profile::DrivingKeys;
 
 /// Every action the game can receive, independent of the keys bound to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -354,6 +355,77 @@ impl Bindings {
         map.insert(action, key);
         Ok(())
     }
+
+    /// The key that performs `action` with the scheme and Driving keys setting.
+    pub fn active_key(
+        &self,
+        preset: Preset,
+        driving_keys: DrivingKeys,
+        action: Action,
+    ) -> Option<Key> {
+        match (preset, driving_keys) {
+            (Preset::Beginner, DrivingKeys::Wasd) => self.get(Layout::Beginner, action),
+            (Preset::Advanced, DrivingKeys::Wasd) => self.get(Layout::Advanced, action),
+            (Preset::Advanced, DrivingKeys::Arrows) => self.get(Layout::Arrows, action),
+            (Preset::Beginner, DrivingKeys::Arrows) if is_driving_action(action) => {
+                self.get(Layout::Arrows, action)
+            }
+            (Preset::Beginner, DrivingKeys::Arrows) => self.get(Layout::Beginner, action),
+        }
+    }
+
+    /// The action performed by `key` with the scheme and Driving keys setting.
+    pub fn active_action(
+        &self,
+        preset: Preset,
+        driving_keys: DrivingKeys,
+        key: Key,
+    ) -> Option<Action> {
+        match (preset, driving_keys) {
+            // Driving actions win over any Beginner action rebound to an arrow key.
+            (Preset::Beginner, DrivingKeys::Arrows) => {
+                let driving = self
+                    .map(Layout::Arrows)
+                    .iter()
+                    .find_map(|(&action, &bound)| {
+                        (is_driving_action(action) && bound == key).then_some(action)
+                    });
+                driving.or_else(|| {
+                    self.map(Layout::Beginner)
+                        .iter()
+                        .find_map(|(&action, &bound)| {
+                            (!is_driving_action(action) && bound == key).then_some(action)
+                        })
+                })
+            }
+            (Preset::Beginner, DrivingKeys::Wasd) => {
+                action_for_key(self.map(Layout::Beginner), key)
+            }
+            (Preset::Advanced, DrivingKeys::Wasd) => {
+                action_for_key(self.map(Layout::Advanced), key)
+            }
+            (Preset::Advanced, DrivingKeys::Arrows) => {
+                action_for_key(self.map(Layout::Arrows), key)
+            }
+        }
+    }
+}
+
+/// The actions the Driving keys setting moves onto the Arrow layout.
+const DRIVING_ACTIONS: [Action; 4] = [
+    Action::Throttle,
+    Action::Brake,
+    Action::SteerLeft,
+    Action::SteerRight,
+];
+
+fn is_driving_action(action: Action) -> bool {
+    DRIVING_ACTIONS.contains(&action)
+}
+
+fn action_for_key(map: &BTreeMap<Action, Key>, key: Key) -> Option<Action> {
+    map.iter()
+        .find_map(|(&action, &bound)| (bound == key).then_some(action))
 }
 
 /// Canonical action state for one tick. Logged as-is in replays, so it never

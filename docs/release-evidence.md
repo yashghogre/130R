@@ -300,6 +300,13 @@ Beginner keys (`W`, `S`, `A`/`D`, `Space`, `Esc`, `C`) and every Beginner aid
 are covered by `crates/engine/tests/beginner.rs` (14 tests) and the measured
 tables in [controls.md](controls.md#beginner-scheme).
 
+Driving keys (`WASD` / `Arrows`) are covered by the mapping and profile tests in
+`crates/engine/tests/profile.rs` and the PTY tests
+`settings_driving_keys_toggle_persists_and_arrow_keys_drive_in_textmode`,
+`quick_race_arrow_driving_keeps_start_guidance_and_hints_on_arrows`,
+`multiplayer_live_arrows_hints_follow_driving_keys` and
+`three_d_view_arrow_driving_shows_arrow_hints_and_holds_and_releases_arrows`.
+
 ## 3D screenshot gallery
 
 - 54 PNG frames, 960×540, in [`docs/screenshots/3d-view/`](screenshots/3d-view/):
@@ -467,6 +474,7 @@ substitute for the final playtest.
 | Multiplayer plan and docs (ticket 39) | Multiplayer was still planned for after v1 in early documents, and the release scope needed finalising once multiplayer moved into v1. | Scope updated to v1 live multiplayer (2–8 humans, no AI cars, iroh Online and Direct modes); ADR 0003 added; multiplayer guide, deferred list and README updated; end-to-end validation recorded. |
 | 3D start lamps (ticket 41) | In the 3D view the five start gantry lamps were static bright red geometry and did not follow the race start. | Lamp lenses moved to shader slots 11–15 and driven per frame by the race phase (dark before the sequence, one more lamp per red light, dark at lights out and after the race; unlit in Time Trial, Qualifying and the showroom); gallery scenes stay all-lit so all 54 PNG files remain byte-identical. Covered by unit tests and the gallery byte comparison; the lit-to-unlit look was not checked in a real terminal. |
 | Multiplayer ticket copy (ticket 42) | Selecting the wrapped ticket in the host or client lobby did not copy a usable ticket, and pasting wrapped text failed because a ticket cannot contain spaces. | `C` (or `c`) in both lobbies, including on the `JOINING` panel, copies the exact unwrapped ticket through OSC 52 (`pbcopy` also on macOS Terminal.app) and shows `Ticket copied to clipboard.` or a clear error; wrapping stays display-only; `c`/`C` still type on Join race; footer hints, guides and PTY tests updated. |
+| Driving keys (ticket 43) | The player reported that the arrow keys could not drive the car; only WASD worked without hand-rebinding keys. | Settings → Driving keys (`WASD` / `Arrows`) wired into every session and view: Advanced uses the editable Arrow layout, Beginner keeps its reduced keys plus the Arrow driving keys, HUD hints/prompts/start guidance and the 3D status line show `↑ ↓ ← →`, and old Player profiles load as `WASD` at schema 3. Covered by engine mapping/profile tests and Textmode, Quick Race, live Multiplayer and 3D view PTY tests. |
 
 Still pending: a **final-build human playtest** (driving feel with real keys on
 Ghostty/kitty, sound by ear, menu readability on the player's own terminal,

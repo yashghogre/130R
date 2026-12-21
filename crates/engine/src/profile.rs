@@ -45,6 +45,8 @@ pub struct Profile {
 #[serde(default)]
 pub struct Settings {
     pub bindings: Bindings,
+    /// Which keys drive throttle, brake and steering in every session.
+    pub driving_keys: DrivingKeys,
     pub camera: Camera,
     pub display_override: DisplayOverride,
     pub resolution_tier: ResolutionTier,
@@ -60,12 +62,40 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             bindings: Bindings::default(),
+            driving_keys: DrivingKeys::default(),
             camera: Camera::default(),
             display_override: DisplayOverride::default(),
             resolution_tier: ResolutionTier::default(),
             sound_on: true,
             volume: DEFAULT_VOLUME,
             team: 0,
+        }
+    }
+}
+
+/// Which keys drive the car: WASD with the scheme layout, or the Arrow layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrivingKeys {
+    #[default]
+    Wasd,
+    Arrows,
+}
+
+impl DrivingKeys {
+    pub const ALL: [DrivingKeys; 2] = [DrivingKeys::Wasd, DrivingKeys::Arrows];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DrivingKeys::Wasd => "WASD",
+            DrivingKeys::Arrows => "Arrows",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            DrivingKeys::Wasd => DrivingKeys::Arrows,
+            DrivingKeys::Arrows => DrivingKeys::Wasd,
         }
     }
 }

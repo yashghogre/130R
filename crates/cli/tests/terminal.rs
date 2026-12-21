@@ -23,7 +23,9 @@ use engine::car::{Compound, WeatherPreset};
 use engine::career::{CAREER_CALENDAR, Career};
 use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
 use engine::log::{InputLog, TrackId};
-use engine::profile::{Camera, DisplayOverride, Profile, ResolutionTier, profile_path};
+use engine::profile::{
+    Camera, DisplayOverride, DrivingKeys, Profile, ResolutionTier, profile_path,
+};
 use engine::race::{AiDifficulty, RaceDistance};
 use engine::roster::{TEAMS, selected_team};
 use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
@@ -84,6 +86,14 @@ fn left_cell(line: &str) -> &str {
 fn seed_profile(dir: &Path, name: &str) {
     Profile::new(name)
         .expect("valid name")
+        .save_to_dir(dir)
+        .expect("save the seeded Player profile");
+}
+
+fn seed_profile_with_driving_keys(dir: &Path, name: &str, driving_keys: DrivingKeys) {
+    let mut profile = Profile::new(name).expect("valid name");
+    profile.settings.driving_keys = driving_keys;
+    profile
         .save_to_dir(dir)
         .expect("save the seeded Player profile");
 }
@@ -664,9 +674,11 @@ fn settings_camera_display_and_resolution_cycle_and_persist() {
     session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
     open_settings(&mut session);
 
-    // Rows: Rename, Key bindings, Camera, Display, Resolution, Back.
-    session.send(DOWN);
-    session.send(DOWN);
+    // Rows: Rename, Key bindings, Driving keys, Camera, Display, Resolution,
+    // Sound, Volume, Back.
+    for _ in 0..3 {
+        session.send(DOWN);
+    }
     session.send(b"\r");
     session.wait_for_screen(&["Camera: T-cam", "Camera set to T-cam."]);
     session.send(b"\r");
@@ -957,6 +969,36 @@ fn enter_circuit_session(session: &mut TerminalSession, circuit_label: &str) {
 
 fn enter_monza_session(session: &mut TerminalSession) {
     enter_circuit_session(session, "Monza");
+}
+
+/// Starts a Beginner Time Trial at Monza in Textmode (Beginner is the default
+/// highlighted scheme).
+fn enter_monza_beginner_session(session: &mut TerminalSession) {
+    enter_circuit_picker(session);
+    session.send(b"\r");
+    let circuit_line = "Circuit: Monza";
+    session.wait_for_screen(&[
+        "Select scheme",
+        circuit_line,
+        "Beginner",
+        "Advanced",
+        "Enter next",
+    ]);
+    session.wait_until("Beginner highlighted by default", |screen| {
+        screen
+            .lines()
+            .any(|line| row_text(line).starts_with("> Beginner"))
+    });
+    session.send(b"\r");
+    step_through_weather_and_compound(session, circuit_line, "Beginner");
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Beginner",
+        "SPEED",
+        "GEAR",
+        "LAP 1",
+        "CURRENT 0:00.000",
+        "C camera",
+    ]);
 }
 
 #[test]
@@ -2284,10 +2326,11 @@ fn settings_sound_and_volume_persist_in_the_player_profile() {
     session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
     open_settings(&mut session);
 
-    // Rows: Rename, Key bindings, Camera, Display, Resolution, Sound, Volume,
-    // Back. Audio is disabled in tests, so Settings says it is unavailable.
+    // Rows: Rename, Key bindings, Driving keys, Camera, Display, Resolution,
+    // Sound, Volume, Back. Audio is disabled in tests, so Settings says it is
+    // unavailable.
     session.wait_for_screen(&["Sound: On (audio unavailable)", "Volume: 50%"]);
-    for _ in 0..5 {
+    for _ in 0..6 {
         session.send(DOWN);
     }
     session.wait_for_screen(&["> Sound: On (audio unavailable)"]);
@@ -2325,6 +2368,271 @@ fn settings_sound_and_volume_persist_in_the_player_profile() {
     second.wait_for_screen(&["Press q to quit"]);
     second.send(b"q");
     assert_eq!(second.wait_for_exit().exit_code(), 0);
+}
+
+#[test]
+fn settings_driving_keys_toggle_persists_and_arrow_keys_drive_in_textmode() {
+    let dir = TempDir::new("driving-keys-arrows");
+    seed_profile(dir.path(), "Yash");
+    let mut session = TerminalSession::spawn_in(dir.path());
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    open_settings(&mut session);
+
+    // Rows: Rename, Key bindings, Driving keys, Camera, Display, Resolution,
+    // Sound, Volume, Back.
+    session.wait_for_screen(&["Driving keys: WASD"]);
+    session.send(DOWN);
+    session.send(DOWN);
+    session.wait_for_screen(&[
+        "> Driving keys: WASD",
+        "Drive with WASD or the arrow keys.",
+        "DRIVING KEYS · WASD",
+    ]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "Driving keys: Arrows",
+        "Driving keys set to Arrows.",
+        "DRIVING KEYS · ARROWS",
+    ]);
+    let saved = Profile::load_from_dir(dir.path()).unwrap().unwrap();
+    assert_eq!(saved.settings.driving_keys, DrivingKeys::Arrows);
+    assert_eq!(saved.schema_version, 3);
+
+    // Left/Right toggle the setting too, and every change saves at once.
+    session.send(LEFT);
+    session.wait_for_screen(&["Driving keys: WASD", "Driving keys set to WASD."]);
+    let saved = Profile::load_from_dir(dir.path()).unwrap().unwrap();
+    assert_eq!(saved.settings.driving_keys, DrivingKeys::Wasd);
+    session.send(RIGHT);
+    session.wait_for_screen(&["Driving keys: Arrows", "Driving keys set to Arrows."]);
+    let saved = Profile::load_from_dir(dir.path()).unwrap().unwrap();
+    assert_eq!(saved.settings.driving_keys, DrivingKeys::Arrows);
+
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+
+    // Relaunch shows the saved setting; Beginner Time Trial then drives with
+    // the arrow keys and shows arrow hints.
+    let log = dir.path().join("arrows-session.bin");
+    let log_text = log.to_str().expect("utf-8 log path").to_string();
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut second =
+        TerminalSession::spawn(&[("130R_CONFIG_DIR", config), ("130R_SESSION_LOG", &log_text)]);
+    second.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    open_settings(&mut second);
+    second.wait_for_screen(&["Driving keys: Arrows"]);
+    second.send(ESC);
+    second.wait_for_screen(&["> Settings", "Press q to quit"]);
+    for _ in 0..MENU_SETTINGS {
+        second.send(UP);
+    }
+    second.wait_until("Time Trial highlighted", |screen| {
+        screen
+            .lines()
+            .any(|line| row_text(line).starts_with("> Time Trial"))
+    });
+    enter_monza_beginner_session(&mut second);
+    let hints = second.screen();
+    for needle in [
+        "↑ throttle",
+        "↓ brake",
+        "←/→ steer",
+        "Space Boost",
+        "Esc pause",
+        "C camera",
+    ] {
+        assert!(
+            hints.contains(needle),
+            "Beginner Arrows hints are missing {needle:?}:\n{hints}"
+        );
+    }
+    for absent in ["W throttle", "S brake", "A/D steer"] {
+        assert!(
+            !hints.contains(absent),
+            "Beginner Arrows hints must not show {absent:?}:\n{hints}"
+        );
+    }
+
+    // W, E and Q do nothing in Beginner Arrows mode: no throttle, no shift.
+    for _ in 0..8 {
+        second.send(b"w");
+        second.send(b"e");
+        second.send(b"q");
+        second.pump_for(Duration::from_millis(45));
+    }
+    let idle = second.screen();
+    assert_eq!(
+        hud_speed_kmh(&idle),
+        Some(0.0),
+        "W must not throttle in Arrows mode:\n{idle}"
+    );
+    assert!(
+        !throttle_bar_filled(&idle),
+        "W must not fill the throttle bar in Arrows mode:\n{idle}"
+    );
+
+    // Repeating arrow Up keeps throttle held through the legacy fallback.
+    let up_deadline = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < up_deadline {
+        second.send(UP);
+        second.pump_for(Duration::from_millis(40));
+    }
+    second.wait_until("arrow Up fills the throttle bar", |screen| {
+        throttle_bar_filled(screen)
+    });
+    assert!(
+        hud_speed_kmh(&second.screen()).is_some_and(|speed| speed > 0.0),
+        "arrow Up should move the car:\n{}",
+        second.screen()
+    );
+
+    // Hold Up with Left, then Up with Right, to steer both ways.
+    for _ in 0..12 {
+        second.send(UP);
+        second.send(LEFT);
+        second.pump_for(Duration::from_millis(45));
+    }
+    for _ in 0..12 {
+        second.send(UP);
+        second.send(RIGHT);
+        second.pump_for(Duration::from_millis(45));
+    }
+
+    // Pause and quit; the prompt keys follow the active keys.
+    second.send(ESC);
+    second.wait_for_screen(&[
+        "PAUSED",
+        "Session clock frozen.",
+        "Esc  Resume",
+        "Q    Quit session",
+    ]);
+    second.send(b"q");
+    second.wait_for_screen(&["Quit session?"]);
+    second.send(b"y");
+    second.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    second.send(b"q");
+    let status = second.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    second.drain_output();
+    second.assert_terminal_restored();
+
+    let saved = engine::InputLog::load(&log).expect("load the session log");
+    assert!(
+        !bit_blocks(&saved.actions, engine::ActionState::THROTTLE).is_empty(),
+        "arrow Up should record throttle ticks"
+    );
+    assert!(
+        !bit_blocks(&saved.actions, engine::ActionState::STEER_LEFT).is_empty(),
+        "arrow Left should record steer-left ticks"
+    );
+    assert!(
+        !bit_blocks(&saved.actions, engine::ActionState::STEER_RIGHT).is_empty(),
+        "arrow Right should record steer-right ticks"
+    );
+    assert!(
+        bit_blocks(&saved.actions, engine::ActionState::SHIFT_UP).is_empty()
+            && bit_blocks(&saved.actions, engine::ActionState::SHIFT_DOWN).is_empty(),
+        "E/Q must not shift in Beginner Arrows mode"
+    );
+}
+
+#[test]
+fn quick_race_arrow_driving_keeps_start_guidance_and_hints_on_arrows() {
+    let dir = TempDir::new("quick-arrows");
+    seed_profile_with_driving_keys(dir.path(), "Yash", DrivingKeys::Arrows);
+    let mut session = TerminalSession::spawn_in(dir.path());
+    open_quick_race_setup(&mut session);
+    session.send(b"\r");
+    session.wait_for_screen_within(
+        Duration::from_secs(5),
+        &[
+            "130R | Monza | Quick Race | Beginner | Pro | Yash (Asterion Motorsport)",
+            "PRE-START",
+            "Hold ↑ throttle",
+            "launch assist holds the car",
+            "↑ throttle",
+            "↓ brake",
+            "←/→ steer",
+            "Space Boost",
+            "Esc pause",
+            "C camera",
+        ],
+    );
+    let start = session.screen();
+    for absent in ["Hold W throttle", "W throttle", "A/D steer"] {
+        assert!(
+            !start.contains(absent),
+            "Arrows Quick Race start must not show {absent:?}:\n{start}"
+        );
+    }
+    // Esc pauses, then Q and Y return to the main menu.
+    session.send(ESC);
+    session.wait_for_screen(&[
+        "PAUSED",
+        "Race clock frozen.",
+        "Esc  Resume",
+        "Q    Quit session",
+    ]);
+    session.send(b"q");
+    session.wait_for_screen(&["Quit session?", "Y    Quit to main menu"]);
+    session.send(b"y");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn multiplayer_live_arrows_hints_follow_driving_keys() {
+    let dir = TempDir::new("mp-arrows");
+    seed_profile_with_driving_keys(dir.path(), "Yash", DrivingKeys::Arrows);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_MP_TEST", "host"),
+        ("130R_MP_TEST_BOTS", "1"),
+        ("130R_RACE_SEED", "130"),
+    ]);
+    open_multiplayer_hub(&mut session);
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer - Host setup", "Enter open lobby"]);
+    session.send(b"\r");
+    session.wait_until("host lobby is ready to start", |screen| {
+        screen.contains("All ready. Press Enter to start the race.")
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R | Monza | Multiplayer | Beginner | Yash (Asterion Motorsport)",
+        "PRE-START",
+        "↑ throttle",
+        "↓ brake",
+        "←/→ steer",
+        "Esc leave race",
+        "Space Boost",
+    ]);
+    let race = session.screen();
+    for absent in ["W throttle", "A/D steer"] {
+        assert!(
+            !race.contains(absent),
+            "live Arrows hints must not show {absent:?}:\n{race}"
+        );
+    }
+    session.send(ESC);
+    session.wait_for_screen(&["Leave race? Y/N", "Y    Leave race"]);
+    session.send(b"y");
+    session.wait_for_screen(&["You left the live race.", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
 }
 
 #[test]
@@ -5457,11 +5765,19 @@ fn narrow_80x24_menus_keep_every_essential_line_and_use_the_colour_fallback() {
         "130R - Settings",
         "Rename",
         "Key bindings",
+        "Driving keys: WASD",
+        "Camera: Chase camera",
+        "Display: Auto",
+        "Resolution: 960×540",
         "Sound: On (audio unavailable)",
         "Volume: 50%",
         "Back",
     ]);
-    for _ in 0..5 {
+    for _ in 0..2 {
+        session.send(DOWN);
+    }
+    session.wait_for_screen(&["> Driving keys: WASD", "Drive with WASD or the arrow keys."]);
+    for _ in 0..4 {
         session.send(DOWN);
     }
     session.wait_for_screen(&["> Sound: On (audio unavailable)"]);
