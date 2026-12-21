@@ -1,9 +1,12 @@
-//! Multiplayer transport for 130R, built on iroh 1.7.0.
+//! Multiplayer transport for 130R, built on iroh 1.7.0, plus the
+//! transport-agnostic protocol, codec, lobby and host/client loops.
 //!
 //! This crate owns all sockets, QUIC streams and runtime-facing code. It never
 //! starts a thread or a tokio runtime: the caller (`cli`) provides a runtime and
-//! drives the async methods. Game protocol messages are not defined here yet;
-//! [`Peer`] only carries opaque control messages and datagrams.
+//! drives the async iroh methods, while the protocol loops are polled without
+//! blocking through the [`NetTransport`] interface. Protocol messages contain no
+//! iroh types; [`InMemoryNetwork`] provides a deterministic virtual-clock
+//! transport for tests.
 //!
 //! ```
 //! use net::{JoinInfo, RelayChoice, TransportConfig};
@@ -18,6 +21,27 @@
 //! `tests/transport_probe.rs` and only run when `130R_NET_PROBE=1` is set.
 
 #![forbid(unsafe_code)]
+
+mod buffer;
+pub mod client;
+pub mod codec;
+pub mod host;
+pub mod in_memory;
+mod lobby;
+mod transport;
+
+pub use buffer::{SNAPSHOT_BUFFER_CAPACITY, SnapshotFrame};
+pub use client::{ClientConfig, ClientEvent, ClientPhase, ClientSession};
+pub use codec::{
+    Bye, ByeReason, HELD_ACTION_BITS, Hello, InputFrame, Lobby, LobbyConfig, MAX_APP_VERSION_CHARS,
+    MAX_CONTROL_BYTES, MAX_INPUT_FRAME_BYTES, MAX_INPUT_FRAME_TICKS, MAX_NAME_CHARS,
+    MAX_SNAPSHOT_BYTES, MAX_TICKET_BYTES, Message, PROTOCOL_VERSION, Ping, Player, PlayerChoice,
+    Pong, ProtocolError, RaceOver, Reject, RejectReason, Snapshot, Start, Welcome, decode_message,
+    encode_message, hold_repeat, sanitise_display_name, validate_app_version, validate_player_name,
+};
+pub use host::{HostConfig, HostError, HostEvent, HostPhase, HostSession};
+pub use in_memory::{InMemoryNetwork, InMemoryTransport, NetworkProfile};
+pub use transport::{ConnId, NetTransport, TransportEvent};
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -138,9 +162,17 @@ impl JoinInfo {
         Self(EndpointTicket::new(addr.clone()))
     }
 
-    /// Parses a ticket string, ignoring surrounding whitespace.
+    /// Parses a ticket string, ignoring surrounding whitespace. Tickets longer
+    /// than [`MAX_TICKET_BYTES`] (4 KiB) are rejected before parsing.
     pub fn parse(text: &str) -> Result<Self, NetError> {
-        text.trim()
+        let trimmed = text.trim();
+        if trimmed.len() > MAX_TICKET_BYTES {
+            return Err(NetError::JoinInfo(format!(
+                "ticket is {} bytes, limit is {MAX_TICKET_BYTES}",
+                trimmed.len()
+            )));
+        }
+        trimmed
             .parse::<EndpointTicket>()
             .map(Self)
             .map_err(|err| NetError::JoinInfo(err.to_string()))

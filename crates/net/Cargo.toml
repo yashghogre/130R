@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+engine = { path = "../engine" }
 iroh = { workspace = true }
 iroh-tickets = { workspace = true }
 tokio = { workspace = true }
