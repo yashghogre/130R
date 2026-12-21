@@ -588,16 +588,7 @@ mod tests_support {
         LobbyConfig, NetworkProfile,
     };
 
-    use crate::multiplayer::{LinkPath, PathReporter};
     use crate::session_ui::load_track;
-
-    pub(super) struct NoPaths;
-
-    impl PathReporter for NoPaths {
-        fn path_for(&self, _seat: Option<u8>) -> Option<LinkPath> {
-            None
-        }
-    }
 
     pub(super) fn load_monza() -> TrackGeometry {
         load_track(TrackId::Monza).expect("Monza pack loads")
@@ -695,7 +686,7 @@ mod prediction_tests {
         if predicted {
             client.enable_prediction(load_monza());
         }
-        let mut source = RaceSource::client(client, Box::new(NoPaths));
+        let mut source = RaceSource::client(client, PathReporter::simulated(None));
         let mut samples = Vec::new();
         let mut cpu = Duration::ZERO;
         let mut ran = 0usize;
@@ -766,7 +757,7 @@ mod prediction_tests {
         // Leave cleans prediction state.
         let (mut host, mut client, mut now) = joined_pair(true);
         client.enable_prediction(load_monza());
-        let mut source = RaceSource::client(client, Box::new(NoPaths));
+        let mut source = RaceSource::client(client, PathReporter::simulated(None));
         let frame_dt = Duration::from_millis(16);
         for _ in 0..12 {
             now += frame_dt;
@@ -783,7 +774,7 @@ mod prediction_tests {
     fn predicted_client_source_host_lost_clears_prediction_state() {
         let (mut host, mut client, mut now) = joined_pair(true);
         client.enable_prediction(load_monza());
-        let mut source = RaceSource::client(client, Box::new(NoPaths));
+        let mut source = RaceSource::client(client, PathReporter::simulated(None));
         let frame_dt = Duration::from_millis(16);
         for _ in 0..12 {
             now += frame_dt;
@@ -857,7 +848,7 @@ mod prediction_tests {
     fn run_normal(predicted: bool, frames: usize) -> (usize, f64, u64) {
         let frame_dt = Duration::from_millis(16);
         let (mut host, client, mut now) = normal_pair(predicted);
-        let mut source = RaceSource::client(client, Box::new(NoPaths));
+        let mut source = RaceSource::client(client, PathReporter::simulated(None));
         let mut active_at = None;
         let mut cpu = Duration::ZERO;
         let mut measured = 0usize;
