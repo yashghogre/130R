@@ -4,9 +4,15 @@ members = [
     "crates/audio",
     "crates/engine",
     "crates/cli",
+    "crates/net",
     "crates/track-import",
     "crates/track-author",
 ]
+
+[workspace.dependencies]
+iroh = "=1.7.0"
+iroh-tickets = "=1.0.0"
+tokio = { version = "=1.54.2", features = ["rt", "time"] }
 
 [workspace.package]
 version = "0.1.0"

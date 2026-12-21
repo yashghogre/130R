@@ -15,9 +15,18 @@ allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
+    # Transitive iroh 1.7.0 crates (ed25519-dalek, curve25519-dalek, subtle,
+    # sha1_smol); permissive, OSI approved and FSF Free/Libre.
+    "BSD-3-Clause",
     "ISC",
     "Zlib",
     "Unicode-3.0",
+    # Transitive iroh 1.7.0 crates (pharos, async_io_stream, ws_stream_wasm);
+    # public-domain dedication, OSI approved. Wasm-only, not built on desktop.
+    "Unlicense",
+    # Root certificate data crates (webpki-roots, webpki-root-certs) pulled in
+    # by iroh 1.7.0; permissive data licence, no code copyleft.
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
 
