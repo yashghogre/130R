@@ -1,20 +1,27 @@
-//! Seam 1: platform-independent golden outcome assertions for the scripted
-//! Quick Race matrix (Advanced/Beginner, Dry/Light rain/Heavy rain, grid 1/20,
-//! seeds 130/131) and `new_from_qualifying`, captured from the engine before
-//! the one-engine refactor. Only integer, discrete and string fields are
-//! asserted (no f64 hashes), so the golden text is portable across platforms.
+//! Seam 1: platform-independent golden outcome assertions for two
+//! representative scripted Quick Race configs: Advanced/Dry/grid 1/seed 130
+//! and Beginner/Heavy rain/grid 20/seed 131. Only integer, discrete and string
+//! fields are asserted (no f64 hashes), so the golden text is portable across
+//! platforms.
+//!
+//! The full 26-config parity matrix (2 presets x 3 weathers x 2 grid slots x 2
+//! seeds plus 2 Qualifying-grid starts) was verified once during the ticket 34
+//! refactor and recorded in that ticket's evidence. Running all 26 full races
+//! every time cost about half a CPU-hour per workspace run, so the default
+//! suite keeps only representative full races. For a deliberate simulation
+//! outcome change, regenerate the full matrix once (from git history or the
+//! ticket 34 fixtures) instead of re-adding 24 full races to every run.
+//! Qualifying-grid starts stay covered by `grand_prix.rs` and `live_race.rs`
+//! (`new_from_qualifying_uses_the_qualifying_grid_and_forced_compounds`).
 
 #![allow(clippy::unwrap_used, reason = "test code asserts on known fixtures")]
 
 use std::fmt::Write as _;
 use std::path::Path;
 
-use engine::ai::RACE_CAR_COUNT;
 use engine::car::{Compound, WeatherPreset};
 use engine::input::{ActionState, Preset, SteeringCalibration};
-use engine::qualifying::{QualifyingEntry, QualifyingResult};
 use engine::race::{AiDifficulty, RaceConfig, RaceDistance, RacePhase, RaceSession, RaceSnapshot};
-use engine::roster::{ai_field, selected_team};
 use engine::session::SessionSnapshot;
 use engine::track::{TrackGeometry, TrackPack};
 
@@ -186,54 +193,6 @@ fn base_config(preset: Preset, weather: WeatherPreset, grid_slot: u8, seed: u64)
     }
 }
 
-fn qualifying_result(config: &RaceConfig, player_slot: u8) -> QualifyingResult {
-    let field = ai_field(config.team);
-    // Player takes `player_slot` (1-based); AI cars fill the other slots in
-    // reversed roster order, so the grid is a non-trivial permutation.
-    let mut grid = [0u8; RACE_CAR_COUNT];
-    let mut ai_car = RACE_CAR_COUNT as u8 - 1;
-    for (slot, cell) in grid.iter_mut().enumerate() {
-        if slot + 1 == usize::from(player_slot) {
-            *cell = 0;
-        } else {
-            *cell = ai_car;
-            ai_car -= 1;
-        }
-    }
-    let entries: [QualifyingEntry; RACE_CAR_COUNT] = std::array::from_fn(|slot| {
-        let car = grid[slot];
-        if car == 0 {
-            QualifyingEntry {
-                position: (slot + 1) as u8,
-                car: 0,
-                is_player: true,
-                name: "",
-                team: config.team,
-                team_name: selected_team(config.team).name,
-                time_ms: Some(80_000),
-            }
-        } else {
-            let driver = &field[usize::from(car - 1)];
-            QualifyingEntry {
-                position: (slot + 1) as u8,
-                car,
-                is_player: false,
-                name: driver.name,
-                team: driver.team,
-                team_name: selected_team(driver.team).name,
-                time_ms: Some(80_000 + u64::from(car) * 137),
-            }
-        }
-    });
-    QualifyingResult {
-        entries,
-        grid,
-        player_time_ms: Some(80_000),
-        player_lap_invalid: false,
-        player_flying_lap_ms: Some(80_000),
-    }
-}
-
 const MAX_TICKS: u64 = 400_000;
 
 /// Formats one scripted race outcome using only platform-independent fields:
@@ -321,19 +280,15 @@ fn run_golden(label: &str, mut race: RaceSession, config: RaceConfig) {
     let track = load_track("monza");
     let mut driver = ScriptedDriver::new(&track, config.preset, config.weather);
     let mut ticks = 0u64;
-    let snap = loop {
-        let snap = race.snapshot();
-        if snap.phase == RacePhase::Finished {
-            break snap;
-        }
+    // One snapshot per tick: the snapshot after a tick is the state the next
+    // driver decision sees, so carry it instead of snapshotting twice.
+    let mut snap = race.snapshot();
+    while snap.phase != RacePhase::Finished && ticks < MAX_TICKS {
         let actions = driver.actions(&snap, &track);
         race.tick(actions);
-        let after = race.snapshot();
         ticks += 1;
-        if after.phase == RacePhase::Finished || ticks >= MAX_TICKS {
-            break after;
-        }
-    };
+        snap = race.snapshot();
+    }
     let actual = outcome_text(label, &race, &snap, ticks);
     let actual_body = actual
         .split_once('\n')
@@ -353,23 +308,6 @@ fn quick_golden(label: &str, preset: Preset, weather: WeatherPreset, grid_slot: 
     run_golden(label, race, config);
 }
 
-fn qualifying_golden(
-    label: &str,
-    preset: Preset,
-    weather: WeatherPreset,
-    team: u8,
-    seed: u64,
-    player_slot: u8,
-) {
-    let track = load_track("monza");
-    let mut config = base_config(preset, weather, 20, seed);
-    config.team = team;
-    config.difficulty = AiDifficulty::Expert;
-    let result = qualifying_result(&config, player_slot);
-    let race = RaceSession::new_from_qualifying(track, config, &result);
-    run_golden(label, race, config);
-}
-
 macro_rules! golden_test {
     ($name:ident, $label:literal, $preset:expr, $weather:expr, $grid:expr, $seed:expr) => {
         #[test]
@@ -379,188 +317,15 @@ macro_rules! golden_test {
     };
 }
 
+// Representative full-race goldens: Advanced from pole in the dry and
+// Beginner from the back in heavy rain. See the module comment for why the
+// other 24 matrix configs are not in the default suite.
 golden_test!(
     golden_adv_dry_grid1_seed130,
     "quick-Advanced-Dry-grid1-seed130",
     Preset::Advanced,
     WeatherPreset::Dry,
     1,
-    130
-);
-golden_test!(
-    golden_adv_dry_grid1_seed131,
-    "quick-Advanced-Dry-grid1-seed131",
-    Preset::Advanced,
-    WeatherPreset::Dry,
-    1,
-    131
-);
-golden_test!(
-    golden_adv_dry_grid20_seed130,
-    "quick-Advanced-Dry-grid20-seed130",
-    Preset::Advanced,
-    WeatherPreset::Dry,
-    20,
-    130
-);
-golden_test!(
-    golden_adv_dry_grid20_seed131,
-    "quick-Advanced-Dry-grid20-seed131",
-    Preset::Advanced,
-    WeatherPreset::Dry,
-    20,
-    131
-);
-golden_test!(
-    golden_adv_light_grid1_seed130,
-    "quick-Advanced-Light-rain-grid1-seed130",
-    Preset::Advanced,
-    WeatherPreset::LightRain,
-    1,
-    130
-);
-golden_test!(
-    golden_adv_light_grid1_seed131,
-    "quick-Advanced-Light-rain-grid1-seed131",
-    Preset::Advanced,
-    WeatherPreset::LightRain,
-    1,
-    131
-);
-golden_test!(
-    golden_adv_light_grid20_seed130,
-    "quick-Advanced-Light-rain-grid20-seed130",
-    Preset::Advanced,
-    WeatherPreset::LightRain,
-    20,
-    130
-);
-golden_test!(
-    golden_adv_light_grid20_seed131,
-    "quick-Advanced-Light-rain-grid20-seed131",
-    Preset::Advanced,
-    WeatherPreset::LightRain,
-    20,
-    131
-);
-golden_test!(
-    golden_adv_heavy_grid1_seed130,
-    "quick-Advanced-Heavy-rain-grid1-seed130",
-    Preset::Advanced,
-    WeatherPreset::HeavyRain,
-    1,
-    130
-);
-golden_test!(
-    golden_adv_heavy_grid1_seed131,
-    "quick-Advanced-Heavy-rain-grid1-seed131",
-    Preset::Advanced,
-    WeatherPreset::HeavyRain,
-    1,
-    131
-);
-golden_test!(
-    golden_adv_heavy_grid20_seed130,
-    "quick-Advanced-Heavy-rain-grid20-seed130",
-    Preset::Advanced,
-    WeatherPreset::HeavyRain,
-    20,
-    130
-);
-golden_test!(
-    golden_adv_heavy_grid20_seed131,
-    "quick-Advanced-Heavy-rain-grid20-seed131",
-    Preset::Advanced,
-    WeatherPreset::HeavyRain,
-    20,
-    131
-);
-golden_test!(
-    golden_beg_dry_grid1_seed130,
-    "quick-Beginner-Dry-grid1-seed130",
-    Preset::Beginner,
-    WeatherPreset::Dry,
-    1,
-    130
-);
-golden_test!(
-    golden_beg_dry_grid1_seed131,
-    "quick-Beginner-Dry-grid1-seed131",
-    Preset::Beginner,
-    WeatherPreset::Dry,
-    1,
-    131
-);
-golden_test!(
-    golden_beg_dry_grid20_seed130,
-    "quick-Beginner-Dry-grid20-seed130",
-    Preset::Beginner,
-    WeatherPreset::Dry,
-    20,
-    130
-);
-golden_test!(
-    golden_beg_dry_grid20_seed131,
-    "quick-Beginner-Dry-grid20-seed131",
-    Preset::Beginner,
-    WeatherPreset::Dry,
-    20,
-    131
-);
-golden_test!(
-    golden_beg_light_grid1_seed130,
-    "quick-Beginner-Light-rain-grid1-seed130",
-    Preset::Beginner,
-    WeatherPreset::LightRain,
-    1,
-    130
-);
-golden_test!(
-    golden_beg_light_grid1_seed131,
-    "quick-Beginner-Light-rain-grid1-seed131",
-    Preset::Beginner,
-    WeatherPreset::LightRain,
-    1,
-    131
-);
-golden_test!(
-    golden_beg_light_grid20_seed130,
-    "quick-Beginner-Light-rain-grid20-seed130",
-    Preset::Beginner,
-    WeatherPreset::LightRain,
-    20,
-    130
-);
-golden_test!(
-    golden_beg_light_grid20_seed131,
-    "quick-Beginner-Light-rain-grid20-seed131",
-    Preset::Beginner,
-    WeatherPreset::LightRain,
-    20,
-    131
-);
-golden_test!(
-    golden_beg_heavy_grid1_seed130,
-    "quick-Beginner-Heavy-rain-grid1-seed130",
-    Preset::Beginner,
-    WeatherPreset::HeavyRain,
-    1,
-    130
-);
-golden_test!(
-    golden_beg_heavy_grid1_seed131,
-    "quick-Beginner-Heavy-rain-grid1-seed131",
-    Preset::Beginner,
-    WeatherPreset::HeavyRain,
-    1,
-    131
-);
-golden_test!(
-    golden_beg_heavy_grid20_seed130,
-    "quick-Beginner-Heavy-rain-grid20-seed130",
-    Preset::Beginner,
-    WeatherPreset::HeavyRain,
-    20,
     130
 );
 golden_test!(
@@ -571,27 +336,3 @@ golden_test!(
     20,
     131
 );
-
-#[test]
-fn golden_qualifying_advanced_dry_team0_seed130_slot8() {
-    qualifying_golden(
-        "qualifying-Advanced-Dry-team0-seed130-slot8",
-        Preset::Advanced,
-        WeatherPreset::Dry,
-        0,
-        130,
-        8,
-    );
-}
-
-#[test]
-fn golden_qualifying_beginner_light_team3_seed131_slot15() {
-    qualifying_golden(
-        "qualifying-Beginner-Light-rain-team3-seed131-slot15",
-        Preset::Beginner,
-        WeatherPreset::LightRain,
-        3,
-        131,
-        15,
-    );
-}
