@@ -21,10 +21,17 @@ with ALPN `130r/mp/1`:
 
 - **Authority:** the host runs `RaceSession` and owns the truth for positions,
   contacts, penalties and classification. Clients send only their inputs; the
-  host steps the simulation and sends snapshots back. Clients do not run the
-  authoritative race and never send state. Own-car prediction and
-  reconciliation, if added later, only improve local responsiveness and are
-  corrected by host snapshots.
+  host steps the simulation and sends snapshots (and, for prediction, 20 Hz
+  own-car state checkpoints) back. Clients do not run the authoritative race
+  and never send state. Own-car prediction and reconciliation improve local
+  responsiveness only and are corrected by host snapshots.
+- **Prediction and host fairness:** a client with prediction enabled replays
+  its own car from the newest host checkpoint through its unacked inputs, so
+  its own car responds within one input block; other cars, timing, order,
+  penalties and results remain host truth. The app host uses
+  `HostInputDelay::Auto` so the host's own input takes the same lead as the
+  slowest connected client's (measured from lobby RTTs); the `net` library
+  default stays `Off` and solo play is unaffected.
 - **Traffic split:** realtime inputs and snapshots use QUIC datagrams
   (unreliable, unordered; the protocol adds sequence numbers and redundancy).
   Lobby and control messages (`Hello`, `Welcome`, `Lobby`, `Start`, `RaceOver`,
@@ -56,9 +63,10 @@ with ALPN `130r/mp/1`:
   tests and CI stay offline. Unit tests use in-memory values and ticket
   strings; real-socket iroh probes are marked `#[ignore]` and additionally
   require `130R_NET_PROBE=1`, run on demand as documented in
-  `docs/multiplayer.md`. Protocol tests for tickets 35–39 use an in-memory
-  transport; any test that needs a real socket follows the same env-gated
-  ignored rule and is never part of default CI.
+  `docs/multiplayer.md`. Protocol, loop and prediction tests use an in-memory
+  transport; any test that needs a real socket (including the two-process
+  relayed-path probe with the debug-only `130R_MP_RELAY_ONLY=1` hook)
+  follows the same env-gated ignored rule and is never part of default CI.
 - **Public relay caveats:** the N0 public relays are free, rate-limited (limits
   unpublished) and carry no SLA. Their listed regions are US West, US East, EU
   Central and Singapore; the nearest to India is Singapore. Relayed fallback is

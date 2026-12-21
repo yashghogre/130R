@@ -546,11 +546,21 @@ of it. The results order equals the order of `final_time_ms`.
 Live multiplayer races use the same race engine (`RaceSession::new_live`: 2 to
 8 human seats, zero AI cars, lights, penalties, contacts, pits and
 classification) and the same Textmode/3D race screens and results screen. The
-UI flow, lobby rules, live HUD tag, leave confirmation and results mode
-`Multiplayer` are described in [ui.md](ui.md#multiplayer-screens); the shared
-frame source and transport seam are in `crates/cli/src/race_source.rs` and
-`crates/cli/src/multiplayer.rs`. Live play never writes Records, Ghosts or
-Career progress.
+player steps, lobby rules, host/join flow, Connection row, privacy notes and
+measured numbers are in [multiplayer.md](multiplayer.md); the UI flow, live
+HUD tag, leave confirmation and results mode `Multiplayer` are described in
+[ui.md](ui.md#multiplayer-screens); live controls are in
+[controls.md](controls.md#multiplayer-lobby-and-live-race-controls). The
+shared frame source and transport seam are in `crates/cli/src/race_source.rs`
+and `crates/cli/src/multiplayer.rs`.
+
+On a client, own-car prediction draws and drives the viewer's own car from a
+locally predicted `Session` while the host stays authoritative for every
+other car, order, gaps, timing, penalties and results. On the host machine,
+`HostInputDelay::Auto` delays the host's own input to match the clients'
+measured lead. Live play never writes Records, Ghosts or Career progress;
+there is no pause, a client who leaves or goes silent for 2 s is DNF, and the
+host leaving ends the race for everyone.
 
 ## Results screen
 

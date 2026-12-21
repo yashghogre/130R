@@ -104,6 +104,12 @@ and Advanced, in Textmode and the 3D view. **There is no pause.** Instead:
   `DIRECT 8 ms` / `RELAY 41 ms` (or `8 ms` before the path is known) sits at
   the right of the HUD title row. The host's tag uses the highest client ping,
   the client's its own RTT.
+- Your own car responds immediately on a client: own-car prediction drives and
+  draws your car while the host stays the referee for other cars, order,
+  positions, gaps, lap timing, penalties and results. On the host's own
+  machine, the host input delay is set automatically (`HostInputDelay::Auto`)
+  to match the clients' input lead, so the host has no head start and there
+  is no key or setting for it.
 
 Live races have no Records, Ghosts or Career writes. When the race ends, the
 Paddock results screen uses the same keys as other results (Enter/Esc/Q return

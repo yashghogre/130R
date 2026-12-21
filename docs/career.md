@@ -14,7 +14,9 @@ defined beside its constant in `crates/engine/src/career.rs`,
 (`crates/cli/src/main.rs`, `crates/cli/src/race_ui.rs`).** Measured values come
 from the headless tests in `crates/engine/tests/career.rs`, `profile.rs` and
 `time_trial.rs` and the PTY tests in `crates/cli/tests/terminal.rs` and
-`view3d.rs`.
+`view3d.rs`. Career is single-player only; live multiplayer races are
+documented in [multiplayer.md](multiplayer.md) and never write Career
+progress.
 
 ## Opening Career and season setup
 

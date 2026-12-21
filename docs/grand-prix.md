@@ -14,7 +14,8 @@ tuned below is game balance and is defined beside its constant in
 come from the headless tests in `crates/engine/tests/grand_prix.rs` and
 scripted probes on Monza, seed 130, 4 substeps (2 ms ticks), unless a row says
 otherwise. Quick Race, the start sequence, penalties and the race results
-screen are documented in [race.md](race.md).
+screen are documented in [race.md](race.md). Live multiplayer races are not
+part of Grand Prix; they are documented in [multiplayer.md](multiplayer.md).
 
 ## Grand Prix setup
 
