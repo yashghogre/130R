@@ -271,7 +271,8 @@ Mode takes 4,902 ticks (9.804 s) and reaches 309.1 km/h — 78 ms sooner and
   session no toggle has any effect and the HUD shows `OVERTAKE --`. The first
   crossing of the detection point enables the system. The scripted gap to the car
   ahead is supplied through `Session::set_car_ahead_gap_s`; in Quick Race the
-  race feeds it from live positions of all 19 AI cars.
+  race feeds it from live positions of the other 19 cars (a live human-only
+  race feeds it from the other human cars).
 - **Next lap only:** crossing the start/finish line after an armed detection
   makes Overtake Mode **available** for that lap; the availability and the extra
   energy are cleared when the lap ends. The HUD shows `OVERTAKE NEXT` while armed

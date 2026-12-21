@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use crossterm::terminal;
 use engine::AeroMode;
-use engine::RACE_CAR_COUNT;
 use engine::car::WeatherPreset;
 use engine::input::{ActionState, Bindings};
 use engine::log::{InputLog, TrackId};
@@ -508,10 +507,10 @@ fn run_loop(
     let mut seen_best = prev.best_lap_ms;
     let mut current = prev;
     let mut current_race = drive.race_snapshot();
-    let mut prev_race = current_race;
+    let mut prev_race = current_race.clone();
     let has_ghost = current.ghost.is_some();
     let car_count = if is_race {
-        RACE_CAR_COUNT
+        current_race.as_ref().map_or(0, |race| race.cars.len())
     } else if has_ghost {
         2
     } else {
@@ -589,8 +588,8 @@ fn run_loop(
     let mut flap_fraction = 0.0f32;
     let mut ghost_spin_rad = 0.0f32;
     let mut ghost_flap_fraction = 0.0f32;
-    let mut race_spin = [0.0f32; RACE_CAR_COUNT];
-    let mut race_flap = [0.0f32; RACE_CAR_COUNT];
+    let mut race_spin = vec![0.0f32; car_count];
+    let mut race_flap = vec![0.0f32; car_count];
     let mut scene_time = 0.0f32;
 
     let mut instances: Vec<Instance> = Vec::with_capacity(1 + car_count * INSTANCES_PER_CAR);
@@ -784,14 +783,14 @@ fn run_loop(
                 }
                 prev = current;
                 current = drive.player_snapshot();
-                prev_race = current_race;
+                prev_race = current_race.take();
                 current_race = drive.race_snapshot();
                 current_qualifying = drive.qualifying_snapshot();
             }
             if let Some(race) = current_race.as_ref()
                 && race.phase.is_finished()
             {
-                break LoopEnd::RaceFinished(Box::new(*race));
+                break LoopEnd::RaceFinished(Box::new(race.clone()));
             }
             audio.publish(current);
         } else {
@@ -1282,8 +1281,8 @@ fn build_race_instances(
     prev_race: &RaceSnapshot,
     current_race: &RaceSnapshot,
     alpha: f64,
-    car_spin: &[f32; RACE_CAR_COUNT],
-    car_flap: &[f32; RACE_CAR_COUNT],
+    car_spin: &[f32],
+    car_flap: &[f32],
     instances: &mut Vec<Instance>,
     car_mesh: &CarMesh,
 ) {
@@ -1292,9 +1291,8 @@ fn build_race_instances(
     let a = alpha.clamp(0.0, 1.0);
     let (front_corner, rear_corner) = CarVisual::flap_angles(false);
     let (front_straight, rear_straight) = CarVisual::flap_angles(true);
-    for index in 0..RACE_CAR_COUNT {
-        let prev = &prev_race.cars[index];
-        let cur = &current_race.cars[index];
+    for (index, cur) in current_race.cars.iter().enumerate() {
+        let prev = prev_race.cars.get(index).unwrap_or(cur);
         let mut delta_yaw = cur.yaw - prev.yaw;
         while delta_yaw > std::f64::consts::PI {
             delta_yaw -= std::f64::consts::TAU;
@@ -1307,14 +1305,14 @@ fn build_race_instances(
         let yaw = prev.yaw + delta_yaw * a;
         let (y, pitch_rad, roll_rad) = car_ground_pose(track, x, z, yaw, cur.s_m);
         let palette = team_palette(usize::from(cur.team), cur.is_player);
-        let flap = car_flap[index];
+        let flap = car_flap.get(index).copied().unwrap_or(0.0);
         let car = CarVisual {
             x: x as f32,
             y,
             z: z as f32,
             yaw: yaw as f32,
             steer_rad: visual_steer_rad(cur.steer_angle),
-            wheel_spin_rad: car_spin[index],
+            wheel_spin_rad: car_spin.get(index).copied().unwrap_or(0.0),
             front_flap_rad: front_corner + (front_straight - front_corner) * flap,
             rear_flap_rad: rear_corner + (rear_straight - rear_corner) * flap,
             pitch_rad,

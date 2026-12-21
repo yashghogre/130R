@@ -626,8 +626,8 @@ fn penalties_are_added_to_final_times_and_reorder_the_results() {
     assert!(penalised, "T. Okafor finished before the player");
     let end = race.snapshot();
     assert_eq!(end.phase, RacePhase::Finished);
-    let okafor = end.cars[7];
-    let player = end.cars[0];
+    let okafor = &end.cars[7];
+    let player = &end.cars[0];
     assert_eq!(okafor.penalty_ms, TRACK_LIMITS_PENALTY_MS);
     assert_eq!(
         okafor.final_time_ms,
@@ -649,8 +649,8 @@ fn penalties_are_added_to_final_times_and_reorder_the_results() {
     );
     // Every finished car is ordered by final time including penalties.
     for rank in 1..RACE_CAR_COUNT {
-        let ahead = end.cars[usize::from(end.order[rank - 1])];
-        let behind = end.cars[usize::from(end.order[rank])];
+        let ahead = &end.cars[usize::from(end.order[rank - 1])];
+        let behind = &end.cars[usize::from(end.order[rank])];
         if let (Some(ta), Some(tb)) = (ahead.final_time_ms, behind.final_time_ms) {
             assert!(ta <= tb, "final times order the results: {ta} <= {tb}");
         }

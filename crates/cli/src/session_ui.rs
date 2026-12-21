@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
-use engine::RACE_CAR_COUNT;
 use engine::car::{AeroDamage, BRAKE_MIGRATION_MAX, Compound, DIFF_MAX_LEVEL, WeatherPreset};
 use engine::input::{Action, ActionState, Bindings, Key, Layout, Preset, SteeringCalibration};
 use engine::log::{InputLog, TrackId};
@@ -738,7 +737,9 @@ impl View {
             }
         }
         let player = race.player;
-        let me = race.cars[0];
+        let Some(me) = race.player_car() else {
+            return;
+        };
         let lap_shown = (me.laps_completed.saturating_add(1)).clamp(1, race.total_laps.max(1));
 
         // Row 2: position, lap counter, race clock, last/best lap, gap, tyres.
@@ -750,7 +751,7 @@ impl View {
             2,
             INK_ACCENT,
             true,
-            format_args!("{}/{}", race.player_position, RACE_CAR_COUNT),
+            format_args!("{}/{}", race.player_position, race.cars.len()),
         );
         col = put_fmt(
             grid,
@@ -830,7 +831,7 @@ impl View {
         } else {
             let rank = (race.player_position.saturating_sub(1)) as usize;
             let laps_down = if rank > 0 {
-                let ahead = race.cars[race.order[rank - 1] as usize];
+                let ahead = &race.cars[race.order[rank - 1] as usize];
                 ahead
                     .laps_completed
                     .saturating_sub(me.laps_completed)
@@ -995,7 +996,7 @@ impl View {
             if notice.time_ms > 0 {
                 let _ = write!(scratch, "+{}s ", notice.time_ms / 1000);
             }
-            let car = race.cars[usize::from(notice.car)];
+            let car = &race.cars[usize::from(notice.car)];
             if !car.is_player {
                 let _ = write!(scratch, "{} ", car.name);
             }
@@ -2863,6 +2864,44 @@ mod tests {
             "limiter prompt missing:\n{hud}"
         );
         assert!(!hud.contains("PIT ASSIST"));
+    }
+
+    #[test]
+    fn race_hud_uses_the_live_seat_count_as_its_position_denominator() {
+        let track = load_track(TrackId::Monza).expect("Monza pack loads");
+        let seats = [
+            engine::SeatConfig {
+                team: 0,
+                preset: Preset::Beginner,
+                calibration: SteeringCalibration::X,
+                compound: Compound::Medium,
+            },
+            engine::SeatConfig {
+                team: 4,
+                preset: Preset::Advanced,
+                calibration: SteeringCalibration::Y,
+                compound: Compound::Hard,
+            },
+        ];
+        let race = RaceSession::new_live(
+            track,
+            RaceConfig {
+                weather: WeatherPreset::Dry,
+                ..RaceConfig::default()
+            },
+            &seats,
+        );
+        let hud0 = render_race_hud(&race.snapshot());
+        assert!(hud0.contains("1/2"), "two-seat HUD shows POS 1/2:\n{hud0}");
+        assert!(
+            !hud0.contains("/20"),
+            "no fixed 20-car denominator:\n{hud0}"
+        );
+        let hud1 = render_race_hud(&race.snapshot_for(1));
+        assert!(
+            hud1.contains("2/2"),
+            "seat 1 viewer HUD shows POS 2/2:\n{hud1}"
+        );
     }
 
     #[test]

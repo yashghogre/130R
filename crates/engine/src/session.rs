@@ -17,8 +17,8 @@ use crate::input::{ActionState, Preset, SteeringCalibration};
 use crate::log::{InputLog, LogError, TrackId};
 use crate::mfd::{MfdPage, MfdState};
 use crate::sim::{
-    BRAKE_BIAS_FORWARD_LIMIT, BRAKE_BIAS_REARWARD_LIMIT, BRAKE_BIAS_STEP, DriveSim, ReplayResult,
-    SimConfig,
+    BRAKE_BIAS_FORWARD_LIMIT, BRAKE_BIAS_REARWARD_LIMIT, BRAKE_BIAS_STEP, DriveSim, Fnv,
+    ReplayResult, SimConfig,
 };
 use crate::track::TrackGeometry;
 
@@ -1212,6 +1212,127 @@ impl Session {
 
     pub fn history_hash(&self) -> u64 {
         self.sim.history_hash()
+    }
+
+    /// Completed laps in this session.
+    pub fn laps_completed(&self) -> u32 {
+        self.sim.laps_completed
+    }
+
+    /// Pit visit phase of this car.
+    pub fn pit_phase(&self) -> PitPhase {
+        self.pit_phase
+    }
+
+    /// True while the car is off the track ribbon.
+    pub fn off_track(&self) -> bool {
+        self.sim.off_track
+    }
+
+    /// Full mutable state hash for race control: the drive simulation plus the
+    /// session-level pit, timing, energy, MFD and Ghost fields that
+    /// `DriveSim::state_hash` does not cover.
+    pub(crate) fn full_state_hash(&self) -> u64 {
+        let mut fnv = Fnv::new();
+        fnv.write_u64(self.sim.state_hash());
+        fnv.write_u64(self.sim.history_hash());
+        let config = &self.sim.config;
+        fnv.write_u64(u64::from(config.preset.as_u8()));
+        fnv.write_u64(u64::from(config.calibration.as_u8()));
+        fnv.write_u64(u64::from(config.substeps));
+        fnv.write_u64(config.seed);
+        fnv.write_u64(u64::from(config.weather.as_u8()));
+        fnv.write_u64(u64::from(config.compound.as_u8()));
+        self.sim.car.write_state_hash(&mut fnv);
+        let driver = &self.sim.driver;
+        for value in [
+            driver.steer,
+            driver.throttle,
+            driver.brake,
+            driver.steer_angle,
+        ] {
+            fnv.write_f64(value);
+        }
+        fnv.write_f64(self.sim.track_point.s);
+        fnv.write_f64(self.sim.track_point.d);
+        fnv.write_f64(self.sim.prev_s);
+        fnv.write_u64(self.sim.tick);
+        fnv.write_u64(self.sim.off_track_ticks);
+        fnv.write_u64(self.sim.off_track_recovery_ticks);
+        fnv.write_f64(self.sim.assist_brake);
+        fnv.write_u64(u64::from(self.sim.off_track));
+        fnv.write_u64(u64::from(self.sim.aero_requested));
+        fnv.write_u64(u64::from(self.sim.boost_active));
+        fnv.write_u64(u64::from(self.sim.laps_completed));
+        fnv.write_u64(self.sim.lap_start_tick);
+        fnv.write_u64(self.sim.last_lap_ms.unwrap_or(u64::MAX));
+        fnv.write_u64(self.sim.best_lap_ms.unwrap_or(u64::MAX));
+        fnv.write_u64(self.sim.penalty_ms);
+        fnv.write_u64(u64::from(self.sim.resets));
+        fnv.write_u64(u64::from(self.sim.lap_invalid));
+        fnv.write_u64(u64::from(self.sim.last_lap_invalid));
+        fnv.write_u64(u64::from(self.sim.invalidate_laps));
+        fnv.write_u64(self.sim.reset_penalty_ms);
+        fnv.write_f64(self.sim.limiter_kmh.unwrap_or(-1.0));
+        fnv.write_u64(u64::from(self.paused));
+        for slot in self.sector_times {
+            fnv.write_u64(slot.unwrap_or(u64::MAX));
+        }
+        fnv.write_u64(self.sector_start_ms);
+        match self.last_sector_times {
+            Some(times) => {
+                fnv.write_u64(1);
+                for time in times {
+                    fnv.write_u64(time);
+                }
+            }
+            None => fnv.write_u64(0),
+        }
+        for slot in self.best_sector_times {
+            fnv.write_u64(slot.unwrap_or(u64::MAX));
+        }
+        for trace in [&self.lap_trace, &self.best_trace] {
+            fnv.write_u64(trace.len() as u64);
+            for sample in trace {
+                fnv.write_f64(sample.s_m);
+                fnv.write_f64(sample.time_ms);
+            }
+        }
+        fnv.write_u64(u64::from(self.mfd.open));
+        fnv.write_u64(u64::from(self.mfd.page as u8));
+        fnv.write_u64(self.mfd.row as u64);
+        match self.car_ahead_gap_s {
+            Some(gap) => {
+                fnv.write_u64(1);
+                fnv.write_f64(gap);
+            }
+            None => fnv.write_u64(0),
+        }
+        fnv.write_u64(u64::from(self.leader_crossed_detection));
+        fnv.write_u64(u64::from(self.overtake_pending));
+        fnv.write_u64(u64::from(self.overtake_available));
+        fnv.write_u64(u64::from(self.overtake_active));
+        fnv.write_u64(u64::from(self.pit_phase as u8));
+        fnv.write_u64(u64::from(self.pit_limiter_on));
+        fnv.write_u64(u64::from(self.pit_compound.as_u8()));
+        fnv.write_u64(u64::from(self.pit_box_slot));
+        fnv.write_u64(u64::from(self.pit_stop_ticks));
+        fnv.write_u64(u64::from(self.grid_start));
+        fnv.write_u64(u64::from(self.grid_roll_off_done));
+        fnv.write_u64(self.grid_start_tick);
+        match &self.ghost {
+            Some(ghost) => {
+                fnv.write_u64(1);
+                fnv.write_u64(ghost.next as u64);
+                fnv.write_u64(ghost.actions.len() as u64);
+                for action in &ghost.actions {
+                    fnv.write_u64(u64::from(action.bits()));
+                }
+                fnv.write_u64(ghost.session.full_state_hash());
+            }
+            None => fnv.write_u64(0),
+        }
+        fnv.finish()
     }
 
     pub fn replay_result(&self) -> ReplayResult {

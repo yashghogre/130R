@@ -719,7 +719,7 @@ fn team_selection_fields_twenty_cars_in_the_chosen_team_livery() {
             );
         }
         let ai_names: std::collections::BTreeSet<&str> =
-            snap.cars[1..].iter().map(|car| car.name).collect();
+            snap.cars[1..].iter().map(|car| car.name.as_ref()).collect();
         assert_eq!(ai_names.len(), 19, "19 distinct AI drivers");
         assert!(
             !ai_names.contains(chosen.drivers[0]),
@@ -734,10 +734,10 @@ fn team_selection_fields_twenty_cars_in_the_chosen_team_livery() {
             assert!(!car.is_player);
             assert!(!car.name.is_empty());
         }
-        let names_in_order: Vec<&str> = snap
+        let names_in_order: Vec<String> = snap
             .order
             .iter()
-            .map(|&index| snap.cars[usize::from(index)].name)
+            .map(|&index| snap.cars[usize::from(index)].name.to_string())
             .collect();
         orders.push(names_in_order);
     }
@@ -787,7 +787,7 @@ fn race_end_classifies_all_twenty_cars_with_driver_and_team_names() {
     );
     let mut ai_names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for (rank, &index) in end.order.iter().enumerate() {
-        let car = end.cars[usize::from(index)];
+        let car = &end.cars[usize::from(index)];
         assert_eq!(usize::from(car.position), rank + 1);
         assert!(TEAMS.iter().any(|team| team.name == car.team_name));
         assert_eq!(car.team_name, TEAMS[usize::from(car.team)].name);
@@ -796,9 +796,14 @@ fn race_end_classifies_all_twenty_cars_with_driver_and_team_names() {
             assert!(car.finished);
             assert_eq!(car.finish_time_ms, Some(end.race_time_ms));
         } else {
-            assert!(ai_names.insert(car.name), "each AI driver appears once");
             assert!(
-                TEAMS[usize::from(car.team)].drivers.contains(&car.name),
+                ai_names.insert(car.name.as_ref()),
+                "each AI driver appears once"
+            );
+            assert!(
+                TEAMS[usize::from(car.team)]
+                    .drivers
+                    .contains(&car.name.as_ref()),
                 "{} drives for {}",
                 car.name,
                 car.team_name
@@ -1090,8 +1095,8 @@ fn nineteen_ai_complete_a_clean_three_lap_monza_race_on_pro() {
     // The AI running order at the flag is their finish-time order.
     let order: Vec<u8> = snapshot.order.to_vec();
     for window in order.windows(2) {
-        let a = snapshot.cars[window[0] as usize];
-        let b = snapshot.cars[window[1] as usize];
+        let a = &snapshot.cars[window[0] as usize];
+        let b = &snapshot.cars[window[1] as usize];
         if let (Some(ta), Some(tb)) = (a.finish_time_ms, b.finish_time_ms) {
             assert!(ta <= tb, "finished cars ordered by finish time");
         }
@@ -1126,7 +1131,7 @@ fn ai_pace_respects_wet_weather_and_forced_intermediate_compounds() {
         race.tick(idle(&snap));
         let after = race.snapshot();
         for index in 1..RACE_CAR_COUNT {
-            let car = after.cars[index];
+            let car = &after.cars[index];
             if car.laps_completed > previous[index] {
                 previous[index] = car.laps_completed;
                 if car.laps_completed == 1 {
@@ -1144,7 +1149,7 @@ fn ai_pace_respects_wet_weather_and_forced_intermediate_compounds() {
         "all AI cars complete a wet lap"
     );
     for index in 1..RACE_CAR_COUNT {
-        let car = snapshot.cars[index];
+        let car = &snapshot.cars[index];
         let lap = lap1[index].expect("wet lap time");
         assert!(
             lap > 145_000,
@@ -1323,8 +1328,8 @@ fn ai_tyre_wear_passes_the_threshold_then_pits_for_fresh_soft_compounds() {
         race.tick(idle(&previous));
         let after = race.snapshot();
         for index in 1..RACE_CAR_COUNT {
-            let before_car = previous.cars[index];
-            let car = after.cars[index];
+            let before_car = &previous.cars[index];
+            let car = &after.cars[index];
             if car.laps_completed > before_car.laps_completed {
                 lap_times[index].push(car.last_lap_ms.expect("lap time"));
             }
@@ -1361,7 +1366,7 @@ fn ai_tyre_wear_passes_the_threshold_then_pits_for_fresh_soft_compounds() {
     assert!(done, "all 19 AI cars should complete their stop and lap 4");
     let snapshot = race.snapshot();
     for index in 1..RACE_CAR_COUNT {
-        let car = snapshot.cars[index];
+        let car = &snapshot.cars[index];
         let wear = wear_at_stop[index].expect("stopped in box");
         assert!(
             wear >= HIGH_WEAR_THRESHOLD,
@@ -1445,7 +1450,7 @@ fn ai_racing_is_never_adjusted_to_the_players_position() {
         idle_race.tick(idle(&snap));
         let after = idle_race.snapshot();
         for index in 1..RACE_CAR_COUNT {
-            let car = after.cars[index];
+            let car = &after.cars[index];
             if car.laps_completed > previous[index] {
                 previous[index] = car.laps_completed;
                 if car.laps_completed == 2 {
@@ -1466,7 +1471,7 @@ fn ai_racing_is_never_adjusted_to_the_players_position() {
     fast_config.grid_slot = 1;
     let mut fast_race = RaceSession::new(track.clone(), fast_config);
     let driver = ScriptedPlayer::new(&track);
-    let mut fast_lap2_by_name: Vec<(&'static str, u64)> = Vec::new();
+    let mut fast_lap2_by_name: Vec<(String, u64)> = Vec::new();
     let mut seen = [0u32; RACE_CAR_COUNT];
     for _ in 0..240_000 {
         let snap = fast_race.snapshot();
@@ -1474,11 +1479,11 @@ fn ai_racing_is_never_adjusted_to_the_players_position() {
         fast_race.tick(actions);
         let after = fast_race.snapshot();
         for index in 1..RACE_CAR_COUNT {
-            let car = after.cars[index];
+            let car = &after.cars[index];
             if car.laps_completed > seen[index] {
                 seen[index] = car.laps_completed;
                 if car.laps_completed == 2 {
-                    fast_lap2_by_name.push((car.name, car.last_lap_ms.expect("lap 2")));
+                    fast_lap2_by_name.push((car.name.to_string(), car.last_lap_ms.expect("lap 2")));
                 }
             }
         }
@@ -1493,7 +1498,7 @@ fn ai_racing_is_never_adjusted_to_the_players_position() {
     );
     for (name, fast_lap) in &fast_lap2_by_name {
         let idle_index = (1..RACE_CAR_COUNT)
-            .find(|&index| idle_race.snapshot().cars[index].name == *name)
+            .find(|&index| idle_race.snapshot().cars[index].name.as_ref() == name.as_str())
             .expect("AI driver exists in both races");
         let idle_lap = idle_lap2[idle_index].expect("idle lap 2");
         let difference_s = (*fast_lap as f64 - idle_lap as f64).abs() / 1000.0;
@@ -1603,7 +1608,7 @@ fn positions_race_end_and_classification_follow_the_rules() {
     assert_eq!(end.phase, RacePhase::Finished);
     assert_eq!(end.order[0], 0, "the player crossed the line first");
     assert_eq!(end.player_position, 1);
-    let player = end.cars[0];
+    let player = &end.cars[0];
     assert!(player.finished);
     assert_eq!(player.laps_completed, 3);
     assert_eq!(player.position, 1);
@@ -1611,7 +1616,7 @@ fn positions_race_end_and_classification_follow_the_rules() {
     assert!(end.race_time_ms > 0 && end.race_time_ms < 20_000);
     let mut unfinished = 0;
     for rank in 1..RACE_CAR_COUNT {
-        let car = end.cars[end.order[rank] as usize];
+        let car = &end.cars[end.order[rank] as usize];
         assert_eq!(car.position as usize, rank + 1);
         assert!(!car.is_player);
         if car.finished {
@@ -1621,7 +1626,7 @@ fn positions_race_end_and_classification_follow_the_rules() {
             assert_eq!(car.finish_time_ms, None, "unfinished AI has no finish time");
             assert!(car.laps_completed < 3);
         }
-        let ahead = end.cars[end.order[rank - 1] as usize];
+        let ahead = &end.cars[end.order[rank - 1] as usize];
         if let (None, None) = (ahead.finish_time_ms, car.finish_time_ms) {
             assert!(
                 ahead.laps_completed > car.laps_completed
@@ -1670,7 +1675,7 @@ fn positions_race_end_and_classification_follow_the_rules() {
     assert_eq!(end.cars[0].laps_completed, 3);
     let mut previous_time = 0;
     for rank in 0..RACE_CAR_COUNT {
-        let car = end.cars[end.order[rank] as usize];
+        let car = &end.cars[end.order[rank] as usize];
         assert_eq!(car.position as usize, rank + 1);
         if rank + 1 < player_rank {
             assert!(
@@ -1730,8 +1735,8 @@ fn positions_race_end_and_classification_follow_the_rules() {
             }
             if after.player_position > 1 {
                 let rank = (after.player_position - 1) as usize;
-                let ahead = after.cars[after.order[rank - 1] as usize];
-                let me = after.cars[0];
+                let ahead = &after.cars[after.order[rank - 1] as usize];
+                let me = &after.cars[0];
                 // Before lap 1 is completed, a car past the start line has
                 // crossed it from the grid (roll-off) and carries one extra lap.
                 let length = track.length_m();
@@ -1743,8 +1748,8 @@ fn positions_race_end_and_classification_follow_the_rules() {
                     }
                 };
                 let ahead_progress =
-                    (ahead.laps_completed as f64 + extra(&ahead)) * length + ahead.s_m;
-                let my_progress = (me.laps_completed as f64 + extra(&me)) * length + me.s_m;
+                    (ahead.laps_completed as f64 + extra(ahead)) * length + ahead.s_m;
+                let my_progress = (me.laps_completed as f64 + extra(me)) * length + me.s_m;
                 assert!(
                     ahead_progress >= my_progress - 1e-6,
                     "car ahead should have more progress: {ahead_progress:.1} vs {my_progress:.1}"
