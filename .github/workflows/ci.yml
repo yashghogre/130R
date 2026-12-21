@@ -60,12 +60,20 @@ jobs:
       - name: Commit messages
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            range="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          # Commits before this baseline predate the message convention and use
+          # old subjects, so only commits after it are checked. If the baseline
+          # is missing (for example a shallow clone), fall back to the event range.
+          base=010dafb4318c35fb90a37308fa9dbbcce84b393e
+          if git cat-file -e "$base^{commit}" 2>/dev/null; then
+            commits=$(git rev-list --no-merges "$base..HEAD" 2>/dev/null || true)
           else
-            range="${{ github.event.before }}..${{ github.event.after }}"
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              range="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+            else
+              range="${{ github.event.before }}..${{ github.event.after }}"
+            fi
+            commits=$(git rev-list --no-merges "$range" 2>/dev/null || true)
           fi
-          commits=$(git rev-list --no-merges "$range" 2>/dev/null || true)
           if [ -n "$commits" ]; then
             cargo install committed --version 1.1.12 --locked
             for c in $commits; do
