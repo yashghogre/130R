@@ -41,11 +41,30 @@ Things we agreed to leave out of v1 so they are not forgotten. Nothing here is s
 - Recorded samples or voice, radio messages and music.
 - Surround sound and positional AI-car audio.
 
-## Multiplayer (after v1; code kept ready from day one)
+## Multiplayer
 
-- Stage 1: direct-IP / LAN racing, 2–4 cars.
-- Stage 2: hosted relay, 2–8 cars, lobbies and online leaderboards.
-- Stage 3: 10+ cars and spectators.
+Ships in v1: live races for 2–8 human players with zero AI cars. The host
+picks circuit, Race distance and Weather preset and shares a join ticket;
+clients paste it, pick Team, Scheme, steering calibration, starting Compound
+and Ready, and race in Textmode or the 3D view. It runs over iroh 1.7.0 in
+Online mode (N0 public relays with direct paths preferred) or Direct mode
+(relays off, LAN/VPN addresses only), with a self-hosted relay swap through
+`130R_MP_RELAY_URL` / `RelayChoice::Custom`. Live races include own-car
+prediction and reconciliation, automatic host input delay, the
+`DIRECT n ms` / `RELAY n ms` HUD tag, results for N seats and DNF on
+disconnect. See `docs/multiplayer.md`.
+
+Deferred beyond v1:
+
+- A dedicated hosted server (the host loop and protocol can be reused for
+  one).
+- Online leaderboards, records, matchmaking and accounts.
+- Spectators and spectator mode; rejoin after leaving or dropping out;
+  mid-race kick (the host can only remove waiting clients in the lobby).
+- 10+ cars, and AI cars in live races.
+- ZeroTier/Tailscale integration in the app (Direct tickets already work over
+  those networks when the player sets them up).
+- Ghost Challenge export/import (unless separately ticketed).
 
 ## Rules packs
 

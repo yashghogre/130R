@@ -19,8 +19,8 @@ use engine::teams::{cycle_team, team_name};
 use engine::track::TrackGeometry;
 use engine::{InputLog, RACE_CAR_COUNT};
 use net::{
-    ClientConfig, ClientEvent, ClientPhase, ClientSession, HostConfig, HostEvent, HostSession,
-    Lobby, LobbyConfig, PlayerChoice,
+    ClientConfig, ClientEvent, ClientPhase, ClientSession, HostEvent, HostSession, Lobby,
+    LobbyConfig, PlayerChoice,
 };
 
 mod audio_demo;
@@ -2504,17 +2504,17 @@ impl App {
             )
         };
         let setup = choices.lobby_config();
-        let mut config = HostConfig::new(track, setup, name, mp_race_seed());
-        config.team = team;
-        config.preset = Preset::Beginner;
-        config.calibration = SteeringCalibration::X;
-        config.compound = Compound::Medium;
+        let config = multiplayer::app_host_config(track, setup, name, team, mp_race_seed());
         // Debug diagnostic hook: pair the fast-start final-lap setup with the
         // shortest Start lead so terminal tests reach the race HUD quickly.
         #[cfg(debug_assertions)]
-        if std::env::var_os("130R_MP_FAST_START").is_some() {
-            config.start_lead_ticks = net::host::MIN_START_LEAD_TICKS;
-        }
+        let config = {
+            let mut config = config;
+            if std::env::var_os("130R_MP_FAST_START").is_some() {
+                config.start_lead_ticks = net::host::MIN_START_LEAD_TICKS;
+            }
+            config
+        };
         let session = HostSession::new(link.transport, config).map_err(|err| err.to_string())?;
         self.mp = Some(MpSession::Host(Box::new(HostLobbyState {
             session,

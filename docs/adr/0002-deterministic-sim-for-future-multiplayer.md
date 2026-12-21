@@ -2,7 +2,7 @@
 
 ## Context
 
-Multiplayer is out of scope for v1, but the plan is direct-IP/LAN racing and a hosted relay after v1. Retrofitting a deterministic, replayable simulation onto a game whose handling depends on frame rate or wall-clock time is expensive.
+Multiplayer was originally planned for after v1 (direct-IP/LAN racing and a hosted relay), and the deterministic simulation was built partly so future network play could reuse it. When multiplayer moved into v1, the team chose host-authoritative networking over iroh instead (see [ADR 0003](0003-host-authoritative-multiplayer.md)): the host steps the authoritative race and clients send inputs and draw snapshots, so live play needs neither lockstep nor cross-platform bit-exactness. The deterministic simulation still holds for Ghosts, replays, headless tests and own-car prediction.
 
 ## Decision
 
@@ -11,5 +11,5 @@ The simulation steps at a fixed 500 Hz, never reads the wall clock, renderer or 
 ## Consequences
 
 - Same config, seed and input log produce the same result at any render frame rate; cross-platform bit-exactness is not required.
-- Ghosts, determinism tests and later netcode (prediction, reconciliation and state sync) reuse the same session record and replay format.
+- Ghosts, replays, determinism tests and own-car prediction (checkpoint restore and input replay on the client) reuse the same session record and replay format. Live multiplayer runs this same engine on the host, but results come from the host, not from cross-client determinism (ADR 0003).
 - Random behaviour (AI pace spread and mistakes, career weather draws, start-light hold) must always come from the session seed, never from ad-hoc randomness.

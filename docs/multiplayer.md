@@ -1,16 +1,204 @@
-# Multiplayer: iroh transport gate and measurements
+# Multiplayer: live races
 
-Multiplayer in 130R is host-authoritative live racing for 2–8 human players over
-iroh 1.7.0. The architecture decision is
-[ADR 0003](adr/0003-host-authoritative-multiplayer.md). This page records the
-gate measurements that let game code depend on iroh, how to run the real-socket
-probes, what is still unverified, and the transport-agnostic protocol, codec,
-lobby and host/client loops added on top of the transport skeleton. Ticket 36
-added the real iroh `IrohTransport` backend and the path-info accessors; ticket
-37 added the Multiplayer screens and shared live race flow; ticket 40 wires
-the real transport into those screens (runtime, Connection row, live path tags
-and the CLI probes below). Own-car prediction is ticket 38 and the final
-docs/scope pass is ticket 39.
+Live races in 130R are for **2 to 8 human players** on one circuit, with **zero
+AI cars**. One player hosts: their game runs the authoritative race and shares
+a **join ticket**. Every other player pastes that ticket in 130R and drives
+their own car. The host decides positions, contacts, penalties and results;
+clients send only their inputs and draw what the host sends back, with own-car
+prediction so their own car reacts to their keys immediately. Live races write
+nothing to Records, Ghosts or Career progress. The architecture decision is
+[ADR 0003](adr/0003-host-authoritative-multiplayer.md).
+
+- **New to multiplayer?** Start with [Host or join a live
+  race](#host-or-join-a-live-race) and [Privacy, infrastructure and
+  limits](#privacy-infrastructure-and-limits).
+- **Tested numbers and test hooks:** see [Measured
+  numbers](#measured-numbers), [Test hooks and how to run the
+  probes](#test-hooks-and-how-to-run-the-probes) and [What is verified and
+  what is pending](#what-is-verified-and-what-is-pending).
+- **Developers:** [Protocol, codec and loops](#protocol-codec-and-loops),
+  [Host input delay](#host-input-delay) and [Own-car prediction,
+  reconciliation and host fairness](#own-car-prediction-reconciliation-and-host-fairness)
+  document the protocol, timing, prediction, host input delay and transport
+  seam.
+
+## Host or join a live race
+
+Live races run in the same terminal app as solo play. Any truecolour terminal
+runs Textmode; Ghostty 1.4+ or kitty can also show the 3D view. Each player's
+terminal chooses its own display path, and each player uses their own driving
+scheme and steering calibration. No account or sign-up is needed: the host
+shares a ticket and the client pastes it.
+
+### Host race
+
+1. Main menu → **Multiplayer** → **Host race**.
+2. On **Host setup**, pick Circuit (Monza, Buddh, COTA, Suzuka, Monaco),
+   Race distance (Short 3 laps, Standard 5 laps, Full official lap count),
+   Weather preset (Dry, Light rain, Heavy rain) and **Connection**:
+   - **Online (relay fallback)** (the default): internet play. The N0 public
+     relays help players connect, and a direct path is used when one is
+     available. The ticket is long and carries a home relay.
+   - **Direct (LAN or VPN)**: relays and address lookup are off. The ticket is
+     short and carries direct addresses only. Every player must be able to
+     reach the host's address on the network.
+   Up/Down moves, Left/Right changes the value, Enter binds the connection
+   and opens the lobby, Esc goes back. The host car uses the Player profile
+   name and team with the Beginner scheme, steering calibration X and Medium
+   starting Compound; clients pick their own car in the lobby.
+3. **Host lobby** shows the join ticket (wrapped across lines, never
+   truncated), the chosen setup and a `PLAYERS n/8` table: seat, team colour
+   swatch, driver name, team, ready flag, ping in milliseconds and the
+   client's Direct/Relayed path. Share the ticket with the players through a
+   private channel; the ticket is a secret. Up/Down selects a waiting client
+   row, `K` (or Backspace) removes that waiting client, and Esc leaves the
+   lobby. A status line tells you whether the race can start.
+4. Press **Enter** when at least two players are present and every client is
+   ready. The race starts for everyone and opens the shared race screen
+   (Textmode or the 3D view on each terminal).
+
+### Join race
+
+1. Main menu → **Multiplayer** → **Join race**.
+2. Paste the host's ticket (or Direct address) into the text field and press
+   **Enter**. Long tickets scroll horizontally so the newest characters stay
+   visible. Esc goes back. A malformed, empty, over-long or space-containing
+   ticket shows an inline error; an Online ticket and a Direct ticket use the
+   same field.
+3. The **join lobby** shows `JOINING` while the connection and handshake run.
+   Once welcomed, it shows the host's setup, the ticket, the player list
+   (your own seat highlighted, your own row showing the Direct/Relayed path)
+   and your link tag (`DIRECT 8 ms` / `RELAY 41 ms`, or `8 ms` before the
+   path is known). Five rows are yours to change:
+   - **Team**: any of the 10 fictional teams; duplicates are allowed.
+   - **Scheme**: Beginner or Advanced.
+   - **Steering calibration**: X or Y (same meaning as in solo play).
+   - **Starting compound**: Soft, Medium or Hard in dry Weather presets; wet
+     presets force Intermediate or Wet tyres in the race.
+   - **Ready**: `No` / `Yes`.
+   Up/Down moves the red bar, Left/Right changes the value, and Enter on
+   Ready or `R` toggles Ready. Every change goes to the host. Your defaults
+   come from the Player profile: profile team, Beginner, calibration X,
+   Medium. Esc leaves the lobby (the host sees you leave).
+4. A rejected join returns to the Join race screen with the ticket still in
+   the field and a plain reason (`The lobby is full.`, `The race is already
+   in progress.`, `This host runs a different 130R version.`, ...). If the
+   host closes the lobby, removes you, times you out or the connection drops
+   while you are in the lobby, the app returns to the main menu with a clear
+   message.
+5. When the host starts the race, your app enters the same live race screen
+   as the host.
+
+### Lobby rules and start rule
+
+- A live race has **2 to 8 humans**: the host is seat 0, clients fill seats
+  1..N-1 in join order. That seat order is also the grid order (host first,
+  then join order). There is no grid-slot picker, no AI difficulty picker
+  and no AI cars. A ninth player is rejected as full; a player who tries to
+  join while the race is already running is rejected as race in progress.
+- The host picks the circuit, Race distance and Weather preset. Changing any
+  of them clears every client's ready flag, so clients ready up again for the
+  new setup.
+- Each client is ready only through its own Ready choice. The host is
+  implicitly ready. The host can start when at least two players are present
+  and every client is ready.
+- There is no rejoin or spectator mode: a client who leaves cannot rejoin the
+  same race, and a dropped client's seat is retired as DNF.
+
+### In the live race
+
+- The driving keys are the same as your chosen scheme in Beginner and
+  Advanced, in Textmode and the 3D view. `C` still cycles the 3D view camera
+  (Chase camera, T-cam, Cockpit camera).
+- **There is no pause.** `Esc` (or the rebound Pause action) opens
+  `Leave race? Y/N` without freezing anything: the host keeps stepping the
+  race and pumping the network, and the client keeps sampling inputs and
+  reading host snapshots. Driving input is cleared while the dialog is open.
+  `N` or `Esc` closes it and keeps racing. `Y` leaves:
+  - as **host**, leaving sends `Bye { HostLeft }` and ends the race for
+    everyone;
+  - as a **client**, leaving sends `Bye { Leaving }`, your seat becomes DNF
+    on the host and the host race continues for everyone else.
+  Ctrl-C quits the app at any time with the usual terminal, image and
+  network cleanup (a leaving `Bye` is sent).
+- The HUD title reads `130R | <Circuit> | Multiplayer | <Scheme> | <own seat
+  name> (<own team>)` with no AI difficulty line. The live link tag sits at
+  the right of the title row in both display paths: `DIRECT 8 ms` when the
+  selected iroh path is direct, `RELAY 41 ms` when traffic goes through a
+  relay, or only `8 ms` before a path is known (for example on the offline
+  test transport). `DIRECT` and `RELAY` come from the live connection's
+  selected path; the number is the round-trip time in milliseconds. The
+  client's tag shows its own path and RTT; the host's tag shows the highest
+  client ping and that client's path. The value can rise while a relay is
+  loaded; the host is authoritative and the race does not wait for it.
+- **Own-car prediction:** your own car responds to your keys immediately
+  instead of after a round trip. Host checkpoints correct it about 20 times
+  a second, smoothing small corrections and snapping only on large jumps
+  (for example a reset or a heavy contact). Other cars, positions, gaps,
+  lap timing, penalties, flags, DNFs and results always come from host
+  snapshots.
+- **Host input delay:** in the app the host's own input is delayed
+  automatically (`HostInputDelay::Auto`) so the host's car gets the same
+  input lead as the clients' cars, based on the lobby's measured round-trip
+  times. Without it the host has a head start: at 100 ms RTT the host car
+  reacts after 2 ms while a guest's authoritative car reacts after 74 ms.
+  With `Auto` the host car reacts after about 68 ms and the guest after
+  74 ms. Quick Race and solo sessions are unaffected.
+- **Disconnects and DNF:** a client that sends no valid input for more than
+  2.0 s is withdrawn as DNF on the host. A clean `Bye` withdraws immediately.
+  A client that receives no snapshot for more than 3 s reports host lost and
+  returns to the main menu. If the host leaves, the race ends for everyone.
+- **Race end and results:** a car finishes when it crosses the line on its
+  final lap. The race ends when every car has finished, everyone has retired,
+  or 60 s of race time after the first finisher (remaining running cars are
+  classified by running order, withdrawn cars as DNF). Both host and client
+  see the Paddock results screen titled `Multiplayer` from the same final
+  authoritative snapshot: the same order, times, penalties, fastest lap and
+  `DNF` entries for the N seats, with no AI difficulty and no Career points.
+  Enter, Esc or Q returns to the main menu with Multiplayer highlighted.
+
+## Privacy, infrastructure and limits
+
+- **No accounts.** 130R has no login, profile server or matchmaking service.
+  The only way into a live race is the ticket the host shares.
+- **Online mode uses the N0 public relays and N0 DNS/Pkarr address lookup by
+  default.** The iroh `N0` preset publishes/looks up endpoint addresses
+  through N0's DNS and uses four public relays (US East, US West, EU Central
+  and Singapore; the nearest to India is Singapore). Direct paths are
+  preferred when they work; relays are the fallback, so some players will be
+  relayed.
+- **The relay sees metadata, not payloads.** Traffic between 130R peers is
+  encrypted end to end (QUIC/TLS); a relay forwards encrypted packets and
+  sees connection metadata such as addresses, timing and traffic volume, not
+  the game messages or inputs.
+- **A Direct ticket exposes addresses.** Online tickets carry the home relay
+  and direct addresses; Direct tickets carry the host's LAN and overlay VPN
+  addresses (and any public address the host has). Only share a ticket with
+  the players you want to join, and prefer Direct on a trusted LAN or VPN.
+- **A ticket is a bearer secret.** Anyone who has the ticket can try to join
+  while the lobby is open. The app never logs tickets: `JoinInfo`'s debug
+  output is redacted, the probes print only ticket lengths, and the CLI does
+  not write tickets to logs. Keep it out of public chats and streams.
+- **The N0 public relays are free, rate-limited and carry no SLA.** Their
+  limits are unpublished, they can be slow when loaded (a relayed run here
+  showed path RTT rising from about 0.3 s to 2.6 s), and none is in India.
+  For a more reliable relay, self-host `iroh-relay` and set
+  `130R_MP_RELAY_URL=https://relay.example` on the host and every client (an
+  Online host then uses `RelayChoice::Custom` with the N0 lookup and direct
+  paths kept). The variable is ignored by a Direct host; clients still use
+  the custom relay to reach Online hosts. An invalid URL shows an inline
+  error. In code the same choice is `TransportConfig.relay =
+  RelayChoice::Custom(urls)`, or `RelayChoice::Direct` for relay-disabled
+  play.
+- **Direct mode disables relays and address lookup.** The host binds a
+  relay-less endpoint with no portmapper (`RelayChoice::Direct`,
+  `Endpoint::online()` is never called) and puts only direct addresses in
+  its ticket. It works on a LAN, a ZeroTier/Tailscale overlay or a
+  port-forwarded address; those tools are not integrated into 130R, a player
+  using them simply pastes the Direct ticket like any other.
+- **No anti-cheat beyond host authority.** The host is trusted and runs the
+  race; clients cannot change the host's simulation. There is no
+  authentication, reporting, rejoin, mid-race kick or spectator mode in v1.
 
 ## Gate result
 
@@ -40,13 +228,12 @@ Measurement host and tools:
 
 ## The `net` crate skeleton and the iroh transport
 
-`crates/net` is the only crate that will own sockets, QUIC streams and
-async runtime use. It is `#![forbid(unsafe_code)]`, inherits workspace lints and
+`crates/net` is the only crate that owns sockets, QUIC streams and async
+runtime tasks. It is `#![forbid(unsafe_code)]`, inherits workspace lints and
 takes `iroh`, `iroh-tickets` and `tokio` from `[workspace.dependencies]` with
 exact pins. It starts no thread and no tokio runtime of its own; the caller
-(`cli`, from ticket 37 on) supplies a tokio runtime and drives the async methods
-(see ADR 0003). Ticket 36 added `IrohTransport` (below), the real
-`NetTransport` backend for the loops.
+(`cli`) supplies a tokio runtime and drives the async methods (see ADR 0003).
+`IrohTransport` (below) is the real `NetTransport` backend for the loops.
 
 | Item | Purpose |
 | --- | --- |
@@ -195,8 +382,7 @@ for 1000 500 Hz ticks). `Bye` withdraws immediately. The client reports
 no pause: the race runs until finished, everyone retires, or the host leaves;
 host leaving sends `Bye { HostLeft }` to everyone and ends the race.
 
-**Loop API (for tickets 36, 37 and 38).** `NetTransport` is the only transport
-interface the loops see: `dial(ticket)`, non-blocking `poll(now, &mut events)`,
+**Loop API.** `NetTransport` is the only transport interface the loops see: `dial(ticket)`, non-blocking `poll(now, &mut events)`,
 `send_control(now, conn, bytes)`, `send_datagram(now, conn, bytes)`,
 `max_datagram_size()`, `path_info(conn)` and `close(now, conn, reason)`. `poll`
 yields `TransportEvent::{Connected, Closed, Control, Datagram}` with an opaque
@@ -258,8 +444,7 @@ sessions only see `NetTransport`, `ConnId`, `TransportEvent` and `PathInfo`.
 | `path_info(conn)` | Reads `Connection::paths()` on demand and returns the selected path as `PathInfo { is_relay, is_selected, rtt }`; `None` for unknown connections or while no path is selected yet. |
 | `close(now, conn, reason)` | Removes the slot and queues a close behind already queued control frames. The writer finishes the stream, then waits up to 3 s for the peer to read to EOF and close its side (so our connection close cannot drop an unread final `Reject`/`Bye`), then closes the connection with `reason`. If the queue is full it closes immediately. |
 
-**Runtime ownership and CLI wiring (tickets 37 and 40).** `net` creates no
-thread and no tokio runtime: `bind_host`/`bind_client` spawn only tasks on the
+**Runtime ownership and CLI wiring.** `net` creates no thread and no tokio runtime: `bind_host`/`bind_client` spawn only tasks on the
 caller's runtime via `tokio::runtime::Handle::try_current()`. The CLI owns the
 runtime (ADR 0003) in `MpRuntime` (`crates/cli/src/multiplayer.rs`):
 
@@ -348,7 +533,7 @@ alive briefly after `leave`; the probe below confirms both clients receive
 by `net` (`JoinInfo`'s `Debug` is redacted) and the probe prints only ticket
 length, relay count and address count.
 
-**Path info for the lobby and HUD (ticket 37).** `NetTransport::path_info`
+**Path info for the lobby and HUD.** `NetTransport::path_info`
 defaults to `None` (the in-memory transport keeps that default). The sessions
 surface it on demand, so it follows path changes (for example a relay path
 becoming direct):
@@ -425,8 +610,8 @@ and `iroh_transport_direct_loopback_full_flow` use loopback UDP only;
 internet. Unit tests for ticket parsing/redaction and the selected-path
 mapping stay offline.
 
-**CLI real-transport probes (ticket 40).** Three `#[ignore]` tests follow the
-same `130R_NET_PROBE=1` gate and run on demand; default CI skips them:
+**CLI real-transport probes.** Four `#[ignore]` tests follow the same
+`130R_NET_PROBE=1` gate and run on demand; default CI skips them:
 
 - `crates/cli/src/multiplayer.rs`
   `real_transport_direct_lobby_race_results_and_path_tags` (Direct UDP on this
@@ -443,8 +628,16 @@ same `130R_NET_PROBE=1` gate and run on demand; default CI skips them:
   two real `130r` processes in 80×24 PTYs with `130R_MP_FAST_START=1`, picks
   `Direct (LAN or VPN)` on Host setup, reads the wrapped ticket from the host
   lobby screen, pastes it into Join race, readies, starts, finishes and checks
-  both results screens and clean exit. Run:
+  both results screens and clean exit.
+- `crates/cli/tests/terminal.rs`
+  `multiplayer_two_process_real_online_relay_only_host_and_client_reach_results`
+  runs the same two-process flow on the Online default with the debug hook
+  `130R_MP_RELAY_ONLY=1` set on both processes, which switches their public
+  relay config to `RelayChoice::RelayOnly` (N0 relay only, IP transports
+  disabled). It asserts the `Relay` lobby path, the `RELAY n ms` tag in both
+  live HUDs and matching results over the relay. Run either with:
   `env 130R_NET_PROBE=1 cargo test -p cli --test terminal multiplayer_two_process_real_direct -- --ignored --nocapture`
+  `env 130R_NET_PROBE=1 cargo test -p cli --test terminal multiplayer_two_process_real_online_relay_only -- --ignored --nocapture`
 
 #### Measured CLI real-transport runs (21 Dec 2026, debug build, aarch64 macOS)
 
@@ -454,23 +647,45 @@ same `130R_NET_PROBE=1` gate and run on demand; default CI skips them:
 | In-process Online N0 (same machine) | 218 chars | 476.8–1018.5 ms | 504.0–1050.8 ms | 506.7–1054.0 ms | 1422.6–1972.3 ms | 303.0–305.4 ms | 1725.7–2277.9 ms | Direct selected, `DIRECT 5–6 ms` |
 | Two-process PTY Direct | 144 chars | host lobby 13 ms | 139–141 ms | 352–361 ms | 1417–1429 ms | — | 2126–2149 ms (to both `q` exits) | Direct, client lobby tag `DIRECT 26–27 ms` |
 
+Release-validation re-runs (21 Dec 2026, same machine, debug build, after the
+host-delay and relay-only changes):
+
+| Run (two runs each) | Ticket | Bind + ticket | Joined | Race started | Finished | Shutdown | Total | Path / tag |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| In-process Direct | 144 chars | 31.4 ms | 74.8 ms | 81.7 ms | 995.9 ms | 305.8 ms | 1304.7 ms | Direct, `DIRECT 6 ms` |
+| In-process Online N0 | 218 chars | 1713.7 ms | 1758.9 ms | 1762.2 ms | 2688.4 ms | 305.8 ms | 2994.4 ms | Direct selected, `DIRECT 3 ms` |
+| Two-process PTY Direct | 144 chars | host lobby 9–13 ms | 140–200 ms | 358 ms | 1426–1439 ms | — | 2134–2152 ms (to both `q` exits) | Direct, client lobby tag `DIRECT 27–28 ms` |
+| Two-process PTY Online `RelayOnly` (N0 relay) | 122 chars | host lobby 1513–1520 ms | 3529–4700 ms | 3954–5468 ms | 5041–6543 ms | — | 6063–7677 ms (to both `q` exits) | Relayed, client lobby tag `RELAY 297–428 ms` |
+
 - Timings vary with machine, load and relay; the ranges cover two runs each.
   `Joined` is from before host Enter to the client lobby screen (the
   two-process figure includes spawning and navigating the second `130r`).
 - The CLI binds all interfaces (`bind_addr: None`), so its Direct ticket lists
   every local address (144 chars here) rather than the 77-char loopback-only
-  probe ticket.
+  probe ticket. The relay-only ticket is 122 chars (endpoint id + home relay,
+  no IP addresses).
 - `Shutdown` is the fixed 300 ms grace plus runtime drop, measured at about
   305 ms; the two PTY processes exited 0 with the terminal restored, and the
   in-process probe matched host and client final orders with no hang.
+- In both two-process runs the host and client hit the live HUD with the
+  expected tag (`DIRECT` or `RELAY`), both reached the `Multiplayer · Results ·
+  Monza` screen with `Yash` and `Guest`, and no `130r` process, temporary
+  directory or shared-memory file was left behind.
+
+The net real-transport probes were re-run after these changes too (`8 tests
+run: 8 passed`, 29.6 s): `n0-relay-only` (host + 2 clients, 3 cars) finished
+with host order `[0, 1, 2]`, `is_relay = true` on both ends, 122-char ticket,
+relay selected in 1.49 s, join at 2.70 s, race started at 2.98 s, finished at
+8.38 s, 116 snapshots (largest 319 B), client input frames 623 / 592 (largest
+809 B), and host leave `Bye { HostLeft }` delivered to both clients.
 
 **Diagnostic test hooks.** Development builds (`debug_assertions`) expose
 `HostSession::debug_race_mut() -> Option<&mut RaceSession>` so headless tests can
 use the engine's existing diagnostic helpers (`start_on_final_lap`,
 `skip_start_sequence`, `place_human`) to set up final-lap classification,
 penalty/DNF and network stress cases without waiting for a full race distance.
-The helper is absent from release builds. Ticket 39 should decide whether these
-hooks stay documented or move behind a dedicated test module.
+The helper is absent from release builds. It stays a debug-build test hook, not
+a player setting.
 
 **In-memory simulated results** (21 Dec 2026, `crates/net/tests/multiplayer.rs`,
 no sockets):
@@ -489,7 +704,26 @@ The numbers above come from the deterministic in-memory network only. The
 real-transport measurements are in the `IrohTransport` section above; the CLI
 real-transport runs are recorded below the real-socket gating section.
 
-## Running the probes
+## Test hooks and how to run the probes
+
+Environment variables used by multiplayer and its tests:
+
+| Variable | Build | Purpose |
+| --- | --- | --- |
+| `130R_NET_PROBE=1` | any | Gate for the real-socket probes. The probe tests are also `#[ignore]`, so they only run when selected with `--ignored` and this variable is `1`; without it they return early. Default tests never set it and stay offline. |
+| `130R_MP_RELAY_URL=https://relay.example` | any | Online hosts and clients use `RelayChoice::custom(url)` (self-hosted `iroh-relay`; N0 lookup and direct paths stay). A Direct host ignores it. An invalid URL shows an inline error. |
+| `130R_MP_RELAY_ONLY=1` | debug only | Test hook: Online hosts and clients use `RelayChoice::RelayOnly` (N0 public relay, IP transports disabled) so the relayed-path tests force and observe a relayed connection. Custom-relay and Direct configs are left unchanged; release builds ignore it. |
+| `130R_MP_TEST=host\|client` | debug only | Offline in-memory multiplayer test transport (no sockets): host mode runs scripted in-memory clients, client mode runs an embedded scripted host; tickets must look like `inmem:<id>`. |
+| `130R_MP_TEST_BOTS=<1..7>` | debug only | Host test transport: number of scripted clients (default 1). They join, ready up and hold throttle in the race. |
+| `130R_MP_TEST_HOST=ok\|full\|racing\|host-leaves\|race-host-leaves` | debug only | Client test transport: embedded host scenario (normal, lobby prefilled to 8, race in progress, host leaves lobby after ~0.9 s, host leaves race 350 ms after starting). |
+| `130R_MP_TEST_PATH=direct\|relay` | debug only | In-memory test transport: simulated path kind for lobby rows and the HUD tag; unset reports RTT only. |
+| `130R_MP_FAST_START=1` | debug only | Starts the host live race on its final lap with lights skipped, every human car 20 m before the line at 30 m/s, and the shortest Start lead (64 ms), so two-process PTY and probe races finish in about a second. |
+| `130R_VIEW3D_FAIL_AFTER_FRAMES=<n>` | debug only | Makes the 3D view return a renderer/presenter-style error after `n` presented frames, so a PTY test checks the live mid-race fallback to Textmode. |
+
+The remaining Multiplayer UI steps, layout and test hooks (including the
+in-memory test-transport scenarios and the 3D view fallback) are documented in
+[ui.md](ui.md#transport-seam-runtime-and-test-hooks) and
+[3d-view.md](3d-view.md#live-multiplayer-in-the-3d-view).
 
 Default tests and CI never open a socket: the four integration probes in
 `crates/net/tests/transport_probe.rs` and the four in
@@ -508,6 +742,11 @@ env 130R_NET_PROBE=1 cargo test -p net --test iroh_transport_probe -- --ignored 
 # One probe by name
 env 130R_NET_PROBE=1 cargo test -p net --test transport_probe direct_probe -- --ignored --nocapture
 env 130R_NET_PROBE=1 cargo nextest run -p net --run-ignored only -E 'test(iroh_transport_direct_loopback_full_flow)' --no-capture
+
+# CLI real-transport probes (Direct offline; Online N0 and relay-only need internet)
+env 130R_NET_PROBE=1 cargo test -p cli --bin 130r real_transport_ -- --ignored --nocapture
+env 130R_NET_PROBE=1 cargo test -p cli --test terminal multiplayer_two_process_real_direct -- --ignored --nocapture
+env 130R_NET_PROBE=1 cargo test -p cli --test terminal multiplayer_two_process_real_online_relay_only -- --ignored --nocapture
 ```
 
 `direct_probe_*`, `custom_relay_probe_*`,
@@ -601,25 +840,23 @@ run. Loopback RTT is about 1–3 ms, and Singapore relay RTT from here is about
   every crate in the lock graph with these entries.
 - `iroh 1.7.0` needs Rust 1.91+ and edition 2024; CI uses stable Rust.
 
-Checks run on 21 Dec 2026 from the workspace root, all passing:
+Checks run on 21 Dec 2026 from the workspace root on the final tree, all passing:
 
 | Command | Result |
 | --- | --- |
 | `cargo fmt --all -- --check` | pass |
 | `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets` | pass, no warnings |
-| `cargo nextest run --workspace` | 457 passed, 0 failed, 7 skipped (the 4 ignored probes plus 3 existing ignored tests; no network) |
-| `cargo test --workspace --doc` | pass (1 doctest in `net`) |
+| `cargo nextest run --workspace` | 594 passed, 0 failed, 15 skipped (12 ignored real-socket probes/PTY tests plus 3 pre-existing ignored tests; no network), 526.0 s (the golden tests dominate). One earlier run timed out in `cli::view3d::three_d_view_time_trial_ghost_and_records_survive_restarts` under load; rerun alone it passed in 3.13 s and the final full run passed. |
+| `cargo test --workspace --doc` | pass (2 doctests in `net`) |
 | `cargo deny check` | advisories ok, bans ok, licenses ok, sources ok (only duplicate-version warnings) |
 | `cargo shear --deny-warnings` | pass, no issues |
 | `typos` | pass, no findings |
-| `cargo build --workspace --release` | pass |
+| `cargo build --workspace --release` | pass, 0 warnings; `target/release/130r` measured 24,001,008 bytes (about 24.0 MB; larger than the earlier 7.7 MB measurement because `cli` now links `net` and iroh) |
 
-Build impact on this machine: `cargo build --workspace --release` took 17.35 s
-before the change and 34.94 s after (about +17.6 s, compiling the iroh graph
-and `net`); `target/release/130r` was 7,722,176 bytes before and 7,722,096
-bytes after (−80 bytes, effectively unchanged because `cli` does not link
-`net` yet). No change to `.github/workflows/ci.yml` was needed: default CI
-tests skip the ignored probes and the release build now also builds `net`.
+The release build now links `net` and iroh into `cli`, so the release binary
+grew from about 7.7 MB (before Multiplayer shipped) to about 24.0 MB. No change
+to `.github/workflows/ci.yml` was needed: default CI tests skip the ignored
+probes and the release build builds `net` and `cli` together.
 
 ### Linux and Windows
 
@@ -629,39 +866,96 @@ OpenSSL), so no extra system package is expected. The CI matrix
 (`ubuntu-latest`, `windows-latest`) must confirm compilation and default tests
 for both; the ignored probes stay skipped there.
 
-## Still unverified or pending
+## What is verified and what is pending
 
-- A real internet race between two machines on different networks (including
-  holepunching upgrades from relay to direct and NAT traversal) has not been
-  run; the relayed full-flow probe and the relayed gate probe both used two
-  local endpoints whose only transport was the N0 public relay. Path selection
-  moving from relayed to direct on live upgrade was not probed.
-- The N0 DNS/Pkarr address lookup path was verified from the iroh 1.7.0
-  source/docs only; tickets in the probes already carry the relay URL or
-  direct addresses, so lookup by endpoint id alone is not exercised yet.
-- `RelayChoice::Custom` is covered by the bind/timeout probe only (an
-  unreachable local relay URL never falls back to N0); a full race through a
-  self-hosted `iroh-relay` has not been run.
-- The full-flow probes use 3 players (host + 2 clients) over real endpoints;
-  8-player races over a real transport were not run (8-player snapshot sizes
-  and logic are covered by the offline tests and the in-memory network).
-  Host-side pending-cap/kick/rate-limit paths over real sockets rely on the
-  same `HostSession` logic verified in-memory plus the real `Connected` /
-  `Control` / `Closed` delivery shown by the probes.
-- Linux and Windows builds were not run here (see above).
-- CLI transport wiring and own-car prediction were verified on this machine by
-  the in-process/non-socket probes and the two-process PTY race (Direct). Still
-  not run through the CLI: a relayed selected path (both local CLI runs chose
-  Direct; the relayed path itself is covered by the net probes), `Bye`
-  delivery from the CLI over a relayed path, `130R_MP_RELAY_URL` against a
-  live self-hosted `iroh-relay`, more than two real CLI processes, and
-  prediction over a real network transport (prediction tests use the in-memory
-  simulated network). Ticket 39 still owns the final docs/scope pass.
+Verified on this machine on 21 December 2026 (macOS aarch64, debug build for
+the hooks):
+
+- **Offline suite and simulated network:** the workspace nextest suite,
+  `crates/net/tests/multiplayer.rs` (0 / 50 / 100 ms RTT, jitter, 1–5% loss,
+  reordering and duplicate datagrams; prediction, reconciliation and host
+  input delay), and the engine prediction/checkpoint and live-race tests all
+  pass with no network. Results are in [Measured numbers](#measured-numbers)
+  and the checks table above.
+- **Real iroh transport:** all eight `130R_NET_PROBE=1` net probes pass,
+  including `iroh_transport_n0_relay_only_full_flow` (host + 2 clients, 3
+  cars, relayed paths on both ends, matching results and delivered
+  `Bye { HostLeft }`) and the Direct loopback and N0 `Public` full flows.
+- **CLI transport wiring:** the two in-process CLI probes pass for Direct and
+  Online N0, and both two-process PTY tests pass: `Direct (LAN or VPN)` and
+  Online default with `130R_MP_RELAY_ONLY=1` (relayed through the N0 public
+  relay). Each host and client reached the live HUD with the right `DIRECT` /
+  `RELAY` tag, both reached the `Multiplayer · Results · Monza` screen, both
+  processes exited 0 with the terminal restored, and no `130r` process,
+  temporary directory or shared-memory object was left behind.
+- **Host input delay:** the app host config uses `HostInputDelay::Auto`
+  (`app_host_config` unit test; the offline host PTY flow runs through it),
+  and the measured effect at simulated 100 ms RTT is in [Host input
+  delay](#host-input-delay).
+- **Security and limits:** the end-to-end code enforces the protocol caps
+  (control 1024 B, `InputFrame` 1024 B, `Snapshot`/`RaceOver` 8192 B,
+  `Checkpoint` 1024 B, ticket 4096 B), enum/order/permutation bounds, name
+  validation on both ends and client-side display sanitising, the 3 s
+  handshake timeout, the 16 pending-connection cap, the per-connection
+  control token bucket, the 2 s input heartbeat DNF, the 3 s host-lost
+  timeout, redacted ticket debug output and no ticket logging, the 8-player
+  maximum and no rejoin. The offline tests listed under [Security and limits
+  tests](#security-and-limits-tests) cover each rule.
+
+Not verified locally or still pending:
+
+- **Two-home friend test:** a real internet race between two machines on
+  different networks (including NAT traversal and a relay-to-direct path
+  upgrade while connected) has not been run. All real-transport runs here
+  used two local endpoints or two processes on one machine. To run it: host
+  an **Online (relay fallback)** race on machine A, share the ticket
+  privately, join from machine B on another network, check the lobby and HUD
+  path tag (`DIRECT` or `RELAY`), finish a Short race and compare both
+  results screens; repeat with only UDP blocked/relay expected to confirm the
+  relay fallback.
+- **8-player real-transport race:** real-socket runs used 3 players in the
+  net probes and 2 CLI processes. 8-player sizes, lobby logic, limits and
+  races are covered offline and on the in-memory network; no real 8-player
+  socket race was run.
+- **Self-hosted relay:** `RelayChoice::Custom` is covered by the config,
+  bind/timeout probe and `130R_MP_RELAY_URL` config tests only; a full race
+  through a live self-hosted `iroh-relay` has not been run. The N0
+  `RelayOnly` path is verified.
+- **N0 DNS/Pkarr lookup by endpoint id alone** was verified from the iroh
+  1.7.0 source/docs; tickets in the probes carry the relay URL or direct
+  addresses.
+- **Prediction over real internet latency/loss:** prediction runs in the CLI
+  two-process Direct and relayed runs, but its reaction, correction and CPU
+  numbers were measured on the simulated in-memory network and offline.
+- **Linux and Windows:** only `aarch64-apple-darwin` is installed here. CI
+  must confirm compilation and the offline tests for both; the ignored probes
+  stay skipped there.
+
+Intentionally out of scope in v1: authentication and anti-cheat beyond host
+authority, rejoin or spectator mode, mid-race kick, AI cars in live races and
+more than 8 players.
+
+### Security and limits tests
+
+All of these run offline as part of `cargo nextest run --workspace`;
+the protocol tests live in `crates/net/tests/multiplayer.rs`.
+
+| Rule | Where enforced | Regression test(s) |
+| --- | --- | --- |
+| Message caps 1024 B control/input/checkpoint, 8192 B snapshot/results, 4096 B ticket; trailing bytes rejected; malformed input never panics | `codec::decode_message`, per-kind cap before payload read, `JoinInfo::parse` | `join_ticket_longer_than_4kib_is_rejected_before_parsing`, `control_messages_round_trip_and_stay_within_caps`, `input_frame_round_trip_and_caps`, `malformed_snapshots_are_rejected_without_panic`, `malformed_checkpoints_are_rejected_without_panic`, `client_validates_malformed_host_messages_and_stays_alive` |
+| Enum, count, tick and running-order bounds (order must be a permutation) | `codec.rs` decode/validate | `malformed_snapshots_are_rejected_without_panic`, `invalid_hello_and_choice_bytes_are_rejected`, `config_validation_rejects_bad_settings` |
+| Names trimmed, 1–16 printable ASCII on both ends, sanitised again before display | `validate_player_name` in `Hello`/`Welcome`/`Lobby`, `sanitise_display_name` in `Snapshot::to_race` | `names_follow_profile_plus_ascii_rules_and_sanitise_before_display`, `invalid_hello_and_choice_bytes_are_rejected`, `client_validates_malformed_host_messages_and_stays_alive` |
+| 3 s handshake timeout and 16 pending-connection cap | `HostSession::check_handshake_timeouts`, `handle_link_event` | `handshake_timeout_rejects_silent_connection`, `pending_connection_cap_rejects_extra_with_busy` |
+| Per-connection control rate limit (burst 20, 20/s, close after 32 over-budget) | `HostSession::consume_control_token` / `handle_control` | `control_rate_limit_drops_flood_and_closes_after_repeats` |
+| Input bounds: only new ticks, future ticks capped, held bits only repeated (never `RESET`, shifts, toggles) | `HostSession::apply_input_frame`, `hold_repeat` | `host_applies_only_new_ticks_and_caps_future_inputs`, `missing_input_ticks_repeat_held_bits_only_never_reset_or_toggles`, `out_of_order_future_frames_are_applied_by_tick` |
+| Heartbeat DNF after 2 s silence; client reports host lost after 3 s; `Bye` withdraws immediately; host leave ends the race | `HostSession::step_race_tick`, `ClientSession::poll`, `leave` | `host_heartbeat_timeout_dnfs_silent_seat_with_correct_classification`, `client_shows_host_lost_after_three_seconds_without_snapshots`, `client_bye_withdraws_immediately_and_host_leave_ends_race` |
+| Maximum 8 players, ninth rejected full, late join rejected, no rejoin | `LobbyState::add_client`, `accept_hello` | `max_eight_players_and_ninth_rejected_full`, `late_join_during_race_is_rejected`, `lobby_join_ready_reset_and_start_rule` |
+| Ticket redacted from debug output and never logged; probe output prints only ticket length | `JoinInfo` `Debug`, CLI/net log paths | `net` unit test `join_info_debug_redacts_ticket` (in `crates/net/src/lib.rs`), plus the ticket-length-only probe output |
 
 ## Own-car prediction, reconciliation and host fairness
 
-Added in ticket 38 on top of the transport, protocol and Multiplayer screens.
-The host stays the single referee: snapshots remain the only source for other
+Own-car prediction and reconciliation are part of every live race. The host
+stays the single referee: snapshots remain the only source for other
 cars, order, gaps, positions, penalties, notices, flags, DNF, finish times and
 race timing. A client with prediction enabled draws and drives **its own car**
 from a locally predicted production `Session` so a key press changes the
@@ -700,7 +994,7 @@ exhaustively too.
   checkpoint field, `Session::state_hash()`, `history_hash()` and every
   `SessionSnapshot` field except the trace-derived `delta_ms` match the host
   car exactly. `RaceSession::restore_human_state` rebuilds the car in a fresh
-  race; the ticket 34 `HumanCheckpoint` / `restore_human` seam still works.
+  race; the earlier `HumanCheckpoint` / `restore_human` seam still works.
 
 ### Checkpoint transport
 
@@ -799,14 +1093,20 @@ pose is corrected:
   `ClientSession::prediction_stats()` stays `None` without
   `enable_prediction`).
 
-### Optional host input delay
+### Host input delay
 
-`HostConfig::host_input_delay: HostInputDelay` is the host fairness control;
-set it where the host session is constructed (`Auto` for RTT-matched delay, or
-a fixed `Ticks(n)`); no environment variable is read by `net`:
+`HostConfig::host_input_delay: HostInputDelay` is the host fairness control.
+The **app** builds its host session through `app_host_config` in
+`crates/cli/src/multiplayer.rs`, which sets **`HostInputDelay::Auto`**. Auto is
+the app default because with no delay the host's own car reacts one round trip
+sooner than every guest's authoritative car: at 100 ms RTT the host had a
+72 ms head start. Auto needs no manual tuning and resolves from the lobby's
+measured client RTTs, so the host car gets the same lead as the slowest
+connected client. The **`net` library default stays `HostInputDelay::Off`**
+so Quick Race, solo play, in-memory tests and other library users are
+unchanged unless they opt in; `net` reads no environment variable:
 
-- `HostInputDelay::Off` (the **default**): no added delay; existing live-race
-  behaviour and Quick Race/local play are unchanged.
+- `HostInputDelay::Off` (the `HostConfig::new` default): no added delay.
 - `HostInputDelay::Ticks(n)`: fixed delay of `n` 500 Hz ticks (2 ms each),
   capped at 160 ticks (320 ms).
 - `HostInputDelay::Auto`: resolved when `start_race` is called to the largest
@@ -833,9 +1133,14 @@ clock, 2 ms ticks):
 | Host delay `Auto` (resolved 33 ticks = 66 ms) | 68 ms | 74 ms | 12 ms |
 | Host delay `Ticks(33)` | 68 ms (same as Auto within 1 tick) | 74 ms | 12 ms |
 
-With `Auto`, host and guest authoritative input latency differ by less than one
-input sampling period (8 ms); with `Off` the host has a 72 ms head start at
-100 ms RTT.
+With `Auto` (the app default), host and guest authoritative input latency
+differ by less than one input sampling period (8 ms); with `Off` the host has
+a 72 ms head start at 100 ms RTT. A validation re-run printed: `off host auth
+2 ms, auto (33 ticks) host auth 68 ms, fixed 34 ticks; guest auth 74 / 74 ms;
+guest predicted 12 / 12 ms`. The wiring is covered by
+`multiplayer::tests::app_host_config_uses_profile_car_defaults_and_auto_host_delay`
+in `crates/cli/src/multiplayer.rs`; the offline host PTY flow (`130R_MP_TEST=host`)
+also runs through this config with Auto resolved from the in-memory clients.
 
 ### CLI integration and measured CPU
 
@@ -847,10 +1152,15 @@ Textmode and the 3D view both read the predicted own-car state through the same
 client, release build): **0.9 µs** without prediction (plain host snapshots)
 and **481.9 µs** with prediction over 250 measured frames (3,339 predicted
 `Session::tick` calls including checkpoint rebase replays, about 3% of the
-16 ms 60 fps budget; debug-build test 13.7 µs vs 519.3 µs). The prediction
-cost includes the predicted physics replay and snapshot recording in the
-optimized engine; the full Textmode terminal redraw and 3D GPU/terminal frame
-time were not measured headlessly because they need a terminal/GPU session.
+16 ms 60 fps budget; debug-build test 13.7 µs vs 519.3 µs). Re-measured on the
+final tree for validation: **1.0 µs** without prediction and **474.4 µs** with
+prediction over 250 frames after activation at frame 610 (3,339 simulated
+predicted `Session` ticks), again about 3% of the 16 ms 60 fps budget
+(`cargo test --release -p cli --bin 130r client_source_prediction_fits_the_frame_budget_measured -- --nocapture`).
+The prediction cost includes the predicted physics replay and snapshot
+recording in the optimized engine; the full Textmode terminal redraw and 3D
+GPU/terminal frame time were not measured headlessly because they need a
+terminal/GPU session.
 
 Tests added for this work: engine checkpoint replay (`prediction_checkpoint.rs`)
 and in `crates/net/tests/multiplayer.rs`: checkpoint codec round-trip/size and

@@ -288,6 +288,13 @@ nothing to Records, Ghosts or Career.
   RTT. `DIRECT`/`RELAY` comes from the live session's selected path
   (`HostSession::player_path` / `ClientSession::host_path`); before a path is
   selected, or on the in-memory test transport, only `N ms` is shown.
+- The host session is built with `HostInputDelay::Auto` (`app_host_config`
+  in `crates/cli/src/multiplayer.rs`), so the host's own input takes the same
+  lead as the slowest connected client's; the host sees no selector for it.
+  On a client, own-car prediction draws and drives the viewer's own car from
+  the predicted state (both Textmode and the 3D view read the same
+  `RaceSource` frame), while other cars, order, gaps, timing and results stay
+  host truth; see [multiplayer.md](multiplayer.md#host-input-delay).
 - Live races have no pause. Esc (or the Pause action) opens `Leave race? Y/N`
   without freezing ticks or input sampling: the host keeps pumping the network
   and stepping the race, the client keeps sampling inputs and reading
@@ -336,10 +343,12 @@ nothing to Records, Ghosts or Career.
 `create_host_link(&MpRuntime, HostConnection)` returns a `HostLink`
 (`Box<dyn NetTransport>`, real ticket, `PathReporter`) and
 `create_client_link(&MpRuntime)` a `ClientLink` (`Box<dyn NetTransport>`,
-`PathReporter`). Both bind ticket 36's `IrohTransport` on the CLI-owned
+`PathReporter`). Both bind `IrohTransport` on the CLI-owned
 runtime for the chosen connection mode (`Online` → `RelayChoice::Public`,
 `Direct` → `RelayChoice::Direct`; `130R_MP_RELAY_URL` switches Online and
-clients to `RelayChoice::Custom`). Host setup shows the accepted ticket or an
+clients to `RelayChoice::Custom`; the debug-only `130R_MP_RELAY_ONLY=1` test
+hook switches public configs to `RelayChoice::RelayOnly` for the relayed-path
+probe). Host setup shows the accepted ticket or an
 inline bind/timeout error; Join race shows an inline bind/config error.
 
 `MpRuntime` (ADR 0003) is a one-worker multi-thread tokio runtime with I/O and
@@ -372,6 +381,7 @@ before any runtime or socket work:
 | `130R_MP_TEST=client` | Client side uses an in-memory client endpoint and an embedded scripted host; tickets must look like `inmem:<id>` (`inmem:1`). |
 | `130R_MP_TEST_HOST=ok\|full\|racing\|host-leaves\|race-host-leaves` | Embedded host scenario: normal lobby and auto-start ~700 ms after every client is ready; lobby prefilled to 8 players; race already in progress; host closes the lobby after ~0.9 s; host closes the race 350 ms after starting. |
 | `130R_MP_TEST_PATH=direct\|relay` | Simulates the `PathReporter` path kind for lobby rows and the HUD tag in the in-memory test transport; unset reports RTT only. |
+| `130R_MP_RELAY_ONLY=1` | Debug-only test hook: Online hosts and clients use `RelayChoice::RelayOnly` (N0 relay only, IP transports disabled) so the relayed two-process test forces and observes a relayed connection. |
 | `130R_MP_FAST_START=1` | Debug hook: starts the host live race on its final lap with lights skipped, every human car 20 m before the line at 30 m/s, and the shortest Start lead (64 ms) so PTY tests finish in about a second. |
 | `130R_VIEW3D_FAIL_AFTER_FRAMES=<n>` | Debug hook: the 3D view returns a renderer/presenter-style error after `n` presented frames so a PTY test can check the live mid-race fallback to Textmode. |
 
@@ -399,6 +409,15 @@ relays; commands and full timings in [multiplayer.md](multiplayer.md)):
 | `multiplayer::tests::real_transport_direct_lobby_race_results_and_path_tags` | 1.28 s; Direct ticket 144 chars, bind+ticket 18.9–30.8 ms, join ~61 ms, race finished at ~0.98 s, tag `DIRECT 3–5 ms` |
 | `multiplayer::tests::real_transport_online_n0_lobby_race_results_and_path_tags` | 1.7–2.3 s; N0 Public ticket 218 chars, bind+ticket 0.48–1.02 s, path selected Direct, tag `DIRECT 5–6 ms` (contacts N0 relays) |
 | `multiplayer_two_process_real_direct_host_and_client_reach_results` | ~2.8 s wall for two real `130r` PTYs; host lobby 13 ms, client joined 139–141 ms, race started 352–361 ms, finished 1417–1429 ms, client lobby tag `DIRECT 26–27 ms`, both exit 0 with terminal restored (ranges over two runs) |
+| `multiplayer_two_process_real_online_relay_only_host_and_client_reach_results` | 6.8–8.3 s wall for two real `130r` PTYs over the N0 relay (`130R_MP_RELAY_ONLY=1`); ticket 122 chars, host lobby 1513–1520 ms, client joined 3529–4700 ms, race started 3954–5468 ms, finished 5041–6543 ms, client lobby tag `RELAY 297–428 ms`, both HUDs show `RELAY`, both results screens and exit 0 (ranges over two runs) |
+
+Re-run on 21 Dec 2026 after the host-delay and relay-only changes:
+`multiplayer_host_setup_lobby_race_and_results_textmode` (host flow now with
+`HostInputDelay::Auto`) passes in 2.3 s, and the 16 tests matched by
+`cargo nextest run -p cli -E 'test(/multiplayer/)'` pass in 4.3 s.
+`app_host_config_uses_profile_car_defaults_and_auto_host_delay` and
+`relay_only_probe_hook_switches_only_public_relay_configs` cover the app
+default and the debug hook.
 
 ## Results and classification screens
 

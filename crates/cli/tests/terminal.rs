@@ -6385,37 +6385,56 @@ fn ticket_from_host_lobby_screen(screen: &str) -> String {
     ticket
 }
 
-#[test]
-#[ignore = "real UDP transport between two 130r processes; run with 130R_NET_PROBE=1"]
-fn multiplayer_two_process_real_direct_host_and_client_reach_results() {
+/// Drives two real `130r` processes through Multiplayer: host setup, ticket,
+/// client join, lobby path and tag, ready, start, fast-start race to results.
+/// `direct` picks `Direct (LAN or VPN)` (no internet); otherwise the Online
+/// default runs with the debug `130R_MP_RELAY_ONLY=1` hook on both processes
+/// so the traffic uses the N0 public relay only.
+fn run_two_process_real_transport(direct: bool) {
     if std::env::var("130R_NET_PROBE").ok().as_deref() != Some("1") {
         return;
     }
-    let host_dir = TempDir::new("mp-real-host");
+    let host_dir = TempDir::new(if direct {
+        "mp-real-host"
+    } else {
+        "mp-relay-host"
+    });
     seed_profile(host_dir.path(), "Yash");
-    let client_dir = TempDir::new("mp-real-client");
+    let client_dir = TempDir::new(if direct {
+        "mp-real-client"
+    } else {
+        "mp-relay-client"
+    });
     seed_profile(client_dir.path(), "Guest");
     let host_config = host_dir.path().to_str().expect("utf-8 host dir");
     let client_config = client_dir.path().to_str().expect("utf-8 client dir");
+    let mut host_env = vec![
+        ("130R_CONFIG_DIR", host_config),
+        ("130R_MP_FAST_START", "1"),
+        ("130R_RACE_SEED", "130"),
+    ];
+    let mut client_env = vec![
+        ("130R_CONFIG_DIR", client_config),
+        ("130R_MP_FAST_START", "1"),
+        ("130R_RACE_SEED", "130"),
+    ];
+    if !direct {
+        host_env.push(("130R_MP_RELAY_ONLY", "1"));
+        client_env.push(("130R_MP_RELAY_ONLY", "1"));
+    }
 
-    let mut host = TerminalSession::spawn_sized(
-        &[
-            ("130R_CONFIG_DIR", host_config),
-            ("130R_MP_FAST_START", "1"),
-            ("130R_RACE_SEED", "130"),
-        ],
-        24,
-        80,
-    );
+    let mut host = TerminalSession::spawn_sized(&host_env, 24, 80);
     open_multiplayer_hub(&mut host);
     host.send(b"\r");
     host.wait_for_screen(&["130R - Multiplayer - Host setup", "Online (relay fallback)"]);
-    for _ in 0..3 {
-        host.send(DOWN);
+    if direct {
+        for _ in 0..3 {
+            host.send(DOWN);
+        }
+        host.wait_for_screen(&["> Connection"]);
+        host.send(RIGHT);
+        host.wait_for_screen(&["Direct (LAN or VPN)", "CONNECTION · DIRECT (LAN OR VPN)"]);
     }
-    host.wait_for_screen(&["> Connection"]);
-    host.send(RIGHT);
-    host.wait_for_screen(&["Direct (LAN or VPN)", "CONNECTION · DIRECT (LAN OR VPN)"]);
     let started = Instant::now();
     host.send(b"\r");
     host.wait_for_screen(&[
@@ -6426,20 +6445,12 @@ fn multiplayer_two_process_real_direct_host_and_client_reach_results() {
     let ticket = ticket_from_host_lobby_screen(&host.screen());
     assert!(
         ticket.starts_with("endpoint") && ticket.len() > 40,
-        "host lobby shows a full Direct ticket ({} chars)",
+        "host lobby shows a full ticket ({} chars)",
         ticket.len()
     );
     let host_lobby = started.elapsed();
 
-    let mut client = TerminalSession::spawn_sized(
-        &[
-            ("130R_CONFIG_DIR", client_config),
-            ("130R_MP_FAST_START", "1"),
-            ("130R_RACE_SEED", "130"),
-        ],
-        24,
-        80,
-    );
+    let mut client = TerminalSession::spawn_sized(&client_env, 24, 80);
     open_multiplayer_hub(&mut client);
     client.send(DOWN);
     client.wait_for_screen(&["> Join race"]);
@@ -6449,24 +6460,26 @@ fn multiplayer_two_process_real_direct_host_and_client_reach_results() {
     client.send(b"\r");
     client.wait_for_screen(&["130R - Multiplayer - Join lobby", "PLAYERS 2/8", "Guest"]);
     let joined = started.elapsed();
-    client.wait_until("client lobby shows its direct path and RTT", |screen| {
+    let (path_tag, path_label, mode_label) = if direct {
+        ("DIRECT ", "Direct", "Direct")
+    } else {
+        ("RELAY ", "Relayed", "Online relay-only")
+    };
+    client.wait_until("client lobby shows its path and RTT", |screen| {
         screen
             .lines()
-            .any(|line| line.contains("DIRECT ") && line.contains(" ms") && !line.contains("--"))
+            .any(|line| line.contains(path_tag) && line.contains(" ms") && !line.contains("--"))
     });
     host.wait_for_screen(&["PLAYERS 2/8", "Guest"]);
-    host.wait_until(
-        "host lobby shows the client's direct path and ping",
-        |screen| {
-            screen.lines().any(|line| {
-                line.contains("Guest") && line.contains("Direct") && line.contains(" ms")
-            })
-        },
-    );
-    let direct_tag = client
+    host.wait_until("host lobby shows the client's path and ping", |screen| {
+        screen
+            .lines()
+            .any(|line| line.contains("Guest") && line.contains(path_label) && line.contains(" ms"))
+    });
+    let lobby_tag = client
         .screen()
         .lines()
-        .find(|line| line.contains("DIRECT ") && !line.contains("--"))
+        .find(|line| line.contains(path_tag) && !line.contains("--"))
         .map(|line| line.trim().to_string())
         .unwrap_or_default();
 
@@ -6493,13 +6506,13 @@ fn multiplayer_two_process_real_direct_host_and_client_reach_results() {
         ],
     );
     assert!(
-        host.screen().contains("DIRECT "),
-        "host live HUD shows the DIRECT link tag:\n{}",
+        host.screen().contains(path_tag),
+        "host live HUD shows the {path_tag}link tag:\n{}",
         host.screen()
     );
     assert!(
-        client.screen().contains("DIRECT "),
-        "client live HUD shows the DIRECT link tag:\n{}",
+        client.screen().contains(path_tag),
+        "client live HUD shows the {path_tag}link tag:\n{}",
         client.screen()
     );
 
@@ -6544,7 +6557,7 @@ fn multiplayer_two_process_real_direct_host_and_client_reach_results() {
         session.assert_terminal_restored();
     }
     eprintln!(
-        "two-process real Direct: ticket {} chars, host lobby {:.0} ms, client joined {:.0} ms, race started {:.0} ms, finished {:.0} ms, total {:.0} ms, client lobby tag `{direct_tag}`",
+        "two-process real {mode_label}: ticket {} chars, host lobby {:.0} ms, client joined {:.0} ms, race started {:.0} ms, finished {:.0} ms, total {:.0} ms, client lobby tag `{lobby_tag}`",
         ticket.len(),
         host_lobby.as_secs_f64() * 1000.0,
         joined.as_secs_f64() * 1000.0,
@@ -6552,6 +6565,18 @@ fn multiplayer_two_process_real_direct_host_and_client_reach_results() {
         finished.as_secs_f64() * 1000.0,
         started.elapsed().as_secs_f64() * 1000.0,
     );
+}
+
+#[test]
+#[ignore = "real UDP transport between two 130r processes; run with 130R_NET_PROBE=1"]
+fn multiplayer_two_process_real_direct_host_and_client_reach_results() {
+    run_two_process_real_transport(true);
+}
+
+#[test]
+#[ignore = "real N0 relay transport between two 130r processes; run with 130R_NET_PROBE=1"]
+fn multiplayer_two_process_real_online_relay_only_host_and_client_reach_results() {
+    run_two_process_real_transport(false);
 }
 
 #[test]

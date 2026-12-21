@@ -92,6 +92,15 @@ exactly like Quick Race.
   `130R | <Circuit> | Multiplayer | <Scheme> | <own seat name> (<own team>)`
   (no AI difficulty) and right-align the live link tag `DIRECT 8 ms` /
   `RELAY 41 ms` (RTT only before the path is known) on the title row.
+- **Own-car prediction:** in a live race the client's own car is drawn and
+  driven from a locally predicted `Session` so keys take effect within one
+  input block; host checkpoints correct it 20 times a second with smoothed
+  small offsets and a snap only on large jumps. The camera, wheel spin, aero
+  flaps and HUD still follow the viewer's own seat, and other cars keep host
+  interpolation.
+- **Host input delay:** the host's own input is delayed automatically
+  (`HostInputDelay::Auto`) to match the clients' measured lead, so the host
+  car does not react a round trip ahead of guests; no key or menu changes it.
 - **No pause and the leave dialog:** live races never use `PauseState`. Esc
   opens the leave confirmation without freezing the scene or network; the
   bottom status row shows `Leave race? Y/N   Y leave race   N keep racing`
@@ -552,7 +561,7 @@ per-frame loop-start-to-terminal-flush measure as the table above.
 | `130R_PANIC_AFTER_TITLE` (debug builds) | Test seam: panic right after the first opening draw, with the showroom hero active when available, to check image cleanup and terminal restore. |
 | `130R_SHOWROOM_NO_GPU=1` (debug builds) | Test seam: makes showroom renderer creation fail so a PTY test checks the Textmode info card fallback. |
 | `130R_VIEW3D_FAIL_AFTER_FRAMES=<n>` (debug builds) | Test seam: the 3D view fails after `n` presented frames so a live race falls back to Textmode continuing the same race. |
-| `130R_MP_TEST=host\|client`, `130R_MP_TEST_BOTS`, `130R_MP_TEST_HOST`, `130R_MP_TEST_PATH`, `130R_MP_FAST_START=1` (debug builds) | Offline in-memory multiplayer test transport and fast-start hook; see [ui.md](ui.md#transport-seam-and-test-hooks). |
+| `130R_MP_TEST=host\|client`, `130R_MP_TEST_BOTS`, `130R_MP_TEST_HOST`, `130R_MP_TEST_PATH`, `130R_MP_RELAY_ONLY=1`, `130R_MP_FAST_START=1` (debug builds) | Offline in-memory multiplayer test transport, relay-only probe hook and fast-start hook; see [ui.md](ui.md#transport-seam-runtime-and-test-hooks). |
 
 ## Dependencies added to `cli`
 
