@@ -2,7 +2,7 @@
 
 This page describes how maintainers publish a 130R release to GitHub Releases
 and npm. The repository slug used by the scripts, README and npm package is
-`yashghogre/130r`.
+`yashghogre/130R`.
 
 ## Version and tag
 
@@ -36,7 +36,7 @@ repository root when staging the package.
 
 ## Before the first publish
 
-1. Create the public GitHub repository `yashghogre/130r`. If the slug differs,
+1. Create the public GitHub repository `yashghogre/130R`. If the slug differs,
    change it in `install.sh`, `README.md`, `npm/package.json`,
    `docs/releasing.md` and the repository check in the release workflow
    together. Trusted publishing and npm provenance require a public repository.
@@ -64,7 +64,7 @@ repository root when staging the package.
    npmjs.com: package **130r** → **Settings** → **Trusted publishing** → GitHub
    Actions, with user `yashghogre`, repository `130r`, workflow `release.yml`
    and the `npm publish` action allowed. With npm 11.15 or newer you can run
-   `npm trust github 130r --repo yashghogre/130r --file release.yml
+   `npm trust github 130r --repo yashghogre/130R --file release.yml
    --allow-publish` instead. The package must already exist on npm. A new
    trusted publisher configuration expires if no CI publish succeeds within 2
    days, so create it when the next release tag is ready.

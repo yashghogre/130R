@@ -36,7 +36,7 @@ The npm package is named `130r`. It carries the same macOS Apple Silicon binary 
 ### One-line installer (macOS, Apple Silicon)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/yashghogre/130r/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/yashghogre/130R/main/install.sh | sh
 ```
 
 The installer:
@@ -54,14 +54,14 @@ Overrides for the installer:
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `130R_VERSION` | latest GitHub Release | Install a specific release, for example `0.1.0` or `v0.1.0`. |
-| `130R_REPO` | `yashghogre/130r` | GitHub repository (`owner/name`) to download from. Forks can set this. |
+| `130R_REPO` | `yashghogre/130R` | GitHub repository (`owner/name`) to download from. Forks can set this. |
 | `130R_BIN_DIR` | `$HOME/.local/bin` | Directory where `130r` is installed. |
 | `130R_RELEASE_BASE_URL` | GitHub Releases URL | Directory holding the release assets; used for mirrors or local tests. |
 
 Example with a pinned version (prefix overrides with `env`, because the variable names start with a digit and a shell cannot parse `130R_VERSION=… sh` on its own):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/yashghogre/130r/main/install.sh | env 130R_VERSION=0.1.0 sh
+curl -fsSL https://raw.githubusercontent.com/yashghogre/130R/main/install.sh | env 130R_VERSION=0.1.0 sh
 ```
 
 The same works for the other overrides, for example `env 130R_BIN_DIR="$HOME/bin" sh`. If you downloaded `install.sh` to a file, run `env 130R_VERSION=0.1.0 sh install.sh`.
@@ -71,7 +71,7 @@ The same works for the other overrides, for example `env 130R_BIN_DIR="$HOME/bin
 If you have Rust 1.91 or newer and the macOS build tools:
 
 ```sh
-cargo install --git https://github.com/yashghogre/130r.git --locked --bin 130r cli
+cargo install --git https://github.com/yashghogre/130R.git --locked --bin 130r cli
 ```
 
 Cargo builds the release binary from source and installs it to `~/.cargo/bin/130r`. The trailing `cli` names the workspace package that contains the game binary; the repository also holds developer-only tools with their own binaries, so Cargo needs to know which package to build. Drop `--locked` only if you want Cargo to pick newer dependency versions inside the allowed ranges.
@@ -79,7 +79,7 @@ Cargo builds the release binary from source and installs it to `~/.cargo/bin/130
 ### Build from source
 
 ```sh
-git clone https://github.com/yashghogre/130r.git
+git clone https://github.com/yashghogre/130R.git
 cd 130r
 cargo build --release --bin 130r
 ./target/release/130r --version

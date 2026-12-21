@@ -7,7 +7,7 @@
 # Environment overrides:
 #   130R_VERSION            release version to install, with or without a leading "v"
 #                           (default: the latest GitHub Release)
-#   130R_REPO               GitHub repository "owner/name" (default: yashghogre/130r)
+#   130R_REPO               GitHub repository "owner/name" (default: yashghogre/130R)
 #   130R_BIN_DIR            install directory (default: $HOME/.local/bin)
 #   130R_RELEASE_BASE_URL   URL directory holding the release assets
 #                           (default: https://github.com/$130R_REPO/releases/...)
@@ -30,7 +30,7 @@ env_or() {
 }
 
 command -v printenv >/dev/null 2>&1 || die "printenv is required"
-repo="$(env_or 130R_REPO yashghogre/130r)"
+repo="$(env_or 130R_REPO yashghogre/130R)"
 version="$(env_or 130R_VERSION "")"
 bin_dir="$(env_or 130R_BIN_DIR "$HOME/.local/bin")"
 release_base_url="$(env_or 130R_RELEASE_BASE_URL "")"

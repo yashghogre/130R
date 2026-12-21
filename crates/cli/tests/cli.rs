@@ -295,7 +295,7 @@ fn npm_package_metadata_matches_the_workspace_version() {
         "package: {package}"
     );
     assert!(
-        package.contains("\"url\": \"git+https://github.com/yashghogre/130r.git\","),
+        package.contains("\"url\": \"git+https://github.com/yashghogre/130R.git\","),
         "package: {package}"
     );
     assert!(

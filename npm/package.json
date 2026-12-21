@@ -21,11 +21,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/yashghogre/130r.git",
+    "url": "git+https://github.com/yashghogre/130R.git",
     "directory": "npm"
   },
-  "homepage": "https://github.com/yashghogre/130r#readme",
+  "homepage": "https://github.com/yashghogre/130R#readme",
   "bugs": {
-    "url": "https://github.com/yashghogre/130r/issues"
+    "url": "https://github.com/yashghogre/130R/issues"
   }
 }
