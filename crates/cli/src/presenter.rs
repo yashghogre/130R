@@ -366,7 +366,7 @@ fn write_shm(name: &str, data: &[u8]) -> io::Result<()> {
 fn read_reply(image_id: u32, timeout: Duration) -> Option<bool> {
     let deadline = Instant::now() + timeout;
     let mut buffer: Vec<u8> = Vec::with_capacity(256);
-    let mut chunk = [0u8; 128];
+    let mut byte = [0u8; 1];
     loop {
         {
             let mut copy = buffer.clone();
@@ -396,12 +396,14 @@ fn read_reply(image_id: u32, timeout: Duration) -> Option<bool> {
         if ready == 0 {
             return None;
         }
-        // SAFETY: `chunk` is a valid writable buffer for `chunk.len()` bytes.
-        let read = unsafe { libc::read(0, chunk.as_mut_ptr().cast(), chunk.len()) };
+        // SAFETY: `byte` is a valid writable one-byte buffer. Reading one byte
+        // at a time leaves input queued after the reply (such as an immediate
+        // Escape key press) unread for crossterm.
+        let read = unsafe { libc::read(0, byte.as_mut_ptr().cast(), 1) };
         if read <= 0 {
             return None;
         }
-        buffer.extend_from_slice(&chunk[..read as usize]);
+        buffer.push(byte[0]);
         if buffer.len() > 4096 {
             let keep_from = buffer.len() - 256;
             buffer.drain(..keep_from);

@@ -2,8 +2,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [main, integration/130r-v1]
+    branches: [main]
   push:
+    branches: [main]
     tags: ["v*"]
 
 permissions:
