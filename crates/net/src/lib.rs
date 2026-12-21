@@ -1,0 +1,501 @@
+//! Multiplayer transport for 130R, built on iroh 1.7.0.
+//!
+//! This crate owns all sockets, QUIC streams and runtime-facing code. It never
+//! starts a thread or a tokio runtime: the caller (`cli`) provides a runtime and
+//! drives the async methods. Game protocol messages are not defined here yet;
+//! [`Peer`] only carries opaque control messages and datagrams.
+//!
+//! ```
+//! use net::{JoinInfo, RelayChoice, TransportConfig};
+//!
+//! let config = TransportConfig::direct();
+//! assert_eq!(config.relay, RelayChoice::Direct);
+//! assert!(JoinInfo::parse("not a ticket").is_err());
+//! ```
+//!
+//! `JoinInfo` is a bearer secret: it carries the host address and is never
+//! printed by [`std::fmt::Debug`]. Real-socket checks live in
+//! `tests/transport_probe.rs` and only run when `130R_NET_PROBE=1` is set.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::str::FromStr;
+use std::time::Duration;
+
+use iroh::endpoint::{Connection, PortmapperConfig, RecvStream, SendStream, presets};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, Watcher};
+use iroh_tickets::endpoint::EndpointTicket;
+
+/// ALPN protocol identifier for every 130R multiplayer connection.
+pub const ALPN: &[u8] = b"130r/mp/1";
+
+/// Largest control message accepted by [`ControlStream`], in bytes.
+///
+/// Control traffic is lobby and race control, not snapshots; the cap guards
+/// memory against a peer that sends a bogus length prefix.
+pub const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Which path the transport may use to reach the other endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayChoice {
+    /// N0 public relays plus N0 DNS/Pkarr address lookup, with direct paths
+    /// preferred and relays as fallback.
+    Public,
+    /// No relays and no address lookup: direct IP addresses only, for LAN,
+    /// overlay VPNs and a future dedicated server.
+    Direct,
+    /// Self-hosted relay URLs, keeping the N0 address lookup and direct paths.
+    Custom(Vec<RelayUrl>),
+    /// N0 public relays with IP transports disabled, so traffic must use the
+    /// relayed path. Used by the relayed-path check.
+    RelayOnly,
+}
+
+/// Settings for binding a [`Transport`].
+#[derive(Debug, Clone)]
+pub struct TransportConfig {
+    /// Path selection and relay configuration.
+    pub relay: RelayChoice,
+    /// Bind the endpoint to one socket instead of all interfaces.
+    pub bind_addr: Option<SocketAddr>,
+}
+
+impl Default for TransportConfig {
+    fn default() -> Self {
+        Self {
+            relay: RelayChoice::Public,
+            bind_addr: None,
+        }
+    }
+}
+
+impl TransportConfig {
+    /// Direct-only configuration with no relays and no address lookup.
+    #[must_use]
+    pub fn direct() -> Self {
+        Self {
+            relay: RelayChoice::Direct,
+            bind_addr: None,
+        }
+    }
+}
+
+/// Errors from binding, dialling, accepting or moving bytes.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum NetError {
+    /// A join info string could not be parsed.
+    JoinInfo(String),
+    /// The endpoint could not be bound.
+    Bind(String),
+    /// A connection could not be dialled or accepted.
+    Connection(String),
+    /// A control stream could not be opened, read or written.
+    Control(String),
+    /// A datagram could not be sent or received.
+    Datagram(String),
+    /// A control message is larger than [`MAX_CONTROL_MESSAGE_BYTES`].
+    ControlMessageTooLarge { size: usize, max: usize },
+    /// The endpoint closed before the operation finished.
+    Closed,
+    /// A wait timed out.
+    Timeout,
+}
+
+impl fmt::Display for NetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::JoinInfo(detail) => write!(f, "invalid join info: {detail}"),
+            Self::Bind(detail) => write!(f, "could not bind endpoint: {detail}"),
+            Self::Connection(detail) => write!(f, "connection failed: {detail}"),
+            Self::Control(detail) => write!(f, "control stream failed: {detail}"),
+            Self::Datagram(detail) => write!(f, "datagram failed: {detail}"),
+            Self::ControlMessageTooLarge { size, max } => {
+                write!(f, "control message is {size} bytes, limit is {max}")
+            }
+            Self::Closed => f.write_str("endpoint closed"),
+            Self::Timeout => f.write_str("network operation timed out"),
+        }
+    }
+}
+
+impl std::error::Error for NetError {}
+
+/// The string a host shares so a client can dial it.
+///
+/// Wraps an [`EndpointTicket`]; the ticket is a bearer secret and is redacted
+/// from [`fmt::Debug`] output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct JoinInfo(EndpointTicket);
+
+impl JoinInfo {
+    /// Encodes an endpoint address (endpoint id plus relay and/or IP
+    /// addresses) as a shareable ticket string.
+    #[must_use]
+    pub fn from_endpoint_addr(addr: &EndpointAddr) -> Self {
+        Self(EndpointTicket::new(addr.clone()))
+    }
+
+    /// Parses a ticket string, ignoring surrounding whitespace.
+    pub fn parse(text: &str) -> Result<Self, NetError> {
+        text.trim()
+            .parse::<EndpointTicket>()
+            .map(Self)
+            .map_err(|err| NetError::JoinInfo(err.to_string()))
+    }
+
+    /// Returns a copy of the endpoint address encoded in this ticket.
+    #[must_use]
+    pub fn endpoint_addr(&self) -> EndpointAddr {
+        self.0.endpoint_addr().clone()
+    }
+}
+
+impl fmt::Display for JoinInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl fmt::Debug for JoinInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JoinInfo(<redacted>)")
+    }
+}
+
+impl FromStr for JoinInfo {
+    type Err = NetError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text)
+    }
+}
+
+/// A bound iroh endpoint that accepts or dials peers over ALPN `130r/mp/1`.
+pub struct Transport {
+    endpoint: Endpoint,
+    relay: RelayChoice,
+}
+
+impl Transport {
+    /// Binds an endpoint with the given relay and socket configuration.
+    ///
+    /// In [`RelayChoice::Direct`] mode this never calls `Endpoint::online()`,
+    /// which would pend forever without relays.
+    pub async fn bind(config: TransportConfig) -> Result<Self, NetError> {
+        let mut builder = match &config.relay {
+            RelayChoice::Public => Endpoint::builder(presets::N0),
+            RelayChoice::Direct => Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .clear_address_lookup()
+                .portmapper_config(PortmapperConfig::Disabled),
+            RelayChoice::Custom(urls) => {
+                Endpoint::builder(presets::N0).relay_mode(RelayMode::custom(urls.clone()))
+            }
+            RelayChoice::RelayOnly => Endpoint::builder(presets::N0).clear_ip_transports(),
+        };
+        builder = builder.alpns(vec![ALPN.to_vec()]);
+        if let Some(addr) = config.bind_addr {
+            builder = builder
+                .clear_ip_transports()
+                .bind_addr(addr)
+                .map_err(|err| NetError::Bind(err.to_string()))?;
+        }
+        let endpoint = builder
+            .bind()
+            .await
+            .map_err(|err| NetError::Bind(err.to_string()))?;
+        Ok(Self {
+            endpoint,
+            relay: config.relay,
+        })
+    }
+
+    /// Returns the endpoint identifier of this host.
+    #[must_use]
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    /// Builds a join ticket from the current addresses.
+    ///
+    /// Call [`Self::wait_join_info`] first in relay modes so the ticket includes
+    /// a home relay.
+    #[must_use]
+    pub fn join_info(&self) -> JoinInfo {
+        JoinInfo::from_endpoint_addr(&self.endpoint.watch_addr().get())
+    }
+
+    /// Waits until the endpoint has the addresses a client needs, up to
+    /// `timeout`. Direct mode returns immediately; relay modes wait for a home
+    /// relay. Never calls `Endpoint::online()`.
+    pub async fn wait_join_info(&self, timeout: Duration) -> Result<JoinInfo, NetError> {
+        let wait = async {
+            let mut watcher = self.endpoint.watch_addr();
+            loop {
+                let addr = watcher.get();
+                if self.relay == RelayChoice::Direct || addr.relay_urls().next().is_some() {
+                    return Ok(JoinInfo::from_endpoint_addr(&addr));
+                }
+                if watcher.updated().await.is_err() {
+                    return Err(NetError::Closed);
+                }
+            }
+        };
+        tokio::time::timeout(timeout, wait)
+            .await
+            .map_err(|_| NetError::Timeout)?
+    }
+
+    /// Dials the host described by a join ticket.
+    pub async fn dial(&self, join: &JoinInfo) -> Result<Peer, NetError> {
+        let connection = self
+            .endpoint
+            .connect(join.endpoint_addr(), ALPN)
+            .await
+            .map_err(|err| NetError::Connection(err.to_string()))?;
+        Ok(Peer::new(connection))
+    }
+
+    /// Waits for one incoming connection that negotiated [`ALPN`].
+    pub async fn accept(&self) -> Result<Peer, NetError> {
+        let incoming = self.endpoint.accept().await.ok_or(NetError::Closed)?;
+        let connection = incoming
+            .await
+            .map_err(|err| NetError::Connection(err.to_string()))?;
+        Ok(Peer::new(connection))
+    }
+
+    /// Closes the endpoint and all its connections.
+    pub async fn close(self) {
+        self.endpoint.close().await;
+    }
+}
+
+/// Owned snapshot of one open path of a [`Peer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathInfo {
+    /// True when traffic on this path goes through a relay server.
+    pub is_relay: bool,
+    /// True when this path currently carries application data.
+    pub is_selected: bool,
+    /// Round-trip time estimate for this path.
+    pub rtt: Duration,
+}
+
+/// An established connection to another endpoint.
+pub struct Peer {
+    connection: Connection,
+}
+
+impl Peer {
+    fn new(connection: Connection) -> Self {
+        Self { connection }
+    }
+
+    /// The negotiated application protocol; always [`ALPN`] for accepted peers.
+    #[must_use]
+    pub fn alpn(&self) -> &[u8] {
+        self.connection.alpn()
+    }
+
+    /// The peer's endpoint identifier.
+    #[must_use]
+    pub fn remote_id(&self) -> EndpointId {
+        self.connection.remote_id()
+    }
+
+    /// Largest datagram this connection can send, or `None` if unsupported.
+    #[must_use]
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.connection.max_datagram_size()
+    }
+
+    /// Sends one unreliable, unordered datagram.
+    pub fn send_datagram(&self, data: &[u8]) -> Result<(), NetError> {
+        self.connection
+            .send_datagram(data.to_vec().into())
+            .map_err(|err| NetError::Datagram(err.to_string()))
+    }
+
+    /// Waits for one unreliable datagram.
+    pub async fn recv_datagram(&self) -> Result<Vec<u8>, NetError> {
+        let bytes = self
+            .connection
+            .read_datagram()
+            .await
+            .map_err(|err| NetError::Datagram(err.to_string()))?;
+        Ok(bytes.to_vec())
+    }
+
+    /// Opens the reliable control stream from the dialling side.
+    pub async fn open_control(&self) -> Result<ControlStream, NetError> {
+        let (send, recv) = self
+            .connection
+            .open_bi()
+            .await
+            .map_err(|err| NetError::Control(err.to_string()))?;
+        Ok(ControlStream { send, recv })
+    }
+
+    /// Accepts the reliable control stream on the accepting side.
+    pub async fn accept_control(&self) -> Result<ControlStream, NetError> {
+        let (send, recv) = self
+            .connection
+            .accept_bi()
+            .await
+            .map_err(|err| NetError::Control(err.to_string()))?;
+        Ok(ControlStream { send, recv })
+    }
+
+    /// Snapshot of the connection's currently open paths.
+    #[must_use]
+    pub fn paths(&self) -> Vec<PathInfo> {
+        self.connection
+            .paths()
+            .iter()
+            .map(|path| PathInfo {
+                is_relay: path.is_relay(),
+                is_selected: path.is_selected(),
+                rtt: path.rtt(),
+            })
+            .collect()
+    }
+
+    /// Closes the connection immediately.
+    pub fn close(&self, reason: &str) {
+        self.connection.close(0u32.into(), reason.as_bytes());
+    }
+}
+
+/// Length-prefixed reliable message stream over one bidirectional QUIC stream.
+pub struct ControlStream {
+    send: SendStream,
+    recv: RecvStream,
+}
+
+impl ControlStream {
+    /// Writes one length-prefixed control message.
+    pub async fn send(&mut self, message: &[u8]) -> Result<(), NetError> {
+        if message.len() > MAX_CONTROL_MESSAGE_BYTES {
+            return Err(NetError::ControlMessageTooLarge {
+                size: message.len(),
+                max: MAX_CONTROL_MESSAGE_BYTES,
+            });
+        }
+        let len = u32::try_from(message.len()).map_err(|_| NetError::ControlMessageTooLarge {
+            size: message.len(),
+            max: MAX_CONTROL_MESSAGE_BYTES,
+        })?;
+        self.send
+            .write_all(&len.to_be_bytes())
+            .await
+            .map_err(|err| NetError::Control(err.to_string()))?;
+        self.send
+            .write_all(message)
+            .await
+            .map_err(|err| NetError::Control(err.to_string()))?;
+        Ok(())
+    }
+
+    /// Reads one control message, or `None` when the peer finished cleanly.
+    pub async fn recv(&mut self) -> Result<Option<Vec<u8>>, NetError> {
+        let mut header = [0u8; 4];
+        let first = self
+            .recv
+            .read(&mut header[..1])
+            .await
+            .map_err(|err| NetError::Control(err.to_string()))?;
+        if first.is_none() {
+            return Ok(None);
+        }
+        self.recv
+            .read_exact(&mut header[1..])
+            .await
+            .map_err(|err| NetError::Control(err.to_string()))?;
+        let len = u32::from_be_bytes(header) as usize;
+        if len > MAX_CONTROL_MESSAGE_BYTES {
+            return Err(NetError::ControlMessageTooLarge {
+                size: len,
+                max: MAX_CONTROL_MESSAGE_BYTES,
+            });
+        }
+        let mut body = vec![0u8; len];
+        self.recv
+            .read_exact(&mut body)
+            .await
+            .map_err(|err| NetError::Control(err.to_string()))?;
+        Ok(Some(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_addr() -> EndpointAddr {
+        let id: EndpointId = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
+            .parse()
+            .unwrap();
+        EndpointAddr::from_parts(
+            id,
+            [iroh::TransportAddr::Ip("127.0.0.1:1234".parse().unwrap())],
+        )
+    }
+
+    #[test]
+    fn join_info_round_trips_through_ticket_string() {
+        let join = JoinInfo::from_endpoint_addr(&sample_addr());
+        let text = join.to_string();
+        assert!(
+            text.starts_with("endpoint"),
+            "ticket must carry its kind prefix"
+        );
+        assert_eq!(JoinInfo::parse(&text).unwrap(), join);
+        assert_eq!(join.endpoint_addr(), sample_addr());
+    }
+
+    #[test]
+    fn join_info_parse_rejects_garbage_without_echoing_it() {
+        let err = JoinInfo::parse("not-a-ticket").unwrap_err();
+        assert!(
+            matches!(err, NetError::JoinInfo(_)),
+            "garbage is a join info error"
+        );
+        assert!(
+            !err.to_string().contains("not-a-ticket"),
+            "error must not echo input"
+        );
+    }
+
+    #[test]
+    fn join_info_debug_redacts_ticket() {
+        let join = JoinInfo::from_endpoint_addr(&sample_addr());
+        let debug = format!("{join:?}");
+        assert_eq!(debug, "JoinInfo(<redacted>)");
+        assert!(
+            !debug.contains("endpoint"),
+            "debug output must not leak ticket bytes"
+        );
+    }
+
+    #[test]
+    fn transport_config_defaults_to_n0_public_relays() {
+        let config = TransportConfig::default();
+        assert_eq!(config.relay, RelayChoice::Public);
+        assert_eq!(config.bind_addr, None);
+        assert_eq!(TransportConfig::direct().relay, RelayChoice::Direct);
+    }
+
+    #[test]
+    fn custom_relay_choice_keeps_given_relay_url() {
+        let url: RelayUrl = "https://relay.example.test.".parse().unwrap();
+        let choice = RelayChoice::Custom(vec![url.clone()]);
+        match choice {
+            RelayChoice::Custom(urls) => assert_eq!(urls, vec![url]),
+            other => panic!("expected custom relay choice, got {other:?}"),
+        }
+    }
+}
