@@ -5798,6 +5798,8 @@ fn multiplayer_menu_host_setup_and_lobby_fit_80x24_with_256_colours() {
         "Short (3 laps)",
         "Weather preset",
         "Dry",
+        "Connection",
+        "Online (relay fallback)",
         "Enter open lobby",
     ]);
     let setup = session.screen();
@@ -5805,6 +5807,26 @@ fn multiplayer_menu_host_setup_and_lobby_fit_80x24_with_256_colours() {
         setup.contains("5.793 km") || setup.contains("CIRCUIT · MONZA"),
         "host setup keeps its circuit card visible at 80x24:\n{setup}"
     );
+    // The fourth row switches between Online (N0 relays) and Direct at 80x24.
+    for _ in 0..3 {
+        session.send(DOWN);
+    }
+    session.wait_for_screen(&["> Connection"]);
+    session.send(RIGHT);
+    session.wait_for_screen(&[
+        "Direct (LAN or VPN)",
+        "CONNECTION · DIRECT (LAN OR VPN)",
+        "Enter open lobby",
+    ]);
+    let direct_setup = session.screen();
+    assert!(
+        direct_setup.contains("Esc back")
+            && direct_setup.contains("Race distance")
+            && direct_setup.contains("on the network."),
+        "the Direct connection card fits the 80x24 host setup:\n{direct_setup}"
+    );
+    session.send(LEFT);
+    session.wait_for_screen(&["Online (relay fallback)"]);
     session.send(b"\r");
     session.wait_for_screen(&[
         "130R - Multiplayer - Host lobby",
@@ -6338,6 +6360,198 @@ fn multiplayer_client_shows_relay_tag_and_handles_host_closed_messages() {
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
     session.drain_output();
     session.assert_terminal_restored();
+}
+
+/// Extracts the wrapped ticket from the narrow host lobby screen.
+fn ticket_from_host_lobby_screen(screen: &str) -> String {
+    let mut ticket = String::new();
+    let mut collecting = false;
+    for line in screen.lines() {
+        let text = line.trim();
+        if let Some(rest) = text.strip_prefix("TICKET ") {
+            collecting = true;
+            ticket.push_str(rest.trim());
+        } else if collecting {
+            let looks_like_ticket = !text.is_empty()
+                && text
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'));
+            if !looks_like_ticket {
+                break;
+            }
+            ticket.push_str(text);
+        }
+    }
+    ticket
+}
+
+#[test]
+#[ignore = "real UDP transport between two 130r processes; run with 130R_NET_PROBE=1"]
+fn multiplayer_two_process_real_direct_host_and_client_reach_results() {
+    if std::env::var("130R_NET_PROBE").ok().as_deref() != Some("1") {
+        return;
+    }
+    let host_dir = TempDir::new("mp-real-host");
+    seed_profile(host_dir.path(), "Yash");
+    let client_dir = TempDir::new("mp-real-client");
+    seed_profile(client_dir.path(), "Guest");
+    let host_config = host_dir.path().to_str().expect("utf-8 host dir");
+    let client_config = client_dir.path().to_str().expect("utf-8 client dir");
+
+    let mut host = TerminalSession::spawn_sized(
+        &[
+            ("130R_CONFIG_DIR", host_config),
+            ("130R_MP_FAST_START", "1"),
+            ("130R_RACE_SEED", "130"),
+        ],
+        24,
+        80,
+    );
+    open_multiplayer_hub(&mut host);
+    host.send(b"\r");
+    host.wait_for_screen(&["130R - Multiplayer - Host setup", "Online (relay fallback)"]);
+    for _ in 0..3 {
+        host.send(DOWN);
+    }
+    host.wait_for_screen(&["> Connection"]);
+    host.send(RIGHT);
+    host.wait_for_screen(&["Direct (LAN or VPN)", "CONNECTION · DIRECT (LAN OR VPN)"]);
+    let started = Instant::now();
+    host.send(b"\r");
+    host.wait_for_screen(&[
+        "130R - Multiplayer - Host lobby",
+        "TICKET endpoint",
+        "Waiting for players (2 to 8). Share the ticket.",
+    ]);
+    let ticket = ticket_from_host_lobby_screen(&host.screen());
+    assert!(
+        ticket.starts_with("endpoint") && ticket.len() > 40,
+        "host lobby shows a full Direct ticket ({} chars)",
+        ticket.len()
+    );
+    let host_lobby = started.elapsed();
+
+    let mut client = TerminalSession::spawn_sized(
+        &[
+            ("130R_CONFIG_DIR", client_config),
+            ("130R_MP_FAST_START", "1"),
+            ("130R_RACE_SEED", "130"),
+        ],
+        24,
+        80,
+    );
+    open_multiplayer_hub(&mut client);
+    client.send(DOWN);
+    client.wait_for_screen(&["> Join race"]);
+    client.send(b"\r");
+    client.wait_for_screen(&["130R - Multiplayer - Join race"]);
+    client.send(ticket.as_bytes());
+    client.send(b"\r");
+    client.wait_for_screen(&["130R - Multiplayer - Join lobby", "PLAYERS 2/8", "Guest"]);
+    let joined = started.elapsed();
+    client.wait_until("client lobby shows its direct path and RTT", |screen| {
+        screen
+            .lines()
+            .any(|line| line.contains("DIRECT ") && line.contains(" ms") && !line.contains("--"))
+    });
+    host.wait_for_screen(&["PLAYERS 2/8", "Guest"]);
+    host.wait_until(
+        "host lobby shows the client's direct path and ping",
+        |screen| {
+            screen.lines().any(|line| {
+                line.contains("Guest") && line.contains("Direct") && line.contains(" ms")
+            })
+        },
+    );
+    let direct_tag = client
+        .screen()
+        .lines()
+        .find(|line| line.contains("DIRECT ") && !line.contains("--"))
+        .map(|line| line.trim().to_string())
+        .unwrap_or_default();
+
+    client.send(b"r");
+    client.wait_for_screen(&["Ready. Waiting for the host to start."]);
+    host.wait_until("host lobby sees the client ready", |screen| {
+        screen.contains("All ready. Press Enter to start the race.")
+    });
+    host.send(b"\r");
+    let race_ready = started.elapsed();
+    host.wait_for_screen_within(
+        Duration::from_secs(5),
+        &[
+            "130R | Monza | Multiplayer | Beginner | Yash (Asterion Motorsport)",
+            "POS",
+            "FINAL LAP",
+        ],
+    );
+    client.wait_for_screen_within(
+        Duration::from_secs(5),
+        &[
+            "130R | Monza | Multiplayer | Beginner | Guest (",
+            "FINAL LAP",
+        ],
+    );
+    assert!(
+        host.screen().contains("DIRECT "),
+        "host live HUD shows the DIRECT link tag:\n{}",
+        host.screen()
+    );
+    assert!(
+        client.screen().contains("DIRECT "),
+        "client live HUD shows the DIRECT link tag:\n{}",
+        client.screen()
+    );
+
+    host.hold_keys_until(
+        b"w",
+        Duration::from_secs(15),
+        &[
+            "Multiplayer · Results · Monza",
+            "Press Enter to return to the main menu.",
+        ],
+    );
+    let finished = started.elapsed();
+    client.hold_keys_until(
+        b"w",
+        Duration::from_secs(15),
+        &[
+            "Multiplayer · Results · Monza",
+            "Press Enter to return to the main menu.",
+        ],
+    );
+    for (role, results) in [("host", host.screen()), ("client", client.screen())] {
+        for needle in [
+            "Multiplayer · Results · Monza",
+            "Yash",
+            "Guest",
+            "Asterion Motorsport",
+        ] {
+            assert!(
+                results.contains(needle),
+                "{role} results are missing {needle:?}:\n{results}"
+            );
+        }
+    }
+
+    for session in [&mut host, &mut client] {
+        session.send(b"\r");
+        session.wait_for_screen(&["Terminal Formula Racing", "Press q to quit"]);
+        session.send(b"q");
+        let status = session.wait_for_exit();
+        assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+        session.drain_output();
+        session.assert_terminal_restored();
+    }
+    eprintln!(
+        "two-process real Direct: ticket {} chars, host lobby {:.0} ms, client joined {:.0} ms, race started {:.0} ms, finished {:.0} ms, total {:.0} ms, client lobby tag `{direct_tag}`",
+        ticket.len(),
+        host_lobby.as_secs_f64() * 1000.0,
+        joined.as_secs_f64() * 1000.0,
+        race_ready.as_secs_f64() * 1000.0,
+        finished.as_secs_f64() * 1000.0,
+        started.elapsed().as_secs_f64() * 1000.0,
+    );
 }
 
 #[test]

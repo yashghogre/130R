@@ -136,10 +136,10 @@ const MAIN_SECTIONS: [(&str, &[usize]); 2] = [
 const MULTIPLAYER_ITEMS: [&str; 2] = ["Host race", "Join race"];
 const MP_HOST_RACE: usize = 0;
 const MP_JOIN_RACE: usize = 1;
-/// Host setup rows: Circuit, Race distance, Weather preset.
-const HOST_SETUP_ROW_COUNT: usize = 3;
+/// Host setup rows: Circuit, Race distance, Weather preset, Connection.
+const HOST_SETUP_ROW_COUNT: usize = 4;
 const HOST_SETUP_LABELS: [&str; HOST_SETUP_ROW_COUNT] =
-    ["Circuit", "Race distance", "Weather preset"];
+    ["Circuit", "Race distance", "Weather preset", "Connection"];
 /// Client lobby rows: Team, Scheme, Steering calibration, Starting compound,
 /// Ready.
 const CLIENT_SETUP_ROW_COUNT: usize = 5;
@@ -166,12 +166,14 @@ fn main_menu_items() -> Vec<MenuItem> {
     items
 }
 
-/// Host setup choices: circuit, Race distance and Weather preset.
+/// Host setup choices: circuit, Race distance, Weather preset and connection
+/// mode.
 #[derive(Debug, Clone, Copy, Default)]
 struct HostSetupChoices {
     track_index: usize,
     distance_index: usize,
     weather_index: usize,
+    connection_index: usize,
 }
 
 impl HostSetupChoices {
@@ -185,6 +187,12 @@ impl HostSetupChoices {
 
     fn weather(&self) -> WeatherPreset {
         WeatherPreset::ALL[self.weather_index.min(WeatherPreset::ALL.len() - 1)]
+    }
+
+    fn connection(&self) -> multiplayer::HostConnection {
+        multiplayer::HostConnection::ALL[self
+            .connection_index
+            .min(multiplayer::HostConnection::ALL.len() - 1)]
     }
 
     fn lobby_config(&self) -> LobbyConfig {
@@ -203,6 +211,12 @@ impl HostSetupChoices {
             0 => self.track_index = step(self.track_index, TrackId::SHIPPED.len()),
             1 => self.distance_index = step(self.distance_index, RaceDistance::ALL.len()),
             2 => self.weather_index = step(self.weather_index, WeatherPreset::ALL.len()),
+            3 => {
+                self.connection_index = step(
+                    self.connection_index,
+                    multiplayer::HostConnection::ALL.len(),
+                );
+            }
             _ => {}
         }
     }
@@ -216,7 +230,8 @@ impl HostSetupChoices {
                     .laps(official_lap_count(self.track_id().label()));
                 format!("{} ({} laps)", self.distance().label(), laps)
             }
-            _ => self.weather().label().to_string(),
+            2 => self.weather().label().to_string(),
+            _ => self.connection().label().to_string(),
         }
     }
 }
@@ -800,7 +815,7 @@ struct HostLobbyState {
     session: HostSession,
     epoch: Instant,
     ticket: String,
-    paths: Box<dyn multiplayer::PathReporter>,
+    paths: multiplayer::PathReporter,
     selected_seat: u8,
     message: Option<String>,
 }
@@ -811,7 +826,7 @@ struct ClientLobbyState {
     session: ClientSession,
     epoch: Instant,
     ticket: String,
-    paths: Box<dyn multiplayer::PathReporter>,
+    paths: multiplayer::PathReporter,
     selected: usize,
     last_rtt: Option<u32>,
     message: Option<String>,
@@ -1196,13 +1211,13 @@ fn client_option_rows(choice: &PlayerChoice) -> [(String, String); CLIENT_SETUP_
 }
 
 /// Draws the lobby players table inside `inner`: seat, team swatch, driver
-/// name, team, ready flag, ping and Direct/Relayed path when reported. The
-/// row at `highlight_seat` gets the red selection bar.
+/// name, team, ready flag, ping and Direct/Relayed path when `path_for`
+/// reports one. The row at `highlight_seat` gets the red selection bar.
 fn draw_lobby_players(
     grid: &mut Grid,
     inner: paddock::Rect,
     lobby: &Lobby,
-    paths: &dyn multiplayer::PathReporter,
+    path_for: impl Fn(u8) -> Option<multiplayer::LinkPath>,
     highlight_seat: Option<u8>,
 ) {
     if inner.is_empty() {
@@ -1229,9 +1244,7 @@ fn draw_lobby_players(
         let ping = player
             .ping_ms
             .map_or_else(|| "-".to_string(), |ms| format!("{ms} ms"));
-        let path = paths
-            .path_for(Some(player.seat))
-            .map_or("-", multiplayer::LinkPath::label);
+        let path = path_for(player.seat).map_or("-", multiplayer::LinkPath::label);
         let ready = if player.ready { "Yes" } else { "No" };
         let name: String = player.name.chars().take(12).collect();
         let team = selected_team(player.team).name;
@@ -2086,7 +2099,7 @@ impl App {
         }
         if matches!(self.screen, Screen::MainMenu { .. }) {
             self.mp = None;
-            self.mp_runtime = None;
+            self.stop_mp_runtime();
         }
         Ok(Flow::Continue)
     }
@@ -2326,7 +2339,15 @@ impl App {
                 }
             }
         }
-        self.mp_runtime = None;
+        self.stop_mp_runtime();
+    }
+
+    /// Shuts the multiplayer runtime down after its session was dropped; the
+    /// runtime's short grace lets queued `Bye` frames flush and endpoints close.
+    fn stop_mp_runtime(&mut self) {
+        if let Some(runtime) = self.mp_runtime.take() {
+            runtime.shutdown();
+        }
     }
 
     /// One poll-driven idle tick for a lobby or join screen. Returns whether
@@ -2445,7 +2466,7 @@ impl App {
             }
             ClientTick::Closed(message) => {
                 self.mp = None;
-                self.mp_runtime = None;
+                self.stop_mp_runtime();
                 self.screen = Screen::MainMenu {
                     selected: MENU_MULTIPLAYER,
                     message: Some(message),
@@ -2466,7 +2487,7 @@ impl App {
             .mp_runtime
             .as_ref()
             .ok_or("the multiplayer runtime is not running")?;
-        let link = multiplayer::create_host_link(runtime)?;
+        let link = multiplayer::create_host_link(runtime, choices.connection())?;
         let track_id = choices.track_id();
         let track = self
             .track(track_id)
@@ -2559,7 +2580,7 @@ impl App {
         } = *state;
         let settings = self.profile().settings.clone();
         let exit = race_ui::run_live_host(session, epoch, paths, &settings.bindings, &settings)?;
-        self.mp_runtime = None;
+        self.stop_mp_runtime();
         self.screen = Screen::MainMenu {
             selected: MENU_MULTIPLAYER,
             message: exit.message,
@@ -2584,7 +2605,7 @@ impl App {
         } = *state;
         let settings = self.profile().settings.clone();
         let exit = race_ui::run_live_client(session, epoch, paths, &settings.bindings, &settings)?;
-        self.mp_runtime = None;
+        self.stop_mp_runtime();
         self.screen = Screen::MainMenu {
             selected: MENU_MULTIPLAYER,
             message: exit.message,
@@ -3102,7 +3123,7 @@ impl App {
                     ),
                 ],
             ),
-            _ => {
+            2 => {
                 let mut card = SideCard::new(
                     format!("WEATHER PRESET · {}", weather.label().to_uppercase()),
                     vec![
@@ -3117,11 +3138,38 @@ impl App {
                 }
                 card
             }
+            _ => match choices.connection() {
+                multiplayer::HostConnection::Online => SideCard::new(
+                    "CONNECTION · ONLINE (RELAY FALLBACK)",
+                    vec![
+                        TextLine::new(
+                            "Internet play: the N0 public relays help players connect, and a direct path is used when one is available.",
+                        ),
+                        TextLine::new(
+                            "The ticket is long and carries a home relay. Set 130R_MP_RELAY_URL on both ends to use a self-hosted relay.",
+                        ),
+                    ],
+                ),
+                multiplayer::HostConnection::Direct => SideCard::new(
+                    "CONNECTION · DIRECT (LAN OR VPN)",
+                    vec![
+                        TextLine::new(
+                            "LAN, VPN or port-forwarded play: relays and address lookup are off, and the ticket carries only direct addresses.",
+                        ),
+                        TextLine::new(
+                            "The ticket is short. Every player must be able to reach the host's address on the network.",
+                        ),
+                    ],
+                ),
+            },
         };
         let description = match selected {
             0 => "Pick the circuit every player races on.",
             1 => "Short (3 laps), Standard (5 laps) or Full (the circuit's official lap count).",
-            _ => "Dry, Light rain or Heavy rain: fixed for the whole live race.",
+            2 => "Dry, Light rain or Heavy rain: fixed for the whole live race.",
+            _ => {
+                "Online uses the public relays as fallback; Direct uses direct addresses only for LAN or VPN play."
+            }
         };
         let note = Some(TextLine::with_ink(
             "Host car: your Player profile name and team, Beginner scheme, Medium tyres. Clients pick their own car in the lobby.",
@@ -3185,7 +3233,13 @@ impl App {
                 paddock::Rect::new(body.x, y, left_w, panel_h),
                 &players_title,
             );
-            draw_lobby_players(grid, inner, &lobby, state.paths.as_ref(), selected);
+            draw_lobby_players(
+                grid,
+                inner,
+                &lobby,
+                |seat| state.paths.host_path(&state.session, seat),
+                selected,
+            );
             let mut ly = y + panel_h;
             if ly < body.bottom() {
                 paddock::put_clipped(
@@ -3268,7 +3322,13 @@ impl App {
                     paddock::Rect::new(body.x, y, body.w, panel_h),
                     &players_title,
                 );
-                draw_lobby_players(grid, inner, &lobby, state.paths.as_ref(), selected);
+                draw_lobby_players(
+                    grid,
+                    inner,
+                    &lobby,
+                    |seat| state.paths.host_path(&state.session, seat),
+                    selected,
+                );
                 y += panel_h;
             }
             if y < body.bottom() {
@@ -3370,7 +3430,10 @@ impl App {
             .distance
             .laps(official_lap_count(setup.circuit.label()));
         let own_seat = state.session.seat().unwrap_or(0);
-        let link = link_text(state.paths.path_for(None), state.session.rtt_ms());
+        let link = link_text(
+            state.paths.client_path(&state.session),
+            state.session.rtt_ms(),
+        );
         let choice = client_choice(state);
         let options = client_option_rows(&choice);
         let players_title = format!(
@@ -3397,7 +3460,19 @@ impl App {
                     paddock::Rect::new(body.x, ly, left_w, panel_h),
                     &players_title,
                 );
-                draw_lobby_players(grid, inner, lobby, state.paths.as_ref(), Some(own_seat));
+                draw_lobby_players(
+                    grid,
+                    inner,
+                    lobby,
+                    |seat| {
+                        if seat == own_seat {
+                            state.paths.client_path(&state.session)
+                        } else {
+                            None
+                        }
+                    },
+                    Some(own_seat),
+                );
                 ly += panel_h;
             }
             draw_client_options(
@@ -3496,7 +3571,19 @@ impl App {
                     paddock::Rect::new(body.x, y, body.w, panel_h),
                     &players_title,
                 );
-                draw_lobby_players(grid, inner, lobby, state.paths.as_ref(), Some(own_seat));
+                draw_lobby_players(
+                    grid,
+                    inner,
+                    lobby,
+                    |seat| {
+                        if seat == own_seat {
+                            state.paths.client_path(&state.session)
+                        } else {
+                            None
+                        }
+                    },
+                    Some(own_seat),
+                );
                 y += panel_h;
             }
             draw_client_options(
@@ -5721,5 +5808,24 @@ mod tests {
         assert_eq!(choices.weather(), WeatherPreset::HeavyRain);
         choices.adjust(0, 1);
         assert_eq!(choices.track_id(), TrackId::SHIPPED[1]);
+    }
+
+    #[test]
+    fn host_setup_connection_row_cycles_between_online_and_direct() {
+        use super::{HOST_SETUP_LABELS, HOST_SETUP_ROW_COUNT};
+        use crate::multiplayer::HostConnection;
+
+        assert_eq!(HOST_SETUP_ROW_COUNT, HOST_SETUP_LABELS.len());
+        assert_eq!(HOST_SETUP_LABELS[3], "Connection");
+        let mut choices = HostSetupChoices::default();
+        assert_eq!(choices.connection(), HostConnection::Online);
+        assert_eq!(choices.value_text(3), "Online (relay fallback)");
+        choices.adjust(3, 1);
+        assert_eq!(choices.connection(), HostConnection::Direct);
+        assert_eq!(choices.value_text(3), "Direct (LAN or VPN)");
+        choices.adjust(3, 1);
+        assert_eq!(choices.connection(), HostConnection::Online);
+        choices.adjust(3, -1);
+        assert_eq!(choices.connection(), HostConnection::Direct);
     }
 }

@@ -80,6 +80,18 @@ pub enum RelayChoice {
     RelayOnly,
 }
 
+impl RelayChoice {
+    /// Parses one self-hosted relay URL into a [`RelayChoice::Custom`] choice,
+    /// which keeps N0 address lookup and direct paths.
+    pub fn custom(url: &str) -> Result<Self, NetError> {
+        let parsed: RelayUrl = url
+            .trim()
+            .parse()
+            .map_err(|err| NetError::Bind(format!("invalid relay URL: {err}")))?;
+        Ok(Self::Custom(vec![parsed]))
+    }
+}
+
 /// Settings for binding a [`Transport`].
 #[derive(Debug, Clone)]
 pub struct TransportConfig {
@@ -584,6 +596,16 @@ mod tests {
             RelayChoice::Custom(urls) => assert_eq!(urls, vec![url]),
             other => panic!("expected custom relay choice, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn custom_relay_choice_parses_one_url_and_rejects_garbage() {
+        let choice = RelayChoice::custom(" https://relay.example.test ").unwrap();
+        let RelayChoice::Custom(urls) = choice else {
+            panic!("expected custom relay choice, got {choice:?}");
+        };
+        assert_eq!(urls.len(), 1);
+        assert!(RelayChoice::custom("not a url").is_err());
     }
 
     #[test]

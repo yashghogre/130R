@@ -6,8 +6,11 @@ iroh 1.7.0. The architecture decision is
 gate measurements that let game code depend on iroh, how to run the real-socket
 probes, what is still unverified, and the transport-agnostic protocol, codec,
 lobby and host/client loops added on top of the transport skeleton. Ticket 36
-added the real iroh `IrohTransport` backend and the path-info accessors; the
-screens land in ticket 37 and ticket 39 finalises this page.
+added the real iroh `IrohTransport` backend and the path-info accessors; ticket
+37 added the Multiplayer screens and shared live race flow; ticket 40 wires
+the real transport into those screens (runtime, Connection row, live path tags
+and the CLI probes below). Own-car prediction is ticket 38 and the final
+docs/scope pass is ticket 39.
 
 ## Gate result
 
@@ -255,36 +258,75 @@ sessions only see `NetTransport`, `ConnId`, `TransportEvent` and `PathInfo`.
 | `path_info(conn)` | Reads `Connection::paths()` on demand and returns the selected path as `PathInfo { is_relay, is_selected, rtt }`; `None` for unknown connections or while no path is selected yet. |
 | `close(now, conn, reason)` | Removes the slot and queues a close behind already queued control frames. The writer finishes the stream, then waits up to 3 s for the peer to read to EOF and close its side (so our connection close cannot drop an unread final `Reject`/`Bye`), then closes the connection with `reason`. If the queue is full it closes immediately. |
 
-**Runtime ownership and CLI usage (ticket 37).** `net` creates no thread and no
-tokio runtime: `bind_host`/`bind_client` spawn only tasks on the caller's
-runtime via `tokio::runtime::Handle::try_current()`. A typical CLI setup before
-entering the frame loop is:
+**Runtime ownership and CLI wiring (tickets 37 and 40).** `net` creates no
+thread and no tokio runtime: `bind_host`/`bind_client` spawn only tasks on the
+caller's runtime via `tokio::runtime::Handle::try_current()`. The CLI owns the
+runtime (ADR 0003) in `MpRuntime` (`crates/cli/src/multiplayer.rs`):
 
-```rust,ignore
-// The CLI owns `rt`; keep it alive while any session uses the transport.
-let rt = tokio::runtime::Builder::new_current_thread()
-    .enable_all()
-    .build()?;
+- `MpRuntime::new()` builds a **one-worker multi-thread** tokio runtime with
+  I/O and timers enabled (`Builder::new_multi_thread().worker_threads(1)
+  .enable_all()`; `crates/cli` enables tokio's `rt-multi-thread` and `net`
+  features). The worker thread runs the iroh driver and connection tasks while
+  the CLI frame loop keeps polling `HostSession`/`ClientSession` synchronously,
+  so a live race, lobby or dial needs no await in the render loop.
+- The runtime is created when Multiplayer opens from the main menu and dropped
+  when the app leaves Multiplayer for the main menu or quits. It stays alive
+  while a live race runs and while the app returns to the Multiplayer hub after
+  a lobby or race. `crates/cli/src/multiplayer.rs` is the only place a
+  transport is constructed.
+- `create_host_link(&runtime, HostConnection)` runs
+  `IrohTransport::bind_host(config)` and then `wait_join_info(5 s)` inside
+  `runtime.block_on`, and returns the ticket string plus `PathReporter::real()`.
+  A bind error or join-info timeout returns a plain inline message on Host
+  setup (`No relay answered within 5 s. Check your internet connection, or
+  pick Direct (LAN or VPN).`); the endpoint is dropped and closes in the driver
+  task in the background. Blocking the UI thread during those two awaits is
+  bounded by the 5 s timeout (Direct returns in milliseconds; N0 Online
+  measured about 0.5–1.0 s here).
+- `create_client_link(&runtime)` runs `IrohTransport::bind_client(config)`
+  inside `runtime.block_on` and returns `PathReporter::real()`;
+  `ClientSession::new` dials the already validated ticket through the
+  transport. Config/bind errors show inline on Join race.
+- Shutdown is bounded: every path that closes Multiplayer drops the session
+  (sending `Bye` first on leave) before calling `MpRuntime::shutdown()`, which
+  keeps the runtime alive for a 300 ms grace so queued final control frames
+  flush and the driver's `Endpoint::close()` can finish, then drops the
+  runtime (stopping the worker thread and cancelling any remaining task).
+  Ctrl-C from a lobby runs the same leave + shutdown path; a panic unwinds
+  `App`, dropping `mp` before `mp_runtime`.
+- The debug-build in-memory test transport (`130R_MP_TEST=host|client`) is
+  chosen before any runtime work, so default tests never open a socket.
 
-// Host:
-let transport = rt.block_on(IrohTransport::bind_host(TransportConfig::default()))?;
-let ticket = rt.block_on(transport.wait_join_info(Duration::from_secs(10)))?;
-let host = HostSession::new(Box::new(transport), host_config)?;
+Connection mode is picked on the Host setup screen (row `Connection`):
 
-// Client (validate the pasted ticket first so bad input gets a clear message):
-JoinInfo::parse(&pasted)?;
-let transport = rt.block_on(IrohTransport::bind_client(TransportConfig::default()))?;
-let client = ClientSession::new(Box::new(transport), ClientConfig::new(pasted.trim(), name))?;
-```
+| Setting | Effect |
+| --- | --- |
+| `Online (relay fallback)` (default) | `RelayChoice::Public`: N0 public relays plus DNS/Pkarr lookup, direct paths preferred. The ticket is long (measured 218–252 chars) and includes a home relay. |
+| `Direct (LAN or VPN)` | `RelayChoice::Direct`: relays off, no address lookup, ticket carries direct addresses only (measured 144 chars on this machine, 77–144 depending on interfaces). Direct clients paste the ticket into the same Join race field; the client endpoint stays `Public` (or custom below), which can dial both ticket kinds. |
+| `130R_MP_RELAY_URL=https://relay.example` | Both Online hosts and clients use `RelayChoice::custom(url)` (`RelayChoice::Custom(vec![url])`), keeping N0 address lookup and direct paths with a self-hosted `iroh-relay`. Direct mode ignores the variable. An invalid URL shows `130R_MP_RELAY_URL is not a valid relay URL (expected https://host).` inline. |
 
-After setup, the render loop only calls `HostSession::poll` / `ClientSession::poll` with
-the monotonic `Duration`; the driver and per-connection tasks move bytes
-asynchronously on the runtime. `Direct` is `TransportConfig { relay:
-RelayChoice::Direct, bind_addr: Some(loopback_or_lan_addr) }`; `Public` is
-`TransportConfig::default()` (N0 preset, public relay + DNS/Pkarr lookup,
-direct paths preferred); `Custom(vec![relay_url])` keeps N0 lookup with a
-self-hosted relay; `RelayOnly` keeps N0 relays with IP transports disabled
-(probe use).
+The side card explains the selected mode and both cards fit the 80×24 narrow
+layout with the footer hints. `PathReporter` is now a small concrete adapter,
+not a separate store of path state: `host_path(&HostSession, seat)` calls
+`HostSession::player_path(seat)` and `client_path(&ClientSession)` calls
+`ClientSession::host_path()`, mapping `PathInfo { is_relay, .. }` to
+`LinkPath::Relayed` when `is_relay` and `LinkPath::Direct` otherwise. Host
+lobby rows and the host's live HUD (seat with the highest client ping) use
+`player_path`; the client lobby, its link tag and HUD use `host_path`. A
+client lobby shows the path only on its own row (it knows no other client's
+path); the host's own lobby row shows `-`. Before a selected path exists, or
+with the in-memory transport and `130R_MP_TEST_PATH` unset, the tag falls back
+to the ping/pong RTT only (`8 ms`), or `DIRECT -- ms` / `RELAY -- ms` when the
+path is known before the first RTT sample. Debug builds keep
+`130R_MP_TEST_PATH=direct|relay` as the simulated override.
+
+After setup, the render loop only calls `HostSession::poll` /
+`ClientSession::poll` with the monotonic `Duration`; the driver and
+per-connection tasks move bytes asynchronously on the runtime. `Direct` is
+`TransportConfig::direct()` (`RelayChoice::Direct`, no bind address);
+`Public` is `TransportConfig::default()`; `Custom(vec![relay_url])` keeps N0
+lookup with a self-hosted relay; `RelayOnly` keeps N0 relays with IP transports
+disabled (probe use).
 
 **Queues, limits and lifecycle.** The event queue is a bounded channel
 (1024 events). When the caller stops polling, driver sends suspend and QUIC
@@ -383,6 +425,45 @@ and `iroh_transport_direct_loopback_full_flow` use loopback UDP only;
 internet. Unit tests for ticket parsing/redaction and the selected-path
 mapping stay offline.
 
+**CLI real-transport probes (ticket 40).** Three `#[ignore]` tests follow the
+same `130R_NET_PROBE=1` gate and run on demand; default CI skips them:
+
+- `crates/cli/src/multiplayer.rs`
+  `real_transport_direct_lobby_race_results_and_path_tags` (Direct UDP on this
+  machine, no internet) and
+  `real_transport_online_n0_lobby_race_results_and_path_tags` (N0 `Public`,
+  needs internet) call `MpRuntime::new()`, `create_host_link` and
+  `create_client_link`, drive host and client sessions through lobby → ready →
+  the same final-lap diagnostic race setup → final snapshots, check the
+  selected path and HUD tag, then leave and run `MpRuntime::shutdown`. Run
+  both with:
+  `env 130R_NET_PROBE=1 cargo test -p cli --bin 130r real_transport_ -- --ignored --nocapture`
+- `crates/cli/tests/terminal.rs`
+  `multiplayer_two_process_real_direct_host_and_client_reach_results` spawns
+  two real `130r` processes in 80×24 PTYs with `130R_MP_FAST_START=1`, picks
+  `Direct (LAN or VPN)` on Host setup, reads the wrapped ticket from the host
+  lobby screen, pastes it into Join race, readies, starts, finishes and checks
+  both results screens and clean exit. Run:
+  `env 130R_NET_PROBE=1 cargo test -p cli --test terminal multiplayer_two_process_real_direct -- --ignored --nocapture`
+
+#### Measured CLI real-transport runs (21 Dec 2026, debug build, aarch64 macOS)
+
+| Run (two runs each) | Ticket | Bind + ticket | Joined | Race started | Finished | Shutdown | Total | Path / tag |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| In-process Direct (CLI seam, all-interface bind) | 144 chars | 18.9–30.8 ms | 60.5–62.5 ms | 63.2–65.8 ms | 979.4–981.6 ms | 302.3–305.1 ms | 1284.2–1284.6 ms | Direct, `DIRECT 3–5 ms` |
+| In-process Online N0 (same machine) | 218 chars | 476.8–1018.5 ms | 504.0–1050.8 ms | 506.7–1054.0 ms | 1422.6–1972.3 ms | 303.0–305.4 ms | 1725.7–2277.9 ms | Direct selected, `DIRECT 5–6 ms` |
+| Two-process PTY Direct | 144 chars | host lobby 13 ms | 139–141 ms | 352–361 ms | 1417–1429 ms | — | 2126–2149 ms (to both `q` exits) | Direct, client lobby tag `DIRECT 26–27 ms` |
+
+- Timings vary with machine, load and relay; the ranges cover two runs each.
+  `Joined` is from before host Enter to the client lobby screen (the
+  two-process figure includes spawning and navigating the second `130r`).
+- The CLI binds all interfaces (`bind_addr: None`), so its Direct ticket lists
+  every local address (144 chars here) rather than the 77-char loopback-only
+  probe ticket.
+- `Shutdown` is the fixed 300 ms grace plus runtime drop, measured at about
+  305 ms; the two PTY processes exited 0 with the terminal restored, and the
+  in-process probe matched host and client final orders with no hang.
+
 **Diagnostic test hooks.** Development builds (`debug_assertions`) expose
 `HostSession::debug_race_mut() -> Option<&mut RaceSession>` so headless tests can
 use the engine's existing diagnostic helpers (`start_on_final_lap`,
@@ -406,7 +487,7 @@ no sockets):
 
 The numbers above come from the deterministic in-memory network only. The
 real-transport measurements are in the `IrohTransport` section above; the CLI
-screens and end-to-end PTY tests remain for tickets 37 and 39.
+real-transport runs are recorded below the real-socket gating section.
 
 ## Running the probes
 
@@ -568,5 +649,11 @@ for both; the ignored probes stay skipped there.
   same `HostSession` logic verified in-memory plus the real `Connected` /
   `Control` / `Closed` delivery shown by the probes.
 - Linux and Windows builds were not run here (see above).
-- CLI Multiplayer screens (ticket 37) and the two-process PTY race test
-  (ticket 39) are later work.
+- The CLI transport wiring is verified on this machine by the three probes
+  above (Direct in-process and two-process PTY, Online N0 in-process). Still
+  not run through the CLI: a relayed selected path (both local CLI runs chose
+  Direct; the relayed path itself is covered by the net probes), `Bye`
+  delivery from the CLI over a relayed path, `130R_MP_RELAY_URL` against a
+  live self-hosted `iroh-relay`, more than two real CLI processes, and
+  own-car prediction (ticket 38). Ticket 39 still owns the final docs/scope
+  pass.

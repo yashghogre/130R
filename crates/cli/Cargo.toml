@@ -26,7 +26,7 @@ crossterm = "0.29"
 engine = { path = "../engine" }
 flate2 = { version = "1", features = ["zlib-rs"] }
 net = { path = "../net" }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
 wgpu = "31"
 
 [target.'cfg(unix)'.dependencies]

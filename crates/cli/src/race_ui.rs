@@ -706,7 +706,7 @@ pub(crate) struct LiveExit {
 pub(crate) fn run_live_host(
     host: HostSession,
     epoch: Instant,
-    paths: Box<dyn PathReporter>,
+    paths: PathReporter,
     bindings: &Bindings,
     settings: &Settings,
 ) -> Result<LiveExit, String> {
@@ -731,7 +731,7 @@ pub(crate) fn run_live_host(
 pub(crate) fn run_live_client(
     client: ClientSession,
     epoch: Instant,
-    paths: Box<dyn PathReporter>,
+    paths: PathReporter,
     bindings: &Bindings,
     settings: &Settings,
 ) -> Result<LiveExit, String> {

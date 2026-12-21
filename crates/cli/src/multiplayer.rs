@@ -3,12 +3,9 @@
 //!
 //! The CLI owns the tokio runtime for multiplayer (ADR 0003). The two
 //! factory functions [`create_host_link`] and [`create_client_link`] are the
-//! only places a `NetTransport` is constructed: ticket 36's iroh/Direct
-//! backend plugs in there (bind the endpoint on the runtime handle, return
-//! its ticket and a `PathReporter` backed by the transport's selected path).
-//! Until that backend merges, non-test builds report a clear error.
-//!
-//! Debug builds with `130R_MP_TEST=host` or `130R_MP_TEST=client` use the
+//! only places a `NetTransport` is constructed: real builds bind
+//! `net::IrohTransport` endpoints on the CLI runtime ([`MpRuntime`]), and
+//! debug builds with `130R_MP_TEST=host` or `130R_MP_TEST=client` use the
 //! offline in-memory test transport in `test_net` (documented in
 //! `docs/ui.md`): the host side runs scripted in-memory clients as the same
 //! protocol peers, and the client side runs an embedded in-memory host with
@@ -16,21 +13,49 @@
 
 #[cfg(debug_assertions)]
 use std::env;
+use std::time::Duration;
 
 use net::codec::RejectReason;
-use net::{ByeReason, HostSession, NetTransport};
+use net::{
+    ByeReason, ClientSession, HostSession, IrohTransport, NetError, NetTransport, PathInfo,
+    RelayChoice, TransportConfig,
+};
 
-/// Message shown when the real transport backend is not wired in this build.
-pub(crate) const TRANSPORT_NOT_WIRED: &str =
-    "Multiplayer transport is not wired in this build yet.";
+/// How long a host waits for its join ticket (for example a home relay in
+/// Online mode) before the lobby setup shows an inline error.
+const JOIN_INFO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time given to transport tasks after the session drops so queued final
+/// control frames (`Bye`) flush and endpoints close before runtime shutdown.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(300);
+/// Environment override: a self-hosted relay URL for Online mode and clients.
+pub(crate) const RELAY_URL_ENV: &str = "130R_MP_RELAY_URL";
 
-/// Which path carries a live connection's traffic (reported by ticket 36's
-/// transport backend from the selected iroh path).
+/// Connection mode picked on the Host setup screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum HostConnection {
+    /// Internet play: N0 public relays with direct paths preferred.
+    #[default]
+    Online,
+    /// Relays and address lookup off: direct addresses only (LAN or VPN).
+    Direct,
+}
+
+impl HostConnection {
+    /// Choices in Host setup row order.
+    pub(crate) const ALL: [Self; 2] = [Self::Online, Self::Direct];
+
+    /// Value text shown on the Host setup Connection row.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Online => "Online (relay fallback)",
+            Self::Direct => "Direct (LAN or VPN)",
+        }
+    }
+}
+
+/// Which path carries a live connection's traffic, reported by the real
+/// transport from the selected iroh path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "ticket 36's iroh transport constructs these variants from the selected path"
-)]
 pub(crate) enum LinkPath {
     Direct,
     Relayed,
@@ -55,8 +80,8 @@ impl LinkPath {
 }
 
 /// Live link tag shown in the lobby and race HUD: `DIRECT 8 ms` or
-/// `RELAY 41 ms`. With no path report yet (ticket 36 not wired or the
-/// transport does not expose it) it falls back to the RTT only: `8 ms`.
+/// `RELAY 41 ms`. Before a selected path is known (or on a transport without
+/// path stats) it falls back to the RTT only: `8 ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LinkTag {
     pub path: Option<LinkPath>,
@@ -75,81 +100,220 @@ impl LinkTag {
     }
 }
 
-/// Path report hook for the lobby and live HUD. `seat` is `None` for the
-/// client's own connection and `Some(seat)` for a host's client connection.
-/// Ticket 36's transport backend implements this from the selected iroh path;
-/// the test transport returns the simulated `130R_MP_TEST_PATH` value.
-pub(crate) trait PathReporter {
-    fn path_for(&self, seat: Option<u8>) -> Option<LinkPath>;
+/// Path source for lobby rows and the live link tag.
+///
+/// Real transports report the selected iroh path through the live session
+/// (`HostSession::player_path` / `ClientSession::host_path`), which
+/// [`path_kind`] maps to a [`LinkPath`]. Debug builds with `130R_MP_TEST` can
+/// force a simulated kind through `130R_MP_TEST_PATH`; with no override the
+/// in-memory transport reports no path and tags fall back to the RTT only.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PathReporter {
+    simulated: Option<LinkPath>,
+}
+
+impl PathReporter {
+    /// Real transport: follow the live session's selected path.
+    pub(crate) fn real() -> Self {
+        Self::default()
+    }
+
+    /// Test transport with an optional simulated path kind.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn simulated(path: Option<LinkPath>) -> Self {
+        Self { simulated: path }
+    }
+
+    /// Path to the client in `seat` of a host lobby, when known.
+    pub(crate) fn host_path(&self, host: &HostSession, seat: u8) -> Option<LinkPath> {
+        self.simulated
+            .or_else(|| host.player_path(seat).map(path_kind))
+    }
+
+    /// Path from a client to its host, when known.
+    pub(crate) fn client_path(&self, client: &ClientSession) -> Option<LinkPath> {
+        self.simulated.or_else(|| client.host_path().map(path_kind))
+    }
+}
+
+/// Maps iroh's selected path snapshot to the lobby/HUD path kind.
+pub(crate) fn path_kind(info: PathInfo) -> LinkPath {
+    if info.is_relay {
+        LinkPath::Relayed
+    } else {
+        LinkPath::Direct
+    }
 }
 
 /// Host-side transport bundle returned by the creation seam.
 pub(crate) struct HostLink {
     pub transport: Box<dyn NetTransport>,
     pub ticket: String,
-    pub paths: Box<dyn PathReporter>,
+    pub paths: PathReporter,
 }
 
 /// Client-side transport bundle returned by the creation seam.
 pub(crate) struct ClientLink {
     pub transport: Box<dyn NetTransport>,
-    pub paths: Box<dyn PathReporter>,
+    pub paths: PathReporter,
 }
 
-/// The tokio runtime the CLI creates when multiplayer is opened and drops
-/// when it closes (ADR 0003). `net` itself never creates a runtime.
+/// The tokio runtime the CLI owns from opening Multiplayer until it closes
+/// (ADR 0003). `net` itself never creates a runtime or thread.
+///
+/// One worker thread runs the iroh endpoint driver tasks and their connection
+/// tasks; the CLI thread keeps polling `HostSession`/`ClientSession`
+/// synchronously. `block_on` runs bind and join-info waits on the CLI thread
+/// while that worker keeps making progress.
 pub(crate) struct MpRuntime {
     runtime: tokio::runtime::Runtime,
 }
 
 impl MpRuntime {
-    /// Creates the single-threaded runtime used by the multiplayer transport.
+    /// Creates the I/O + timer runtime used by the multiplayer transport.
     pub(crate) fn new() -> Result<Self, String> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("130r-mp")
+            .enable_all()
             .build()
             .map_err(|err| format!("could not start the multiplayer runtime: {err}"))?;
         Ok(Self { runtime })
     }
 
-    /// Runtime handle for ticket 36's iroh transport tasks.
-    #[allow(
-        dead_code,
-        reason = "ticket 36's iroh transport uses the CLI-owned runtime handle"
-    )]
-    pub(crate) fn handle(&self) -> tokio::runtime::Handle {
-        self.runtime.handle().clone()
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
+    /// Gives dropped transports a bounded grace period to flush their final
+    /// control frames and close endpoints, then shuts the runtime down.
+    /// Sessions must be dropped before this runs.
+    pub(crate) fn shutdown(self) {
+        self.runtime.block_on(async {
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        });
     }
 }
 
-/// Creates the host transport for a live lobby.
+/// Creates the host transport for a live lobby on `runtime`.
 ///
-/// **Transport seam (ticket 36):** replace the error fallback below with the
-/// iroh/Direct `IrohTransport` bound on `runtime.handle()` and return its
-/// ticket plus a [`PathReporter`] that reads the selected path. The test
-/// branch is compiled only into debug builds and needs `130R_MP_TEST=host`.
-pub(crate) fn create_host_link(runtime: &MpRuntime) -> Result<HostLink, String> {
-    let _ = runtime;
+/// Debug builds with `130R_MP_TEST=host` use the in-memory test transport;
+/// otherwise this binds a real `IrohTransport` with the setup connection mode
+/// (`130R_MP_RELAY_URL` swaps the Online relay for a self-hosted one), waits
+/// up to [`JOIN_INFO_TIMEOUT`] for its ticket, and returns the ticket string
+/// with a reporter that reads the live session's selected path.
+pub(crate) fn create_host_link(
+    runtime: &MpRuntime,
+    connection: HostConnection,
+) -> Result<HostLink, String> {
     #[cfg(debug_assertions)]
     if env::var("130R_MP_TEST").ok().as_deref() == Some("host") {
         return test_net::host_link();
     }
-    Err(TRANSPORT_NOT_WIRED.to_string())
+    let relay_url = std::env::var(RELAY_URL_ENV).ok();
+    let config = host_transport_config(connection, relay_url.as_deref())?;
+    let (transport, join) = runtime.block_on(async {
+        let transport = match IrohTransport::bind_host(config).await {
+            Ok(transport) => transport,
+            Err(err) => return Err(bind_error(&err)),
+        };
+        match transport.wait_join_info(JOIN_INFO_TIMEOUT).await {
+            Ok(join) => Ok((transport, join)),
+            Err(err) => {
+                // Dropping the handle makes the driver close the endpoint in
+                // the background; waiting here could stall the setup screen.
+                drop(transport);
+                Err(join_error(connection, &err))
+            }
+        }
+    })?;
+    Ok(HostLink {
+        transport: Box::new(transport),
+        ticket: join.to_string(),
+        paths: PathReporter::real(),
+    })
 }
 
-/// Creates the client transport for a join ticket.
+/// Creates the client transport on `runtime`. The session dials the validated
+/// ticket through this transport (`ClientSession::new`).
 ///
-/// **Transport seam (ticket 36):** dial with the iroh/Direct backend on
-/// `runtime.handle()` here. The test branch is compiled only into debug
-/// builds and needs `130R_MP_TEST=client`; its ticket must look like
-/// `inmem:1`.
+/// Debug builds with `130R_MP_TEST=client` use the in-memory test transport
+/// (tickets must look like `inmem:1`); otherwise this binds a real
+/// `IrohTransport` that can dial both Online relay tickets and Direct tickets.
 pub(crate) fn create_client_link(runtime: &MpRuntime) -> Result<ClientLink, String> {
-    let _ = runtime;
     #[cfg(debug_assertions)]
     if env::var("130R_MP_TEST").ok().as_deref() == Some("client") {
         return test_net::client_link();
     }
-    Err(TRANSPORT_NOT_WIRED.to_string())
+    let relay_url = std::env::var(RELAY_URL_ENV).ok();
+    let config = client_transport_config(relay_url.as_deref())?;
+    let transport = runtime
+        .block_on(IrohTransport::bind_client(config))
+        .map_err(|err| bind_error(&err))?;
+    Ok(ClientLink {
+        transport: Box::new(transport),
+        paths: PathReporter::real(),
+    })
+}
+
+/// Host endpoint config from the setup Connection row and the optional custom
+/// relay URL. Direct ignores the relay URL because relays are off.
+fn host_transport_config(
+    connection: HostConnection,
+    relay_url: Option<&str>,
+) -> Result<TransportConfig, String> {
+    let relay = match connection {
+        HostConnection::Direct => RelayChoice::Direct,
+        HostConnection::Online => match non_empty(relay_url) {
+            Some(url) => RelayChoice::custom(url).map_err(|_| invalid_relay_url())?,
+            None => RelayChoice::Public,
+        },
+    };
+    Ok(TransportConfig {
+        relay,
+        bind_addr: None,
+    })
+}
+
+/// Client endpoint config: N0 public defaults, or the custom relay URL so a
+/// hosted game behind a self-hosted relay can be joined with the same env.
+fn client_transport_config(relay_url: Option<&str>) -> Result<TransportConfig, String> {
+    let relay = match non_empty(relay_url) {
+        Some(url) => RelayChoice::custom(url).map_err(|_| invalid_relay_url())?,
+        None => RelayChoice::Public,
+    };
+    Ok(TransportConfig {
+        relay,
+        bind_addr: None,
+    })
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn invalid_relay_url() -> String {
+    format!("{RELAY_URL_ENV} is not a valid relay URL (expected https://host).")
+}
+
+fn bind_error(err: &NetError) -> String {
+    format!("Could not open the multiplayer connection: {err}. Check your network and try again.")
+}
+
+fn join_error(connection: HostConnection, err: &NetError) -> String {
+    match (err, connection) {
+        (NetError::Timeout, HostConnection::Online) => format!(
+            "No relay answered within {} s. Check your internet connection, or pick Direct (LAN or VPN).",
+            JOIN_INFO_TIMEOUT.as_secs()
+        ),
+        (NetError::Timeout, HostConnection::Direct) => {
+            "The direct endpoint did not become ready. Check your network and try again."
+                .to_string()
+        }
+        _ => {
+            format!("Could not prepare the lobby ticket: {err}. Check your network and try again.")
+        }
+    }
 }
 
 /// Validates and trims a pasted ticket or Direct address for the join screen.
@@ -265,16 +429,6 @@ mod test_net {
             Some("direct") => Some(LinkPath::Direct),
             Some("relay") => Some(LinkPath::Relayed),
             _ => None,
-        }
-    }
-
-    struct TestPaths {
-        path: Option<LinkPath>,
-    }
-
-    impl PathReporter for TestPaths {
-        fn path_for(&self, _seat: Option<u8>) -> Option<LinkPath> {
-            self.path
         }
     }
 
@@ -394,7 +548,7 @@ mod test_net {
         Ok(HostLink {
             transport: Box::new(transport),
             ticket,
-            paths: Box::new(TestPaths { path: test_path() }),
+            paths: PathReporter::simulated(test_path()),
         })
     }
 
@@ -590,7 +744,384 @@ mod test_net {
         let transport = TestClientTransport::new()?;
         Ok(ClientLink {
             transport: Box::new(transport),
-            paths: Box::new(TestPaths { path: test_path() }),
+            paths: PathReporter::simulated(test_path()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use engine::car::{Compound, WeatherPreset};
+    use engine::input::{ActionState, Preset, SteeringCalibration};
+    use engine::log::TrackId;
+    use engine::race::{RaceDistance, RaceSnapshot};
+    use net::{
+        ByeReason, ClientConfig, ClientPhase, ClientSession, HostConfig, HostPhase, HostSession,
+        LobbyConfig, PathInfo, RelayChoice,
+    };
+
+    use super::{
+        ClientLink, HostConnection, HostLink, LinkPath, LinkTag, MpRuntime, RELAY_URL_ENV,
+        client_transport_config, create_client_link, create_host_link, host_transport_config,
+        path_kind,
+    };
+    use crate::session_ui::load_track;
+
+    fn path_info(is_relay: bool, rtt_ms: u64) -> PathInfo {
+        PathInfo {
+            is_relay,
+            is_selected: true,
+            rtt: Duration::from_millis(rtt_ms),
+        }
+    }
+
+    #[test]
+    fn path_kind_maps_selected_iroh_path_to_direct_or_relayed() {
+        assert_eq!(path_kind(path_info(false, 3)), LinkPath::Direct);
+        assert_eq!(path_kind(path_info(true, 190)), LinkPath::Relayed);
+        assert_eq!(LinkPath::Direct.label(), "Direct");
+        assert_eq!(LinkPath::Relayed.label(), "Relayed");
+    }
+
+    #[test]
+    fn link_tag_shows_path_with_rtt_and_falls_back_to_rtt_only() {
+        let direct = LinkTag {
+            path: Some(LinkPath::Direct),
+            rtt_ms: Some(8),
+        };
+        assert_eq!(direct.text().as_deref(), Some("DIRECT 8 ms"));
+        let relayed = LinkTag {
+            path: Some(LinkPath::Relayed),
+            rtt_ms: Some(41),
+        };
+        assert_eq!(relayed.text().as_deref(), Some("RELAY 41 ms"));
+        let waiting = LinkTag {
+            path: Some(LinkPath::Direct),
+            rtt_ms: None,
+        };
+        assert_eq!(waiting.text().as_deref(), Some("DIRECT -- ms"));
+        let rtt_only = LinkTag {
+            path: None,
+            rtt_ms: Some(12),
+        };
+        assert_eq!(rtt_only.text().as_deref(), Some("12 ms"));
+        let nothing = LinkTag {
+            path: None,
+            rtt_ms: None,
+        };
+        assert_eq!(nothing.text(), None);
+    }
+
+    #[test]
+    fn connection_choices_select_public_direct_and_custom_relay_configs() {
+        let online = host_transport_config(HostConnection::Online, None).unwrap();
+        assert_eq!(online.relay, RelayChoice::Public);
+        assert_eq!(online.bind_addr, None);
+
+        let direct =
+            host_transport_config(HostConnection::Direct, Some("https://relay.example.test"))
+                .unwrap();
+        assert_eq!(direct.relay, RelayChoice::Direct);
+
+        let custom =
+            host_transport_config(HostConnection::Online, Some(" https://relay.example.test "))
+                .unwrap();
+        assert_eq!(
+            custom.relay,
+            RelayChoice::custom("https://relay.example.test").unwrap()
+        );
+        let blank = host_transport_config(HostConnection::Online, Some("   ")).unwrap();
+        assert_eq!(blank.relay, RelayChoice::Public);
+
+        let host_error =
+            host_transport_config(HostConnection::Online, Some("not a relay")).unwrap_err();
+        assert!(host_error.contains(RELAY_URL_ENV), "message: {host_error}");
+
+        let client_public = client_transport_config(None).unwrap();
+        assert_eq!(client_public.relay, RelayChoice::Public);
+        let client_custom = client_transport_config(Some("https://relay.example.test")).unwrap();
+        assert!(matches!(
+            client_custom.relay,
+            RelayChoice::Custom(ref urls) if urls.len() == 1
+        ));
+        let client_error = client_transport_config(Some("not a relay")).unwrap_err();
+        assert!(
+            client_error.contains(RELAY_URL_ENV),
+            "message: {client_error}"
+        );
+    }
+
+    fn throttle() -> ActionState {
+        ActionState::default().with(ActionState::THROTTLE, true)
+    }
+
+    /// Debug-only engine diagnostic setup for the real-transport probes: final
+    /// lap, lights skipped, both human cars 20 m and 28 m before the line at
+    /// 30 m/s so the race finishes in about a second.
+    #[cfg(debug_assertions)]
+    fn fast_start(host: &mut HostSession) -> Result<(), String> {
+        let race = host
+            .debug_race_mut()
+            .ok_or("the live race is missing after Start")?;
+        race.start_on_final_lap();
+        race.skip_start_sequence();
+        let line = race.track().length_m() - 20.0;
+        race.place_human(0, line, 0.0, 0.0, 30.0, 4);
+        race.place_human(1, line - 8.0, 0.0, 0.0, 30.0, 4);
+        Ok(())
+    }
+
+    fn monza() -> Result<engine::track::TrackGeometry, String> {
+        load_track(TrackId::Monza)
+    }
+
+    /// Timings and final state from one real-transport host + client run.
+    #[derive(Debug)]
+    struct RealFlow {
+        ticket_len: usize,
+        bind: Duration,
+        joined: Duration,
+        started: Duration,
+        finished: Duration,
+        total: Duration,
+        shutdown: Duration,
+        host_path: Option<LinkPath>,
+        client_path: Option<LinkPath>,
+        tag: Option<String>,
+        host_snapshot: Option<RaceSnapshot>,
+        client_snapshot: Option<RaceSnapshot>,
+    }
+
+    /// Drives one real iroh host and one real iroh client through the same
+    /// `create_host_link`/`create_client_link` seam the CLI uses: lobby, ready,
+    /// fast-started final-lap race and final snapshots, then leave + shutdown.
+    fn run_real_flow(connection: HostConnection, timeout: Duration) -> Result<RealFlow, String> {
+        let started = Instant::now();
+        let runtime = MpRuntime::new()?;
+        let HostLink {
+            transport: host_transport,
+            ticket,
+            paths: host_paths,
+        } = create_host_link(&runtime, connection)?;
+        let ticket_len = ticket.len();
+        if !ticket.starts_with("endpoint") {
+            return Err("a real host ticket starts with `endpoint`".to_string());
+        }
+        let bind = started.elapsed();
+
+        let track = monza()?;
+        let setup = LobbyConfig {
+            circuit: TrackId::Monza,
+            distance: RaceDistance::Short,
+            weather: WeatherPreset::Dry,
+        };
+        let mut host_config = HostConfig::new(track, setup, "Host", 130);
+        host_config.preset = Preset::Beginner;
+        host_config.calibration = SteeringCalibration::X;
+        host_config.compound = Compound::Medium;
+        host_config.start_lead_ticks = net::host::MIN_START_LEAD_TICKS;
+        let mut host =
+            HostSession::new(host_transport, host_config).map_err(|err| err.to_string())?;
+
+        let ClientLink {
+            transport: client_transport,
+            paths: client_paths,
+        } = create_client_link(&runtime)?;
+        let mut client_config = ClientConfig::new(ticket, "Guest");
+        client_config.team = 4;
+        client_config.preset = Preset::Beginner;
+        client_config.calibration = SteeringCalibration::X;
+        client_config.compound = Compound::Medium;
+        let mut client =
+            ClientSession::new(client_transport, client_config).map_err(|err| err.to_string())?;
+
+        let clock = Instant::now();
+        let mut ready_sent = false;
+        let mut race_started = false;
+        let mut joined = None;
+        let mut start_at = None;
+        let mut finish_at = None;
+        let mut host_path = None;
+        let mut client_path = None;
+        let mut failure = None;
+        loop {
+            let now = clock.elapsed();
+            let host_racing = host.phase() == HostPhase::Racing;
+            let _ = host.poll(now, || {
+                if host_racing {
+                    throttle()
+                } else {
+                    ActionState::default()
+                }
+            });
+            let client_racing = client.phase() == ClientPhase::Racing;
+            let _ = client.poll(now, || {
+                if client_racing {
+                    throttle()
+                } else {
+                    ActionState::default()
+                }
+            });
+            if joined.is_none() && client.phase() == ClientPhase::Lobby {
+                joined = Some(started.elapsed());
+            }
+            host_path = host_path.or_else(|| host_paths.host_path(&host, 1));
+            client_path = client_path.or_else(|| client_paths.client_path(&client));
+            if !ready_sent && client.phase() == ClientPhase::Lobby && client.lobby().is_some() {
+                client.set_ready(now, true).map_err(|err| err.to_string())?;
+                ready_sent = true;
+            }
+            if !race_started && host.can_start() {
+                host.start_race(now).map_err(|err| err.to_string())?;
+                #[cfg(debug_assertions)]
+                fast_start(&mut host)?;
+                race_started = true;
+                start_at = Some(started.elapsed());
+            }
+            if host.final_snapshot().is_some() && client.result().is_some() {
+                finish_at = Some(started.elapsed());
+                break;
+            }
+            if now > timeout {
+                failure = Some(format!(
+                    "timed out after {timeout:?}: host phase {:?}, client phase {:?}, ready sent {ready_sent}, started {race_started}",
+                    host.phase(),
+                    client.phase()
+                ));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let host_snapshot = host.final_snapshot().cloned();
+        let client_snapshot = client.result().cloned();
+        let tag = LinkTag {
+            path: client_path,
+            rtt_ms: client.rtt_ms(),
+        }
+        .text();
+        let leave_now = clock.elapsed();
+        host.leave(leave_now);
+        client.leave(leave_now, ByeReason::Leaving);
+        drop(client);
+        drop(host);
+        let shutdown_started = Instant::now();
+        runtime.shutdown();
+        let shutdown = shutdown_started.elapsed();
+        if let Some(message) = failure {
+            return Err(message);
+        }
+        Ok(RealFlow {
+            ticket_len,
+            bind,
+            joined: joined.ok_or("client never reached the lobby")?,
+            started: start_at.ok_or("host never started the race")?,
+            finished: finish_at.ok_or("race never finished on both ends")?,
+            total: started.elapsed(),
+            shutdown,
+            host_path,
+            client_path,
+            tag,
+            host_snapshot,
+            client_snapshot,
+        })
+    }
+
+    /// Real-transport Direct flow on this machine (UDP loopback/all
+    /// interfaces, relays disabled). Ignored and env-gated like the net probes:
+    /// run with `130R_NET_PROBE=1`.
+    #[test]
+    #[ignore = "opens real UDP sockets; run with 130R_NET_PROBE=1"]
+    fn real_transport_direct_lobby_race_results_and_path_tags() {
+        if std::env::var("130R_NET_PROBE").ok().as_deref() != Some("1") {
+            return;
+        }
+        if !cfg!(debug_assertions) {
+            eprintln!("real transport CLI probe needs a debug build for the fast-start hook");
+            return;
+        }
+        let flow = run_real_flow(HostConnection::Direct, Duration::from_secs(20))
+            .expect("real Direct transport flow finishes");
+        let host_final = flow.host_snapshot.expect("host final snapshot");
+        let client_final = flow.client_snapshot.expect("client final snapshot");
+        assert_eq!(
+            host_final.order, client_final.order,
+            "host and client agree on the order"
+        );
+        assert_eq!(host_final.cars.len(), 2);
+        assert_eq!(client_final.cars.len(), 2);
+        assert_eq!(
+            flow.host_path,
+            Some(LinkPath::Direct),
+            "host sees a direct path"
+        );
+        assert_eq!(
+            flow.client_path,
+            Some(LinkPath::Direct),
+            "client sees a direct path"
+        );
+        let tag = flow.tag.expect("client link tag text");
+        assert!(tag.starts_with("DIRECT "), "client HUD tag: {tag}");
+        eprintln!(
+            "real transport Direct: ticket {} chars, bind+ticket {:.1} ms, join {:.1} ms, start {:.1} ms, finish {:.1} ms, shutdown {:.1} ms, total {:.1} ms, tag {tag}",
+            flow.ticket_len,
+            flow.bind.as_secs_f64() * 1000.0,
+            flow.joined.as_secs_f64() * 1000.0,
+            flow.started.as_secs_f64() * 1000.0,
+            flow.finished.as_secs_f64() * 1000.0,
+            flow.shutdown.as_secs_f64() * 1000.0,
+            flow.total.as_secs_f64() * 1000.0,
+        );
+    }
+
+    /// Real-transport Online (N0 public relay + direct preferred) flow. Needs
+    /// internet access to the N0 relays; ignored and env-gated like the net
+    /// probes: run with `130R_NET_PROBE=1`.
+    #[test]
+    #[ignore = "opens real UDP sockets and contacts N0 relays; run with 130R_NET_PROBE=1"]
+    fn real_transport_online_n0_lobby_race_results_and_path_tags() {
+        if std::env::var("130R_NET_PROBE").ok().as_deref() != Some("1") {
+            return;
+        }
+        if !cfg!(debug_assertions) {
+            eprintln!("real transport CLI probe needs a debug build for the fast-start hook");
+            return;
+        }
+        let flow = run_real_flow(HostConnection::Online, Duration::from_secs(30))
+            .expect("real Online transport flow finishes");
+        let host_final = flow.host_snapshot.expect("host final snapshot");
+        let client_final = flow.client_snapshot.expect("client final snapshot");
+        assert_eq!(
+            host_final.order, client_final.order,
+            "host and client agree on the order"
+        );
+        assert_eq!(host_final.cars.len(), 2);
+        assert_eq!(client_final.cars.len(), 2);
+        assert!(
+            flow.host_path.is_some() && flow.client_path.is_some(),
+            "both ends report the selected path once connected"
+        );
+        assert_eq!(
+            flow.host_path, flow.client_path,
+            "both ends select the same path kind"
+        );
+        let tag = flow.tag.expect("client link tag text");
+        assert!(
+            tag.starts_with("DIRECT ") || tag.starts_with("RELAY "),
+            "client HUD tag: {tag}"
+        );
+        eprintln!(
+            "real transport Online: ticket {} chars, bind+ticket {:.1} ms, join {:.1} ms, start {:.1} ms, finish {:.1} ms, shutdown {:.1} ms, total {:.1} ms, path {:?}, tag {tag}",
+            flow.ticket_len,
+            flow.bind.as_secs_f64() * 1000.0,
+            flow.joined.as_secs_f64() * 1000.0,
+            flow.started.as_secs_f64() * 1000.0,
+            flow.finished.as_secs_f64() * 1000.0,
+            flow.shutdown.as_secs_f64() * 1000.0,
+            flow.total.as_secs_f64() * 1000.0,
+            flow.client_path,
+        );
     }
 }

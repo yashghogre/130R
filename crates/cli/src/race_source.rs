@@ -51,12 +51,12 @@ struct LocalRace {
 
 struct HostRace {
     host: HostSession,
-    paths: Box<dyn PathReporter>,
+    paths: PathReporter,
 }
 
 struct ClientRace {
     client: ClientSession,
-    paths: Box<dyn PathReporter>,
+    paths: PathReporter,
     disconnect: Option<LiveDisconnect>,
 }
 
@@ -88,7 +88,7 @@ impl RaceSource {
     }
 
     /// Host source: pumps the authoritative `HostSession` once per frame.
-    pub(crate) fn host(host: HostSession, paths: Box<dyn PathReporter>) -> Self {
+    pub(crate) fn host(host: HostSession, paths: PathReporter) -> Self {
         Self {
             backend: Backend::Host(Box::new(HostRace { host, paths })),
         }
@@ -96,7 +96,7 @@ impl RaceSource {
 
     /// Client source: samples local inputs into the `ClientSession` and reads
     /// its snapshot buffer on the render clock.
-    pub(crate) fn client(client: ClientSession, paths: Box<dyn PathReporter>) -> Self {
+    pub(crate) fn client(client: ClientSession, paths: PathReporter) -> Self {
         Self {
             backend: Backend::Client(Box::new(ClientRace {
                 client,
@@ -246,14 +246,14 @@ impl RaceSource {
                     .max_by_key(|&(ms, _)| ms);
                 slowest.and_then(|(ms, seat)| {
                     LinkTag {
-                        path: host.paths.path_for(Some(seat)),
+                        path: host.paths.host_path(&host.host, seat),
                         rtt_ms: Some(u32::from(ms)),
                     }
                     .text()
                 })
             }
             Backend::Client(client) => LinkTag {
-                path: client.paths.path_for(None),
+                path: client.paths.client_path(&client.client),
                 rtt_ms: client.client.rtt_ms(),
             }
             .text(),
@@ -278,16 +278,6 @@ mod tests {
     use super::{LiveDisconnect, RaceSource};
     use crate::multiplayer::{LinkPath, PathReporter};
     use crate::session_ui::load_track;
-
-    struct TestPaths {
-        path: Option<LinkPath>,
-    }
-
-    impl PathReporter for TestPaths {
-        fn path_for(&self, _seat: Option<u8>) -> Option<LinkPath> {
-            self.path
-        }
-    }
 
     fn monza() -> engine::track::TrackGeometry {
         load_track(TrackId::Monza).expect("Monza pack loads")
@@ -415,12 +405,7 @@ mod tests {
     #[test]
     fn host_source_pumps_the_host_and_samples_host_input_at_the_fixed_rate() {
         let (host, mut client, mut now) = joined_pair(true);
-        let mut source = RaceSource::host(
-            host,
-            Box::new(TestPaths {
-                path: Some(LinkPath::Direct),
-            }),
-        );
+        let mut source = RaceSource::host(host, PathReporter::simulated(Some(LinkPath::Direct)));
         assert!(source.is_live());
         let frame = Duration::from_millis(16);
         let mut host_calls = 0usize;
@@ -462,12 +447,8 @@ mod tests {
     #[test]
     fn client_source_interpolates_snapshots_and_samples_inputs_while_host_pumps() {
         let (mut host, client, mut now) = joined_pair(true);
-        let mut source = RaceSource::client(
-            client,
-            Box::new(TestPaths {
-                path: Some(LinkPath::Relayed),
-            }),
-        );
+        let mut source =
+            RaceSource::client(client, PathReporter::simulated(Some(LinkPath::Relayed)));
         assert!(source.is_live());
         let frame = Duration::from_millis(16);
         let mut calls = 0usize;
@@ -518,7 +499,7 @@ mod tests {
         }
         assert_eq!(client.phase(), ClientPhase::Racing);
         assert!(client.latest_snapshot().is_some());
-        let mut source = RaceSource::client(client, Box::new(TestPaths { path: None }));
+        let mut source = RaceSource::client(client, PathReporter::simulated(None));
         // Stop polling the host: no snapshot arrives for over 3 s.
         let mut samples = 0usize;
         for _ in 0..80 {
@@ -544,8 +525,8 @@ mod tests {
     #[test]
     fn client_leaving_mid_race_marks_its_seat_dnf_and_the_host_continues() {
         let (host, client, mut now) = joined_pair(true);
-        let mut host_source = RaceSource::host(host, Box::new(TestPaths { path: None }));
-        let mut client_source = RaceSource::client(client, Box::new(TestPaths { path: None }));
+        let mut host_source = RaceSource::host(host, PathReporter::simulated(None));
+        let mut client_source = RaceSource::client(client, PathReporter::simulated(None));
         let frame = Duration::from_millis(16);
         for _ in 0..10 {
             now += frame;
