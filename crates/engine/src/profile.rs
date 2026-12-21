@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::career::{Career, CareerError};
-use crate::input::Bindings;
+use crate::input::{Bindings, SteeringCalibration};
 use crate::records::Records;
 use crate::teams::valid_team;
 
@@ -47,6 +47,8 @@ pub struct Settings {
     pub bindings: Bindings,
     /// Which keys drive throttle, brake and steering in every session.
     pub driving_keys: DrivingKeys,
+    /// Normal or Calm steering response for solo sessions.
+    pub steering_response: SteeringResponse,
     pub camera: Camera,
     pub display_override: DisplayOverride,
     pub resolution_tier: ResolutionTier,
@@ -63,6 +65,7 @@ impl Default for Settings {
         Self {
             bindings: Bindings::default(),
             driving_keys: DrivingKeys::default(),
+            steering_response: SteeringResponse::default(),
             camera: Camera::default(),
             display_override: DisplayOverride::default(),
             resolution_tier: ResolutionTier::default(),
@@ -96,6 +99,42 @@ impl DrivingKeys {
         match self {
             DrivingKeys::Wasd => DrivingKeys::Arrows,
             DrivingKeys::Arrows => DrivingKeys::Wasd,
+        }
+    }
+}
+
+/// Player-facing steering response: Normal uses calibration X, Calm uses the
+/// slower, lower-lock calibration Y. Calm is the default for new profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteeringResponse {
+    Normal,
+    #[default]
+    Calm,
+}
+
+impl SteeringResponse {
+    pub const ALL: [SteeringResponse; 2] = [SteeringResponse::Normal, SteeringResponse::Calm];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SteeringResponse::Normal => "Normal",
+            SteeringResponse::Calm => "Calm",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            SteeringResponse::Normal => SteeringResponse::Calm,
+            SteeringResponse::Calm => SteeringResponse::Normal,
+        }
+    }
+
+    /// Steering calibration used by solo sessions for this response.
+    pub fn calibration(self) -> SteeringCalibration {
+        match self {
+            SteeringResponse::Normal => SteeringCalibration::X,
+            SteeringResponse::Calm => SteeringCalibration::Y,
         }
     }
 }

@@ -3417,8 +3417,8 @@ fn display_override_changes_in_settings_take_effect_on_return_to_the_menu() {
     });
     let probe_count = count_occurrences(&session.raw, b"\x1b_Ga=q,i=31");
 
-    // Enter Settings and open the Display row (fifth row, after Rename, Key
-    // bindings, Driving keys and Camera).
+    // Enter Settings and open the Display row (sixth row, after Rename, Key
+    // bindings, Driving keys, Steering and Camera).
     for _ in 0..MENU_SETTINGS {
         session.send(b"\x1b[B");
     }
@@ -3428,7 +3428,7 @@ fn display_override_changes_in_settings_take_effect_on_return_to_the_menu() {
     // The hero stops while Settings is open: the image is deleted and no
     // showroom frame arrives.
     let settings_opened = session.raw.len();
-    for _ in 0..4 {
+    for _ in 0..5 {
         session.send(b"\x1b[B");
     }
     session.wait_for_screen(&["> Display: Auto"]);
@@ -3465,7 +3465,7 @@ fn display_override_changes_in_settings_take_effect_on_return_to_the_menu() {
     session.wait_for_screen(&["> Settings"]);
     session.send(b"\r");
     session.wait_for_screen(&["130R - Settings", "Display: Textmode", "Back"]);
-    for _ in 0..4 {
+    for _ in 0..5 {
         session.send(b"\x1b[B");
     }
     session.wait_for_screen(&["> Display: Textmode"]);

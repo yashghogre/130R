@@ -236,7 +236,7 @@ impl HostSetupChoices {
         }
     }
 }
-const SETTINGS_ITEMS: usize = 9;
+const SETTINGS_ITEMS: usize = 10;
 /// Tabs on the Career calendar/standings screen between rounds.
 const CAREER_HUB_TABS: usize = 3;
 /// Standings tabs on the Career season end screen.
@@ -1739,6 +1739,17 @@ impl App {
                             ));
                         }
                         3 => {
+                            profile.settings.steering_response =
+                                profile.settings.steering_response.next();
+                            profile
+                                .save_to_dir(&self.dir)
+                                .map_err(|err| err.to_string())?;
+                            *message = Some(format!(
+                                "Steering set to {}.",
+                                profile.settings.steering_response.label()
+                            ));
+                        }
+                        4 => {
                             profile.settings.camera = profile.settings.camera.next();
                             profile
                                 .save_to_dir(&self.dir)
@@ -1748,7 +1759,7 @@ impl App {
                                 profile.settings.camera.label()
                             ));
                         }
-                        4 => {
+                        5 => {
                             profile.settings.display_override =
                                 profile.settings.display_override.next();
                             profile
@@ -1759,7 +1770,7 @@ impl App {
                                 profile.settings.display_override.label()
                             ));
                         }
-                        5 => {
+                        6 => {
                             profile.settings.resolution_tier =
                                 profile.settings.resolution_tier.next();
                             profile
@@ -1770,7 +1781,7 @@ impl App {
                                 profile.settings.resolution_tier.label()
                             ));
                         }
-                        6 => {
+                        7 => {
                             profile.settings.sound_on = !profile.settings.sound_on;
                             profile
                                 .save_to_dir(&self.dir)
@@ -1784,7 +1795,7 @@ impl App {
                                 }
                             ));
                         }
-                        7 => {
+                        8 => {
                             let volume = profile.settings.volume.min(MAX_VOLUME);
                             profile.settings.volume = if key.code == KeyCode::Left {
                                 volume.saturating_sub(VOLUME_STEP)
@@ -1796,7 +1807,7 @@ impl App {
                                 .map_err(|err| err.to_string())?;
                             *message = Some(format!("Volume set to {}%.", profile.settings.volume));
                         }
-                        8 if key.code == KeyCode::Enter => {
+                        9 if key.code == KeyCode::Enter => {
                             self.screen = Screen::MainMenu {
                                 selected: MENU_SETTINGS,
                                 message: None,
@@ -2195,11 +2206,9 @@ impl App {
                 .current_weather()
                 .ok_or("the round weather has not been revealed")?;
             let track_id = career.current_track().ok_or("there is no next round")?;
-            (
-                career.current_round(),
-                track_id,
-                career.race_config(weather),
-            )
+            let mut config = career.race_config(weather);
+            config.calibration = settings.steering_response.calibration();
+            (career.current_round(), track_id, config)
         };
         let Some(profile) = self.profile.as_mut() else {
             return Err("the Player profile is missing".to_string());
@@ -2290,8 +2299,9 @@ impl App {
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(race_ui::DEFAULT_RACE_SEED);
-        let config = choices.race_config(seed);
         let settings = self.profile().settings.clone();
+        let mut config = choices.race_config(seed);
+        config.calibration = settings.steering_response.calibration();
         let player_name = self.profile().name.clone();
         let outcome = race_ui::run(
             choices.track_id(),
@@ -2318,8 +2328,9 @@ impl App {
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(race_ui::DEFAULT_RACE_SEED);
-        let config = choices.race_config(seed);
         let settings = self.profile().settings.clone();
+        let mut config = choices.race_config(seed);
+        config.calibration = settings.steering_response.calibration();
         let player_name = self.profile().name.clone();
         let outcome = race_ui::run_grand_prix(
             choices.track_id(),
@@ -5129,6 +5140,7 @@ impl App {
             "Rename".to_string(),
             "Key bindings".to_string(),
             format!("Driving keys: {}", profile.settings.driving_keys.label()),
+            format!("Steering: {}", profile.settings.steering_response.label()),
             format!("Camera: {}", profile.settings.camera.label()),
             format!("Display: {}", profile.settings.display_override.label()),
             format!("Resolution: {}", profile.settings.resolution_tier.label()),
@@ -5433,11 +5445,12 @@ fn settings_description(selected: usize) -> &'static str {
         0 => "Change your driver name.",
         1 => "Rebind keys for every layout.",
         2 => "Drive with WASD or the arrow keys.",
-        3 => "Choose the 3D view camera.",
-        4 => "Pick 3D view, Textmode or Auto.",
-        5 => "Choose the 3D view image size.",
-        6 => "Turn sound on or off.",
-        7 => "Set the audio volume.",
+        3 => "Choose Normal or Calm steering response.",
+        4 => "Choose the 3D view camera.",
+        5 => "Pick 3D view, Textmode or Auto.",
+        6 => "Choose the 3D view image size.",
+        7 => "Turn sound on or off.",
+        8 => "Set the audio volume.",
         _ => "Return to the Paddock main menu.",
     }
 }
@@ -5488,6 +5501,21 @@ fn settings_card(profile: &Profile, selected: usize, audio_available: bool) -> S
         ),
         3 => SideCard::new(
             format!(
+                "STEERING · {}",
+                profile.settings.steering_response.label().to_uppercase()
+            ),
+            vec![
+                TextLine::new(
+                    "Normal uses steering calibration X. Calm uses Y: slower turn-in and slightly less maximum lock.",
+                ),
+                TextLine::new(
+                    "Applies to Time Trial, Quick Race, Grand Prix and Career. Multiplayer players pick X or Y in the join lobby.",
+                ),
+                TextLine::new("Enter or Left/Right switches Steering; the choice saves at once."),
+            ],
+        ),
+        4 => SideCard::new(
+            format!(
                 "CAMERA · {}",
                 profile.settings.camera.label().to_uppercase()
             ),
@@ -5496,7 +5524,7 @@ fn settings_card(profile: &Profile, selected: usize, audio_available: bool) -> S
                 TextLine::new("Enter or Left/Right cycles Chase camera, T-cam and Cockpit camera."),
             ],
         ),
-        4 => SideCard::new(
+        5 => SideCard::new(
             format!(
                 "DISPLAY · {}",
                 profile.settings.display_override.label().to_uppercase()
@@ -5510,14 +5538,14 @@ fn settings_card(profile: &Profile, selected: usize, audio_available: bool) -> S
                 ),
             ],
         ),
-        5 => SideCard::new(
+        6 => SideCard::new(
             format!("RESOLUTION · {}", profile.settings.resolution_tier.label()),
             vec![
                 TextLine::new("Image size for 3D view frames."),
                 TextLine::new("Textmode scales to the terminal size."),
             ],
         ),
-        6 => {
+        7 => {
             let mut lines = vec![TextLine::new(if profile.settings.sound_on {
                 "Sound is On."
             } else {
@@ -5533,7 +5561,7 @@ fn settings_card(profile: &Profile, selected: usize, audio_available: bool) -> S
             ));
             SideCard::new("SOUND", lines)
         }
-        7 => SideCard::new(
+        8 => SideCard::new(
             format!("VOLUME · {}%", profile.settings.volume),
             vec![
                 TextLine::new("Left/Right lowers or raises Volume in 10% steps (0-100%)."),
