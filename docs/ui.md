@@ -209,17 +209,27 @@ nothing to Records, Ghosts or Career.
 
 - **Host setup** reuses the Paddock selection shell for Circuit (five shipped
   circuits), Race distance (Short 3 laps, Standard 5 laps, Full official lap
-  count) and Weather preset (Dry, Light rain, Heavy rain). The host car uses
-  the Player profile name and team with the Beginner scheme, steering
-  calibration X and Medium starting Compound; each client picks its own car in
-  the lobby. Enter opens the lobby, Esc returns to the hub. A transport error
-  shows inline in red.
+  count), Weather preset (Dry, Light rain, Heavy rain) and Connection:
+  `Online (relay fallback)` (default: N0 public relays plus direct paths when
+  available) or `Direct (LAN or VPN)` (relays and address lookup off, direct
+  addresses only). Left/Right cycles the row; the side card explains the
+  selected mode. The four rows, description and both connection cards fit
+  80×24 with the footer hints. The host car uses the Player profile name and
+  team with the Beginner scheme, steering calibration X and Medium starting
+  Compound; each client picks its own car in the lobby. Enter binds the real
+  transport and, on Direct or once the ticket is ready, opens the lobby with
+  the real ticket; Online waits up to 5 s for a home relay before giving up.
+  Esc returns to the hub. Bind or ticket errors show inline in red, for example
+  `No relay answered within 5 s. Check your internet connection, or pick
+  Direct (LAN or VPN).` Setting `130R_MP_RELAY_URL` (for example
+  `https://relay.example`) swaps the N0 relay for a self-hosted one on Online
+  hosts and clients; an invalid URL shows an inline error.
 - **Host lobby** (`130R - Multiplayer - Host lobby`) shows the ticket (wrapped
   across lines, never truncated), the picked Circuit, Race distance and
   Weather preset, and a `PLAYERS n/8` table with seat, team colour swatch,
   driver name, team, ready flag (`Yes`/`No`), ping (`N ms`) and Direct/Relayed
-  path when the transport reports one. The host row shows the host's own
-  details. Up/Down moves the red bar over client rows, `K` (or Backspace)
+  path from the client's selected transport path (the host row shows `-`).
+  The host row shows the host's own details. Up/Down moves the red bar over client rows, `K` (or Backspace)
   removes the selected waiting client (`Removed <name>.`), Enter starts the
   race when the net rule holds (at least two players connected and every client
   ready), and Esc leaves the lobby and sends `Bye`. A status line reads `All
@@ -238,13 +248,16 @@ nothing to Records, Ghosts or Career.
   empty ticket (`Paste the host's ticket first.`), spaces (`A ticket cannot
   contain spaces.`), an over-long ticket (`That ticket is too long.`) and a
   malformed ticket or address (`That is not a valid ticket or Direct
-  address.`). Esc goes back to the hub. In a non-test build without the real
-  transport wired yet, the join screen shows the seam error inline.
+  address.`). Esc goes back to the hub. Enter accepts an Online relay ticket or
+  a Direct ticket in the same field, validates it and binds the client
+  transport; a bind/config error shows inline in red.
 - **Client lobby** (`130R - Multiplayer - Join lobby`) shows `JOINING` with the
   ticket while dialling and the handshake runs. Once welcomed it shows the host
   config (host name, Circuit, Race distance with laps, Weather preset), the
-  ticket, the player list (own seat highlighted in red), the own link tag
-  (`DIRECT 8 ms` / `RELAY 41 ms`, or RTT only before the path is known) and
+  ticket, the player list (own seat highlighted in red, its own row showing
+  the Direct/Relayed path), the own link tag (`DIRECT 8 ms` / `RELAY 41 ms`
+  from the selected transport path and ping/pong RTT, or RTT only before the
+  path is known) and
   five selectable rows: Team (10 fictional teams), Scheme (Beginner/Advanced),
   Steering calibration (X/Y), Starting compound (Soft/Medium/Hard, dry
   presets) and Ready (`No`/`Yes`). Up/Down moves the red bar, Left/Right
@@ -270,7 +283,11 @@ nothing to Records, Ghosts or Career.
   right-aligned on the HUD title row in Textmode and the 3D view's top rows.
   There is no AI difficulty line in the title. Textmode maps and the 3D view
   draw the N live cars; the camera, player car and HUD follow the viewer's
-  seat. The host's tag shows the highest client ping, the client's its own.
+  seat. The host's tag shows the highest client ping and that client's
+  selected path; the client's tag shows its own selected path and ping/pong
+  RTT. `DIRECT`/`RELAY` comes from the live session's selected path
+  (`HostSession::player_path` / `ClientSession::host_path`); before a path is
+  selected, or on the in-memory test transport, only `N ms` is shown.
 - Live races have no pause. Esc (or the Pause action) opens `Leave race? Y/N`
   without freezing ticks or input sampling: the host keeps pumping the network
   and stepping the race, the client keeps sampling inputs and reading
@@ -296,8 +313,9 @@ nothing to Records, Ghosts or Career.
   colour or the xterm-256 fallback. Wide layouts (108 columns and 22 rows) put
   the players and own options on the left and a `LOBBY` / `LIVE LOBBY` card
   with setup, ticket, link tag and help on the right. 80×24 layouts are single
-  column and are covered by 80×24 PTY tests (host setup, host lobby with 2–3
-  players, join screen and client lobby). The worst-case row budget fits the
+  column and are covered by 80×24 PTY tests (host setup with both connection
+  cards, host lobby with 2–3 players, join screen and client lobby). The
+  worst-case row budget fits the
   22-row body exactly: the host lobby needs 1 title + 1 setup + 4 wrapped
   ticket lines (252 characters at 78 columns) + 11 player panel rows (8
   players) + 1 status = 18 rows, and the client lobby needs 1 + 1 + 4 + 11 + 5
@@ -312,23 +330,40 @@ nothing to Records, Ghosts or Career.
   deleted before any Multiplayer screen opens, and a fresh hero starts when
   the main menu is shown again.
 
-### Transport seam and test hooks
+### Transport seam, runtime and test hooks
 
 `crates/cli/src/multiplayer.rs` is the only place a transport is constructed:
-`create_host_link(&MpRuntime)` and `create_client_link(&MpRuntime)` return a
-`HostLink` (`Box<dyn NetTransport>`, ticket, `PathReporter`) or `ClientLink`
-(`Box<dyn NetTransport>`, `PathReporter`). The CLI creates the tokio runtime
-(`MpRuntime`) when Multiplayer opens and drops it when it closes (ADR 0003).
-**Wiring step for the real transport:** ticket 36's iroh/Direct
-`IrohTransport` replaces the `TRANSPORT_NOT_WIRED` fallback in those two
-functions, bound on `runtime.handle()`, with the ticket string it produces and
-a `PathReporter` that reads the selected path from the transport for the
-client (`seat = None`) or a host client seat (`Some(seat)`). Until then,
-non-test builds show `Multiplayer transport is not wired in this build yet.`
-inline on the setup/join screen.
+`create_host_link(&MpRuntime, HostConnection)` returns a `HostLink`
+(`Box<dyn NetTransport>`, real ticket, `PathReporter`) and
+`create_client_link(&MpRuntime)` a `ClientLink` (`Box<dyn NetTransport>`,
+`PathReporter`). Both bind ticket 36's `IrohTransport` on the CLI-owned
+runtime for the chosen connection mode (`Online` → `RelayChoice::Public`,
+`Direct` → `RelayChoice::Direct`; `130R_MP_RELAY_URL` switches Online and
+clients to `RelayChoice::Custom`). Host setup shows the accepted ticket or an
+inline bind/timeout error; Join race shows an inline bind/config error.
+
+`MpRuntime` (ADR 0003) is a one-worker multi-thread tokio runtime with I/O and
+timers enabled (`new_multi_thread().worker_threads(1).enable_all()`). Its
+worker thread drives the iroh endpoint and connection tasks while the CLI
+frame loop keeps polling `HostSession`/`ClientSession` synchronously. The
+runtime is created when Multiplayer opens and shut down when the app returns
+to the main menu or quits; it stays alive through lobbies and live races.
+Sessions are dropped before `MpRuntime::shutdown()`, which waits a bounded
+300 ms grace so final `Bye` frames flush and endpoints close, then drops the
+runtime and its worker thread. Ctrl-C from a lobby, leaving a lobby/race and
+panic unwinding use the same drop order.
+
+`PathReporter` is a copyable adapter (real or `simulated`). For the real
+transport `host_path(&HostSession, seat)` calls `HostSession::player_path`
+and `client_path(&ClientSession)` calls `ClientSession::host_path`, mapping
+`PathInfo.is_relay` to `LinkPath::Relayed` or `LinkPath::Direct`. Lobby rows,
+the client lobby tag and the race HUD all read the live session; no second
+path query exists. Host lobby rows and the host HUD show a client's path from
+`player_path`; the client lobby and HUD show its own `host_path()`.
 
 Debug builds (`debug_assertions`) plug in the offline deterministic in-memory
-transport (`net::InMemoryNetwork`, no sockets) when `130R_MP_TEST` is set:
+transport (`net::InMemoryNetwork`, no sockets) when `130R_MP_TEST` is set,
+before any runtime or socket work:
 
 | Variable | Purpose |
 | --- | --- |
@@ -336,7 +371,7 @@ transport (`net::InMemoryNetwork`, no sockets) when `130R_MP_TEST` is set:
 | `130R_MP_TEST_BOTS=<1..7>` | Number of scripted clients (default 1). They join, ready up automatically and hold throttle in the race. |
 | `130R_MP_TEST=client` | Client side uses an in-memory client endpoint and an embedded scripted host; tickets must look like `inmem:<id>` (`inmem:1`). |
 | `130R_MP_TEST_HOST=ok\|full\|racing\|host-leaves\|race-host-leaves` | Embedded host scenario: normal lobby and auto-start ~700 ms after every client is ready; lobby prefilled to 8 players; race already in progress; host closes the lobby after ~0.9 s; host closes the race 350 ms after starting. |
-| `130R_MP_TEST_PATH=direct\|relay` | Simulates the `PathReporter` path kind for lobby rows and the HUD tag; unset reports RTT only. |
+| `130R_MP_TEST_PATH=direct\|relay` | Simulates the `PathReporter` path kind for lobby rows and the HUD tag in the in-memory test transport; unset reports RTT only. |
 | `130R_MP_FAST_START=1` | Debug hook: starts the host live race on its final lap with lights skipped, every human car 20 m before the line at 30 m/s, and the shortest Start lead (64 ms) so PTY tests finish in about a second. |
 | `130R_VIEW3D_FAIL_AFTER_FRAMES=<n>` | Debug hook: the 3D view returns a renderer/presenter-style error after `n` presented frames so a PTY test can check the live mid-race fallback to Textmode. |
 
@@ -355,6 +390,15 @@ M5, macOS aarch64), no sockets:
 | 3D live host race (fake Kitty, 30×120) | 1.8 s to results; HUD link tag `DIRECT 0 ms`; frames at the normal 960×540 tier |
 | 3D mid-race fallback to Textmode | 1.8 s; after 4 frames the Textmode loop continues the same race to results |
 | Showroom hero stop/restore around Multiplayer | 0.6 s; delete-all sent before the hub text and hero frames restart on return |
+
+Real-transport CLI probes (same machine, debug build, UDP loopback / N0
+relays; commands and full timings in [multiplayer.md](multiplayer.md)):
+
+| Check | Result |
+| --- | --- |
+| `multiplayer::tests::real_transport_direct_lobby_race_results_and_path_tags` | 1.28 s; Direct ticket 144 chars, bind+ticket 18.9–30.8 ms, join ~61 ms, race finished at ~0.98 s, tag `DIRECT 3–5 ms` |
+| `multiplayer::tests::real_transport_online_n0_lobby_race_results_and_path_tags` | 1.7–2.3 s; N0 Public ticket 218 chars, bind+ticket 0.48–1.02 s, path selected Direct, tag `DIRECT 5–6 ms` (contacts N0 relays) |
+| `multiplayer_two_process_real_direct_host_and_client_reach_results` | ~2.8 s wall for two real `130r` PTYs; host lobby 13 ms, client joined 139–141 ms, race started 352–361 ms, finished 1417–1429 ms, client lobby tag `DIRECT 26–27 ms`, both exit 0 with terminal restored (ranges over two runs) |
 
 ## Results and classification screens
 
