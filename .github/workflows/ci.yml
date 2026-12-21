@@ -31,8 +31,12 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: nextest@0.9.154
-      - name: Test
-        run: cargo nextest run --workspace --no-fail-fast
+      - name: Test (excluding release-only full-race tests)
+        shell: bash
+        run: |
+          set -euo pipefail
+          full_race="$(tr -d '\n' < scripts/full-race-tests.regex)"
+          cargo nextest run --workspace --no-fail-fast -E "not test(/${full_race}/)"
       - name: Doc tests
         run: cargo test --workspace --doc
       - name: Build
