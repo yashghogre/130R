@@ -15,10 +15,13 @@
 use std::env;
 use std::time::Duration;
 
+use engine::car::Compound;
+use engine::input::{Preset, SteeringCalibration};
+use engine::track::TrackGeometry;
 use net::codec::RejectReason;
 use net::{
-    ByeReason, ClientSession, HostSession, IrohTransport, NetError, NetTransport, PathInfo,
-    RelayChoice, TransportConfig,
+    ByeReason, ClientSession, HostConfig, HostInputDelay, HostSession, IrohTransport, LobbyConfig,
+    NetError, NetTransport, PathInfo, RelayChoice, TransportConfig,
 };
 
 /// How long a host waits for its join ticket (for example a home relay in
@@ -29,6 +32,31 @@ const JOIN_INFO_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(300);
 /// Environment override: a self-hosted relay URL for Online mode and clients.
 pub(crate) const RELAY_URL_ENV: &str = "130R_MP_RELAY_URL";
+/// Debug-build test hook: forces Online hosts and clients to
+/// `RelayChoice::RelayOnly` so the relayed-path test uses the N0 public relay
+/// with IP transports disabled. Release builds ignore it.
+#[cfg(debug_assertions)]
+const RELAY_ONLY_ENV: &str = "130R_MP_RELAY_ONLY";
+
+fn relay_only_hook_enabled() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        env::var(RELAY_ONLY_ENV).ok().as_deref() == Some("1")
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// Applies the debug relay-only hook to a public-relay config. Direct and
+/// custom-relay configs are left unchanged.
+fn relay_only_probe_config(mut config: TransportConfig, force: bool) -> TransportConfig {
+    if force && matches!(config.relay, RelayChoice::Public) {
+        config.relay = RelayChoice::RelayOnly;
+    }
+    config
+}
 
 /// Connection mode picked on the Host setup screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,6 +79,28 @@ impl HostConnection {
             Self::Direct => "Direct (LAN or VPN)",
         }
     }
+}
+
+/// Builds the host session config used by the app's live lobby: the host
+/// drives with the Player profile name and team, Beginner scheme, steering
+/// calibration X and Medium starting Compound. `host_input_delay` is `Auto`
+/// so the host's own input takes the same lead as the connected clients'
+/// (measured from lobby RTT) instead of giving the host a head start. The
+/// `net` library default stays `Off`.
+pub(crate) fn app_host_config(
+    track: TrackGeometry,
+    setup: LobbyConfig,
+    name: String,
+    team: u8,
+    seed: u64,
+) -> HostConfig {
+    let mut config = HostConfig::new(track, setup, name, seed);
+    config.team = team;
+    config.preset = Preset::Beginner;
+    config.calibration = SteeringCalibration::X;
+    config.compound = Compound::Medium;
+    config.host_input_delay = HostInputDelay::Auto;
+    config
 }
 
 /// Which path carries a live connection's traffic, reported by the real
@@ -212,6 +262,8 @@ pub(crate) fn create_host_link(
     }
     let relay_url = std::env::var(RELAY_URL_ENV).ok();
     let config = host_transport_config(connection, relay_url.as_deref())?;
+    let force_relay_only = connection == HostConnection::Online && relay_only_hook_enabled();
+    let config = relay_only_probe_config(config, force_relay_only);
     let (transport, join) = runtime.block_on(async {
         let transport = match IrohTransport::bind_host(config).await {
             Ok(transport) => transport,
@@ -247,6 +299,7 @@ pub(crate) fn create_client_link(runtime: &MpRuntime) -> Result<ClientLink, Stri
     }
     let relay_url = std::env::var(RELAY_URL_ENV).ok();
     let config = client_transport_config(relay_url.as_deref())?;
+    let config = relay_only_probe_config(config, relay_only_hook_enabled());
     let transport = runtime
         .block_on(IrohTransport::bind_client(config))
         .map_err(|err| bind_error(&err))?;
@@ -758,14 +811,14 @@ mod tests {
     use engine::log::TrackId;
     use engine::race::{RaceDistance, RaceSnapshot};
     use net::{
-        ByeReason, ClientConfig, ClientPhase, ClientSession, HostConfig, HostPhase, HostSession,
-        LobbyConfig, PathInfo, RelayChoice,
+        ByeReason, ClientConfig, ClientPhase, ClientSession, HostConfig, HostInputDelay, HostPhase,
+        HostSession, LobbyConfig, PathInfo, RelayChoice,
     };
 
     use super::{
         ClientLink, HostConnection, HostLink, LinkPath, LinkTag, MpRuntime, RELAY_URL_ENV,
-        client_transport_config, create_client_link, create_host_link, host_transport_config,
-        path_kind,
+        app_host_config, client_transport_config, create_client_link, create_host_link,
+        host_transport_config, path_kind, relay_only_probe_config,
     };
     use crate::session_ui::load_track;
 
@@ -812,6 +865,24 @@ mod tests {
             rtt_ms: None,
         };
         assert_eq!(nothing.text(), None);
+    }
+
+    #[test]
+    fn app_host_config_uses_profile_car_defaults_and_auto_host_delay() {
+        let setup = LobbyConfig {
+            circuit: TrackId::Monza,
+            distance: RaceDistance::Short,
+            weather: WeatherPreset::Dry,
+        };
+        let config = app_host_config(monza().unwrap(), setup, "Host".to_string(), 6, 130);
+        assert_eq!(config.name, "Host");
+        assert_eq!(config.team, 6);
+        assert_eq!(config.preset, Preset::Beginner);
+        assert_eq!(config.calibration, SteeringCalibration::X);
+        assert_eq!(config.compound, Compound::Medium);
+        assert_eq!(config.setup, setup);
+        assert_eq!(config.seed, 130);
+        assert_eq!(config.host_input_delay, HostInputDelay::Auto);
     }
 
     #[test]
@@ -871,6 +942,33 @@ mod tests {
         race.place_human(0, line, 0.0, 0.0, 30.0, 4);
         race.place_human(1, line - 8.0, 0.0, 0.0, 30.0, 4);
         Ok(())
+    }
+
+    #[test]
+    fn relay_only_probe_hook_switches_only_public_relay_configs() {
+        let public = host_transport_config(HostConnection::Online, None).unwrap();
+        let forced = relay_only_probe_config(public, true);
+        assert_eq!(forced.relay, RelayChoice::RelayOnly);
+
+        let public = host_transport_config(HostConnection::Online, None).unwrap();
+        assert_eq!(
+            relay_only_probe_config(public, false).relay,
+            RelayChoice::Public
+        );
+
+        let direct = host_transport_config(HostConnection::Direct, None).unwrap();
+        assert_eq!(
+            relay_only_probe_config(direct, true).relay,
+            RelayChoice::Direct
+        );
+
+        let custom =
+            host_transport_config(HostConnection::Online, Some("https://relay.example.test"))
+                .unwrap();
+        assert!(matches!(
+            relay_only_probe_config(custom, true).relay,
+            RelayChoice::Custom(_)
+        ));
     }
 
     fn monza() -> Result<engine::track::TrackGeometry, String> {
