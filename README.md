@@ -1,3 +1,5 @@
+![130R — Terminal Formula Racing](docs/logo.png)
+
 # 130R — Terminal Formula Racing
 
 130R is a formula racing game that runs inside your terminal. It streams a real GPU-rendered 3D view into Ghostty 1.4+ or kitty, or falls back to a crisp Unicode Textmode in other terminals, and it simulates the car at a fixed 500 Hz: slip-based tyres, an 8-speed gearbox, Active Aero, Overtake Mode, Boost, energy management and a full set of 2026-style driver controls.
