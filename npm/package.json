@@ -1,0 +1,31 @@
+{
+  "name": "130r",
+  "version": "0.1.0",
+  "description": "130R — Terminal Formula Racing",
+  "license": "MIT OR Apache-2.0",
+  "bin": {
+    "130r": "130r"
+  },
+  "files": [
+    "130r",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "ODbL-1.0.txt"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yashghogre/130r.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/yashghogre/130r#readme",
+  "bugs": {
+    "url": "https://github.com/yashghogre/130r/issues"
+  }
+}

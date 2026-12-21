@@ -16,6 +16,23 @@ More screenshots: [the full 54-image 3D view gallery](docs/screenshots/3d-view/)
 
 130R v0.1.0 ships an official prebuilt binary for **macOS on Apple Silicon** only. Linux and Windows are not officially supported in v1, though CI builds and tests the code on all three systems.
 
+### Install with npm
+
+If you have Node.js and npm, run 130R without installing it:
+
+```sh
+npx 130r
+```
+
+Or install it globally so `130r` is on your `PATH`:
+
+```sh
+npm install -g 130r
+130r
+```
+
+The npm package is named `130r`. It carries the same macOS Apple Silicon binary as the release archive, with the circuit data embedded, so it needs no separate download. You do not need an npm account to run it. In v0.1.0 the npm package supports macOS on Apple Silicon only; npm refuses it on other systems with `EBADPLATFORM`. Use Ghostty 1.4+ or kitty for the 3D view.
+
 ### One-line installer (macOS, Apple Silicon)
 
 ```sh
@@ -77,11 +94,14 @@ The binary is `target/release/130r`. `cargo build --workspace --release` also bu
 130r doctor      # reports what your terminal supports and how to get the 3D view
 ```
 
+With `npx`, run `npx 130r --version` and `npx 130r doctor`.
+
 ### Requirements
 
 | Item | What you need |
 | --- | --- |
 | System | macOS on Apple Silicon (M-series) for the prebuilt binary; a Metal-capable GPU for the 3D view. Checked on macOS 27.2.1 on an Apple M5. |
+| npm install | Node.js and npm (for `npx 130r` or `npm install -g 130r`). The npm package carries the macOS Apple Silicon binary only in v0.1.0; other systems get `EBADPLATFORM`. |
 | 3D view | Ghostty 1.4.0 or newer, or kitty, on the same machine. At least 60×16 cells; 130×42 cells shows the image and HUD comfortably. |
 | Held keys | Ghostty 1.4+ or kitty report key releases, so several keys can be held at once (for example throttle while steering). Other terminals fall back to auto-repeat with a 250 ms timeout. |
 | Textmode | Any truecolour (24-bit) terminal. Terminals without truecolour, such as Terminal.app, get the readable 256-colour Textmode. 80×24 or larger is recommended; the two-column Paddock layout starts at 108×22. |
@@ -264,7 +284,7 @@ Start `130r` directly inside that terminal window, not through a terminal multip
 
 - [Controls](docs/controls.md), [Sound](docs/sound.md), [3D view](docs/3d-view.md), [Multiplayer](docs/multiplayer.md), [Paddock UI](docs/ui.md)
 - [Quick Race and AI drivers](docs/race.md), [Grand Prix and Qualifying](docs/grand-prix.md), [Career](docs/career.md), [Time Trial, Ghosts and records](docs/time-trial.md), [Compounds, Tyre wear and Weather](docs/tyres-weather.md), [Pit stops and Aero damage](docs/pit-damage.md)
-- [Track data and provenance](data/tracks/README.md), [architecture decisions](docs/adr/), [glossary](GLOSSARY.md), [style guide](STYLEGUIDE.md)
+- [Track data and provenance](data/tracks/README.md), [architecture decisions](docs/adr/), [glossary](GLOSSARY.md), [style guide](STYLEGUIDE.md), [releasing](docs/releasing.md)
 
 ## Licences and attributions
 
@@ -276,7 +296,7 @@ The code in this repository is licensed under **MIT OR Apache-2.0**, at your opt
 
 The circuit centrelines in `data/tracks/` and `data/tracks/drafts/` come from **OpenStreetMap** via the Overpass API.
 
-**© OpenStreetMap contributors** — licensed under the Open Database License (ODbL) 1.0: <https://www.opendatacommons.org/licenses/odbl/1-0/>.
+**© OpenStreetMap contributors** — licensed under the Open Database License (ODbL) 1.0: <https://www.opendatacommons.org/licenses/odbl/1-0/>. The full ODbL 1.0 text is in [npm/ODbL-1.0.txt](npm/ODbL-1.0.txt) and is included in the npm package.
 
 The track data folder is a derivative database of OpenStreetMap data and is kept separate from the game code. Any copy or redistribution of those files must keep the attribution and the ODbL terms; see [data/tracks/README.md](data/tracks/README.md) for the per-circuit sources (OSM relation or way IDs and snapshot timestamps) and what is sourced versus estimated.
 
