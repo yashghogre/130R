@@ -14,7 +14,6 @@ This repository builds **130R**, a terminal formula racing game. Its Rust worksp
 
 - Format: `type: imperative summary`, where type is one of `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `chore`. Keep the subject under 72 characters, lowercase after the colon, no trailing period.
 - Add a body when the change needs a why or a short list of what changed; wrap it at 72 characters.
-- Never mention tickets, ticket numbers, or the word "ticket" in commit or merge messages. Ticket tracking lives in the ticket files.
 - Examples: `feat: add Monza Textmode driving session`, `fix: stop reverse gear engaging on throttle`, `docs: add commit message conventions`.
 
 ## Working rules

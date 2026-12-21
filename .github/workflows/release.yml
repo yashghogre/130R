@@ -1,11 +1,12 @@
 name: Release
 
 # Tag a release commit `v<version>` (for example v0.1.0, matching the
-# workspace version in Cargo.toml). CI also runs on the tag push; only tag a
-# commit whose CI run is green. This workflow builds the macOS arm64 binary,
-# packages it with its checksum, publishes the GitHub Release and publishes the
-# npm package with trusted publishing (OIDC; first publish is manual, see
-# docs/releasing.md).
+# workspace version in Cargo.toml). Fast CI runs on the tag push; only tag a
+# commit whose CI run is green. This workflow first runs the release-only
+# full-race tests (failing if they exceed 10 minutes), then builds the macOS
+# arm64 binary, packages it with its checksum, publishes the GitHub Release and
+# publishes the npm package with trusted publishing (OIDC; first publish is
+# manual, see docs/releasing.md).
 on:
   push:
     tags:
@@ -42,6 +43,17 @@ jobs:
             exit 1
           fi
           echo "Release tag $tag matches workspace version $version."
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.154
+      - name: Run full-race tests
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          full_race="$(tr -d '\n' < scripts/full-race-tests.regex)"
+          cargo nextest run --workspace --no-fail-fast -E "test(/${full_race}/)"
       - name: Build release binary
         shell: bash
         run: |

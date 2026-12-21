@@ -17,11 +17,14 @@ and npm. The repository slug used by the scripts, README and npm package is
 
 `.github/workflows/release.yml` runs on every `v*` tag:
 
-1. Builds the macOS arm64 binary `130r` from source on `macos-latest`.
-2. Packages `130r`, `README.md`, `LICENSE-MIT` and `LICENSE-APACHE`, and
+1. Runs the seven full-race engine tests listed in
+   `scripts/full-race-tests.regex`, which ordinary PR CI skips. This step fails
+   if it takes longer than 10 minutes.
+2. Builds the macOS arm64 binary `130r` from source on `macos-latest`.
+3. Packages `130r`, `README.md`, `LICENSE-MIT` and `LICENSE-APACHE`, and
    uploads `130r-aarch64-apple-darwin.tar.gz` with its `.sha256` to the GitHub
    Release.
-3. Stages the npm package with the binary, `README.md`, both code licences and
+4. Stages the npm package with the binary, `README.md`, both code licences and
    `ODbL-1.0.txt`, then publishes it to npm with trusted publishing (OIDC). It
    skips the publish when `130r@<version>` already exists on npm.
 

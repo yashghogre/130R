@@ -14,7 +14,7 @@ More screenshots: [the full 54-image 3D view gallery](docs/screenshots/3d-view/)
 
 ## Install
 
-130R v0.1.0 ships an official prebuilt binary for **macOS on Apple Silicon** only. Linux and Windows are not officially supported in v1, though CI builds and tests the code on all three systems.
+130R v0.1.0 ships an official prebuilt binary for **macOS on Apple Silicon** only. Linux and Windows are not officially supported in v1, and CI tests the game on macOS only.
 
 ### Install with npm
 

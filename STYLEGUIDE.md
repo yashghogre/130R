@@ -221,7 +221,7 @@ These rules cover what the Google digest does not: deterministic simulation, uni
 
 ## Tooling and enforcement
 
-- Before every commit run: `cargo fmt --all -- --check`, `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets`, `cargo nextest run --workspace` (or `cargo test --workspace`) and `cargo test --workspace --doc`. CI runs these on macOS, Linux and Windows.
+- Before every commit run: `cargo fmt --all -- --check`, `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets`, `cargo nextest run --workspace` (or `cargo test --workspace`) and `cargo test --workspace --doc`. CI runs these on macOS.
 - CI also runs `typos`, `cargo shear --deny-warnings`, `cargo deny check` (advisories, licences, bans and sources) and `committed` on new non-merge commits.
 - Workspace lints enforce `unsafe_code = "deny"`, `unwrap_used`, `dbg_macro`, `todo`, `unimplemented`, `allow_attributes_without_reason` and `undocumented_unsafe_blocks`. `engine`, `track-import` and `track-author` use `#![forbid(unsafe_code)]`; only the two reviewed `cli` modules that call `libc` may allow `unsafe_code` with a reason. `crates/engine/clippy.toml` bans wall-clock types (`Instant`, `SystemTime`), `HashMap`/`HashSet`, `f32` and thread spawning, which turns the determinism rules below into compiler-checked lints.
 - Fix a clippy lint instead of silencing it. Any `#[allow(...)]` needs `reason = "..."`. `.unwrap()` is for tests only: unit tests are covered by `allow-unwrap-in-tests`, and integration tests declare a file-level `#![allow(clippy::unwrap_used, reason = "...")]`.
@@ -265,7 +265,7 @@ These rules cover what the Google digest does not: deterministic simulation, uni
 
 - Test at the two agreed seams: the headless session boundary (public library API, scripted canonical inputs, seeds, snapshots and events) and the terminal boundary (the real `130r` binary in a PTY with a screen model). Do not assert private helpers.
 - While developing and in parallel worktrees, run focused tests (`cargo nextest run -p <crate>` or `-E` filters). Serialize full workspace runs one at a time with `./scripts/test-full.sh`; rerun a failed PTY test alone before calling it a real failure.
-- Keep full-race golden tests to a small representative set: a one-off parity matrix belongs in the evidence, not the default suite.
+- Keep full-race golden tests to a small representative set: a one-off parity matrix belongs in the evidence, not the default suite. PR CI skips the seven release-only full-race tests listed in `scripts/full-race-tests.regex`; the release workflow runs them with a 10-minute timeout.
 - Name tests after the behaviour they protect, for example `overtake_mode_unlocks_at_one_second`.
 - Tests never touch the real user config directory or the network: use temporary directories and cached fixtures. Simulation tests use fixed seeds.
 - No bare `sleep` for synchronisation in PTY tests; wait for expected screen text or output with a timeout.

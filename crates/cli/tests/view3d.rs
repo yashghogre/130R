@@ -318,6 +318,13 @@ impl PtyTerminal {
     }
 
     fn send(&mut self, bytes: &[u8]) {
+        // Kitty terminals encode Escape as CSI 27 u; a bare ESC can merge with
+        // a delayed terminal reply and be parsed as a different key sequence.
+        let bytes = if matches!(self.kind, TerminalKind::FakeKitty { .. }) && bytes == b"\x1b" {
+            b"\x1b[27u".as_slice()
+        } else {
+            bytes
+        };
         self.writer.write_all(bytes).expect("write to the pty");
         self.writer.flush().expect("flush the pty");
     }
@@ -3578,6 +3585,7 @@ fn three_d_view_live_multiplayer_host_race_tag_and_results() {
     env.push(("130R_MP_TEST", "host"));
     env.push(("130R_MP_TEST_BOTS", "1"));
     env.push(("130R_MP_FAST_START", "1"));
+    env.push(("130R_MP_FAST_START_LEAD_M", "120"));
     env.push(("130R_MP_TEST_PATH", "direct"));
     env.push(("130R_RACE_SEED", "130"));
     let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
@@ -3601,7 +3609,7 @@ fn three_d_view_live_multiplayer_host_race_tag_and_results() {
     );
     session.hold_keys_until(
         b"w",
-        Duration::from_secs(12),
+        Duration::from_secs(15),
         &[
             "Multiplayer · Results · Monza",
             "Press Enter to return to the main menu.",
@@ -3647,6 +3655,7 @@ fn three_d_view_live_mid_race_failure_continues_the_same_race_in_textmode() {
     env.push(("130R_MP_TEST", "host"));
     env.push(("130R_MP_TEST_BOTS", "1"));
     env.push(("130R_MP_FAST_START", "1"));
+    env.push(("130R_MP_FAST_START_LEAD_M", "300"));
     env.push(("130R_MP_TEST_PATH", "direct"));
     env.push(("130R_RACE_SEED", "130"));
     env.push(("130R_VIEW3D_FAIL_AFTER_FRAMES", "4"));

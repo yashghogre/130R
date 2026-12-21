@@ -500,6 +500,7 @@ pub(crate) fn bye_reason_text(reason: ByeReason) -> &'static str {
 /// `130R_MP_FAST_START=1` starts the authoritative live race on its final lap
 /// with the lights skipped and every human car 20 m before the line at
 /// 30 m/s, so a two-to-eight player live race finishes in about a second.
+/// `130R_MP_FAST_START_LEAD_M` overrides the 20 m lead (for slow CI setups).
 /// Compiled out of release builds; production play never calls it.
 pub(crate) fn apply_live_fast_start(host: &mut HostSession) {
     #[cfg(debug_assertions)]
@@ -510,7 +511,12 @@ pub(crate) fn apply_live_fast_start(host: &mut HostSession) {
         };
         race.start_on_final_lap();
         race.skip_start_sequence();
-        let line = race.track().length_m() - 20.0;
+        let lead_m = env::var("130R_MP_FAST_START_LEAD_M")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(20.0);
+        let line = race.track().length_m() - lead_m;
         for seat in 0..seats {
             race.place_human(seat as u8, line - 8.0 * seat as f64, 0.0, 0.0, 30.0, 4);
         }
