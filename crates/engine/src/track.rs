@@ -1827,14 +1827,23 @@ impl TrackPack {
             path: path.to_path_buf(),
             source,
         })?;
-        let pack: TrackPack =
-            serde_json::from_slice(&bytes).map_err(|err| TrackError::Invalid {
-                path: path.to_path_buf(),
-                message: err.to_string(),
-            })?;
+        Self::parse_json(path, &bytes)
+    }
+
+    /// Parses and validates a track pack from `json`, reporting errors against
+    /// `label` (for example `"embedded monza.json"`).
+    pub fn from_json(label: &str, json: &str) -> Result<Self, TrackError> {
+        Self::parse_json(Path::new(label), json.as_bytes())
+    }
+
+    fn parse_json(label: &Path, bytes: &[u8]) -> Result<Self, TrackError> {
+        let pack: TrackPack = serde_json::from_slice(bytes).map_err(|err| TrackError::Invalid {
+            path: label.to_path_buf(),
+            message: err.to_string(),
+        })?;
         if let Err(problems) = pack.validate() {
             return Err(TrackError::Invalid {
-                path: path.to_path_buf(),
+                path: label.to_path_buf(),
                 message: problems.join("; "),
             });
         }

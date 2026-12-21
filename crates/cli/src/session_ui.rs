@@ -70,44 +70,47 @@ pub(crate) enum PauseState {
     ConfirmQuit,
 }
 
-/// Finds a shipped track pack: `130R_TRACK_PATH` when set, then common
-/// working-directory and executable-relative locations in the source tree.
-fn track_path(track_id: TrackId) -> Result<PathBuf, String> {
-    if let Some(path) = env::var_os("130R_TRACK_PATH") {
-        return Ok(PathBuf::from(path));
+/// JSON of a shipped track pack, compiled into the binary so releases need no
+/// data files on disk.
+fn embedded_track_json(track_id: TrackId) -> Result<&'static str, String> {
+    match track_id {
+        TrackId::Monza => Ok(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/tracks/monza.json"
+        ))),
+        TrackId::Buddh => Ok(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/tracks/buddh.json"
+        ))),
+        TrackId::Cota => Ok(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/tracks/cota.json"
+        ))),
+        TrackId::Suzuka => Ok(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/tracks/suzuka.json"
+        ))),
+        TrackId::Monaco => Ok(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/tracks/monaco.json"
+        ))),
+        TrackId::TestTrack => Err(format!(
+            "no embedded track pack for `{}`; set 130R_TRACK_PATH to load a pack file",
+            track_id.label()
+        )),
     }
-    let relative = format!("data/tracks/{}.json", track_id.label());
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join(&relative));
-        candidates.push(cwd.join("..").join("..").join(&relative));
-    }
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join("..").join("..").join(&relative));
-        candidates.push(dir.join(&relative));
-    }
-    candidates.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(&relative),
-    );
-    for candidate in &candidates {
-        if candidate.is_file() {
-            return Ok(candidate.clone());
-        }
-    }
-    Err(format!(
-        "could not find {relative}; run from the repository or set 130R_TRACK_PATH"
-    ))
 }
 
-/// Loads and validates the production pack for `track_id`.
+/// Loads and validates the production pack for `track_id`: the file named by
+/// `130R_TRACK_PATH` when set, otherwise the JSON embedded in the binary.
 pub fn load_track(track_id: TrackId) -> Result<TrackGeometry, String> {
-    let path = track_path(track_id)?;
-    let pack = TrackPack::load(&path).map_err(|err| err.to_string())?;
+    let pack = if let Some(path) = env::var_os("130R_TRACK_PATH") {
+        TrackPack::load(Path::new(&path)).map_err(|err| err.to_string())?
+    } else {
+        let json = embedded_track_json(track_id)?;
+        let label = format!("embedded {}.json", track_id.label());
+        TrackPack::from_json(&label, json).map_err(|err| err.to_string())?
+    };
     Ok(TrackGeometry::new(pack))
 }
 
@@ -2858,6 +2861,38 @@ mod tests {
         PenaltyKind, PenaltyNotice, RaceConfig, RacePhase, RaceSession, RaceSnapshot,
     };
     use engine::session::{PitPhase, Session, SessionConfig};
+
+    #[test]
+    fn every_shipped_circuit_loads_from_the_embedded_pack() {
+        for track_id in TrackId::SHIPPED {
+            let track = load_track(track_id).expect("shipped circuit loads from embedded data");
+            let pack = track.pack();
+            assert_eq!(pack.circuit, track_id.label(), "circuit key");
+            assert!(!pack.name.trim().is_empty(), "circuit name");
+            assert!(
+                pack.provenance
+                    .attribution
+                    .contains("OpenStreetMap contributors"),
+                "embedded pack keeps the ODbL attribution"
+            );
+            assert!(
+                pack.start_finish.s_m.abs() < 1e-6
+                    && pack.start_finish.x.abs() < 0.01
+                    && pack.start_finish.z.abs() < 0.01,
+                "start/finish line at the origin for {}",
+                track_id.label()
+            );
+            let delta_pct =
+                (track.length_m() - pack.official_length_m).abs() / pack.official_length_m * 100.0;
+            assert!(
+                delta_pct <= engine::track::LENGTH_TOLERANCE_PCT,
+                "{} lap length {:.1} m is {delta_pct:.2}% from official {:.1} m",
+                track_id.label(),
+                track.length_m(),
+                pack.official_length_m
+            );
+        }
+    }
 
     fn base_snapshot() -> SessionSnapshot {
         let track = load_track(TrackId::Monza).expect("Monza pack loads");

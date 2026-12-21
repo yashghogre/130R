@@ -2150,6 +2150,38 @@ fn loader_reports_io_and_parse_errors_and_round_trips_a_pack_file() {
     );
 }
 
+#[test]
+fn from_json_loads_a_valid_pack_and_matches_the_file_loader() {
+    let text = fs::read_to_string(monza_path()).expect("read the shipped Monza pack");
+    let pack = TrackPack::from_json("embedded monza.json", &text)
+        .expect("the embedded Monza pack parses and validates");
+    assert_eq!(pack, load_monza());
+    assert!(pack.validate().is_ok());
+}
+
+#[test]
+fn from_json_reports_parse_and_validation_errors_against_the_label() {
+    let err = TrackPack::from_json("embedded monza.json", "not a track pack\n").unwrap_err();
+    assert!(matches!(err, TrackError::Invalid { .. }), "got {err:?}");
+    let message = err.to_string();
+    assert!(
+        message.contains("embedded monza.json") && message.contains("not valid"),
+        "{message}"
+    );
+
+    let mut broken = load_monza();
+    broken.straight_mode_zones.swap(0, 1);
+    let json = serde_json::to_string(&broken).expect("render broken pack");
+    let err = TrackPack::from_json("embedded broken.json", &json).unwrap_err();
+    assert!(matches!(err, TrackError::Invalid { .. }), "got {err:?}");
+    let message = err.to_string();
+    assert!(
+        message.contains("embedded broken.json")
+            && message.contains("straight_mode_zones are not ordered"),
+        "{message}"
+    );
+}
+
 fn buddh_path() -> PathBuf {
     shipped_tracks_dir().join("buddh.json")
 }

@@ -4,7 +4,7 @@
 )]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -156,6 +156,70 @@ fn replay_of_the_same_log_is_identical_across_processes() {
             .lines()
             .any(|line| line.starts_with("laps_completed: 0")),
         "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn track_path_override_loads_a_file_instead_of_the_embedded_pack() {
+    let temp = TempDir::new("track-override");
+    let log = engine::InputLog {
+        preset: engine::Preset::Advanced,
+        calibration: engine::SteeringCalibration::X,
+        substeps: engine::DEFAULT_SUBSTEPS,
+        seed: 130,
+        track: engine::TrackId::Monza,
+        weather: engine::WeatherPreset::Dry,
+        compound: engine::Compound::Soft,
+        actions: vec![engine::ActionState::default(); 10],
+    };
+    let log_path = temp.0.join("monza-log.bin");
+    log.save(&log_path).expect("save synthetic Monza log");
+    let log_text = log_path.to_str().expect("temp path is valid UTF-8");
+
+    let embedded = Command::new(env!("CARGO_BIN_EXE_130r"))
+        .args(["replay", log_text])
+        .env("130R_NO_AUDIO", "1")
+        .env_remove("130R_TRACK_PATH")
+        .output()
+        .expect("run the 130r binary");
+    assert!(embedded.status.success(), "status: {:?}", embedded.status);
+
+    // The same pack at another path loads through 130R_TRACK_PATH.
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/tracks/monza.json");
+    let copy = temp.0.join("monza-copy.json");
+    fs::copy(&shipped, &copy).expect("copy the shipped Monza pack");
+    let copy_text = copy.to_str().expect("temp path is valid UTF-8");
+    let overridden = Command::new(env!("CARGO_BIN_EXE_130r"))
+        .args(["replay", log_text])
+        .env("130R_NO_AUDIO", "1")
+        .env("130R_TRACK_PATH", copy_text)
+        .output()
+        .expect("run the 130r binary");
+    assert!(
+        overridden.status.success(),
+        "status: {:?}",
+        overridden.status
+    );
+    assert_eq!(
+        overridden.stdout, embedded.stdout,
+        "the override pack drives the same replay as the embedded pack"
+    );
+
+    // A broken override is reported against its own path, not the embedded pack.
+    let broken = temp.0.join("broken-override.json");
+    fs::write(&broken, "not a track pack\n").expect("write broken pack");
+    let broken_text = broken.to_str().expect("temp path is valid UTF-8");
+    let failed = Command::new(env!("CARGO_BIN_EXE_130r"))
+        .args(["replay", log_text])
+        .env("130R_NO_AUDIO", "1")
+        .env("130R_TRACK_PATH", broken_text)
+        .output()
+        .expect("run the 130r binary");
+    assert!(!failed.status.success(), "status: {:?}", failed.status);
+    let stderr = String::from_utf8(failed.stderr).expect("utf-8 stderr");
+    assert!(
+        stderr.contains("broken-override.json") && stderr.contains("not valid"),
+        "stderr: {stderr}"
     );
 }
 
