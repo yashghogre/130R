@@ -1,16 +1,19 @@
-//! Quick Race and the Grand Prix race: a deterministic multi-car race on a
-//! track pack with the player plus 19 AI cars on a 20-car grid (the Quick Race
-//! grid or the Grand Prix grid earned in Qualifying), a five-red-light standing
-//! start, positions, timing, pit stops and race-end classification.
+//! One race engine for both solo and live races: a deterministic multi-car
+//! race on a track pack with a five-red-light standing start, positions,
+//! timing, pit stops and race-end classification. A Quick Race or Grand Prix
+//! runs one human player (seat 0) plus 19 AI cars on a 20-car grid; a live race
+//! (`new_live`) runs 2-8 humans and zero AI cars with one production
+//! [`Session`] per seat.
 //!
-//! The player's car runs the production [`Session`] rules (tyres, weather,
-//! Active Aero, energy, MFD, Pit Assist and the manual pit stop). Each AI car
-//! is a Spec [`Car`] stepped through the same physics with an AI driver
-//! controller from [`crate::ai`]. Every draw (start-light hold, AI pace
-//! offsets, lap form, mistakes, reaction spread, grid order) comes from the
-//! session seed; there is no wall clock, no hash-map order, no `f32` and no
-//! thread spawning.
+//! Every human car runs the production [`Session`] rules (tyres, weather,
+//! Active Aero, energy, MFD, Pit Assist and the manual pit stop) with its own
+//! scheme, calibration, team and starting Compound. Each AI car is a Spec
+//! [`Car`] stepped through the same physics with an AI driver controller from
+//! [`crate::ai`]. Every draw (start-light hold, AI pace offsets, lap form,
+//! mistakes, reaction spread, grid order) comes from the session seed; there
+//! is no wall clock, no hash-map order, no `f32` and no thread spawning.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
@@ -32,9 +35,9 @@ use crate::qualifying::QualifyingResult;
 use crate::roster::{self, FieldDriver};
 use crate::session::{
     LaunchOutcome, PIT_BOX_HALF_LENGTH_M, PIT_BOX_HALF_WIDTH_M, PIT_STOP_MAX_SPEED_KMH,
-    PIT_STOP_TICKS, PitPhase, Session, SessionConfig, SessionSnapshot,
+    PIT_STOP_TICKS, PitPhase, SECTOR_COUNT, Session, SessionConfig, SessionSnapshot,
 };
-use crate::sim::DEFAULT_SUBSTEPS;
+use crate::sim::{DEFAULT_SUBSTEPS, Fnv};
 use crate::track::{TrackGeometry, TrackModel, TrackPoint};
 use crate::wall::resolve_wall_contact;
 
@@ -56,6 +59,22 @@ pub const JUMP_START_MIN_LIGHT: u8 = 3;
 /// Movement from the grid slot (m) or speed (km/h) that counts as moving.
 pub const JUMP_START_MOVE_M: f64 = 0.05;
 pub const JUMP_START_SPEED_KMH: f64 = 0.1;
+
+/// Smallest lobby that can start a live race.
+pub const MIN_LIVE_SEATS: usize = 2;
+/// Largest lobby that can start a live race.
+pub const MAX_LIVE_SEATS: usize = 8;
+/// Live race finish grace, milliseconds of race clock after the first human
+/// finisher crosses the line on the final lap. When it expires the live race
+/// ends and the remaining running cars are classified by running order.
+pub const LIVE_FINISH_GRACE_MS: u64 = 60_000;
+/// Ticks in [`LIVE_FINISH_GRACE_MS`] at the fixed [`TICK_MS`] tick.
+const LIVE_FINISH_GRACE_TICKS: u64 = LIVE_FINISH_GRACE_MS / TICK_MS;
+/// Distinct 1-based pit box slots for live seats in lobby order. Seat 0 keeps
+/// the default box 10; the others spread outwards. Box 1 is never used because
+/// at COTA it sits at the pit entry with too little runway for Beginner Pit
+/// Assist.
+pub const LIVE_PIT_BOX_SLOTS: [u8; MAX_LIVE_SEATS] = [10, 9, 11, 8, 12, 7, 13, 6];
 
 /// Launch engine idle speed, rpm (the car's idle).
 pub const LAUNCH_IDLE_RPM: f64 = 4_000.0;
@@ -179,7 +198,8 @@ impl PenaltyKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PenaltyNotice {
     pub kind: PenaltyKind,
-    /// Car index: 0 is the player, 1..=19 are the AI cars.
+    /// Car index in `RaceSnapshot::cars`: 0 is the player (or live seat 0) in
+    /// a solo race; AI cars follow it; in a live race the index is the seat.
     pub car: u8,
     /// Time added to the car's final race time, ms (0 for a warning).
     pub time_ms: u64,
@@ -325,7 +345,9 @@ pub enum RacePhase {
     Lights { lit: u8 },
     /// Lights out: the race is running.
     Racing,
-    /// The player crossed the line on the final lap; results are final.
+    /// Results are final: the player crossed the line on the final lap in a
+    /// solo race, or the live race ended (all humans finished or retired, or
+    /// the finish grace cap expired).
     Finished,
 }
 
@@ -357,15 +379,19 @@ impl RacePhase {
     }
 }
 
-/// One car as the race HUD, Textmode map and 3D view read it. Copy data only.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// One car as the race HUD, Textmode map and 3D view read it.
+#[derive(Debug, Clone, PartialEq)]
 pub struct RaceCarSnapshot {
-    /// Car index: 0 is the player, 1..=19 are the AI cars.
+    /// Car index within [`RaceSnapshot::cars`]: 0 is the player (or live seat
+    /// 0) in a solo race and AI cars follow it; in a live race the index is
+    /// the lobby seat.
     pub index: u8,
+    /// True for the viewer's car (`snapshot()` and `snapshot_for(0)` mark seat
+    /// 0; `snapshot_for(seat)` marks that seat).
     pub is_player: bool,
-    /// Driver name for AI cars; empty for the player (the app substitutes the
-    /// Player profile name).
-    pub name: &'static str,
+    /// Driver name for AI cars; empty for human cars (the app substitutes the
+    /// Player profile or lobby name).
+    pub name: Cow<'static, str>,
     /// Team index for the 3D view and Textmode colours; 0..=9.
     pub team: u8,
     /// Team name for timing and results.
@@ -382,7 +408,7 @@ pub struct RaceCarSnapshot {
     pub tyre_wear: f64,
     pub aero_mode: AeroMode,
     pub laps_completed: u32,
-    /// Running position, 1 (leader) to 20.
+    /// Running position, 1 (leader) to `cars.len()`.
     pub position: u8,
     pub finished: bool,
     /// Race time at the flag / line crossing, ms (road time before penalties).
@@ -412,11 +438,14 @@ pub struct RaceCarSnapshot {
     pub mistakes: u32,
     /// Car-to-car contacts this car has been involved in.
     pub contacts: u32,
+    /// True when the car retired or was withdrawn; a DNF car never outranks a
+    /// running or finished car in the classification.
+    pub dnf: bool,
 }
 
 /// What the race HUD, Textmode map, 3D view, audio and tests read. Never
 /// written back into the simulation.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RaceSnapshot {
     /// Ticks since the race session was created (including the start).
     pub tick: u64,
@@ -427,13 +456,15 @@ pub struct RaceSnapshot {
     pub distance: RaceDistance,
     pub difficulty: AiDifficulty,
     pub weather: WeatherPreset,
-    /// Player's car snapshot; while the clutch is held before lights out its
+    /// Viewer's car snapshot; while the clutch is held before lights out its
     /// `rpm` shows the free-revving launch revs and its speed is zero.
     pub player: SessionSnapshot,
-    /// All 20 cars: index 0 is the player, 1..=19 the AI cars.
-    pub cars: [RaceCarSnapshot; RACE_CAR_COUNT],
+    /// Every car in a solo race (the player and 19 AI cars) or every human
+    /// seat in a live race.
+    pub cars: Vec<RaceCarSnapshot>,
     /// Car indices in running order, leader first.
-    pub order: [u8; RACE_CAR_COUNT],
+    pub order: Vec<u8>,
+    /// Viewer's running position, 1 (leader) to `cars.len()`.
     pub player_position: u8,
     pub player_gap_ahead_ms: Option<u64>,
     /// Red lights currently lit (0 before the first light, 5 during the hold).
@@ -444,8 +475,8 @@ pub struct RaceSnapshot {
     pub launch_rpm: f64,
     /// True when `launch_rpm` sits in the clean-launch window.
     pub launch_band: bool,
-    /// True once the player was recorded moving after the third red light and
-    /// before lights out (kept for the penalties in race control).
+    /// True once the viewer's human car was recorded moving after the third
+    /// red light and before lights out (kept for race-control penalties).
     pub jump_start: bool,
     /// Session tick at which the jump start was detected.
     pub jump_start_tick: Option<u64>,
@@ -465,6 +496,11 @@ impl RaceSnapshot {
                 .saturating_mul(TICK_MS)
                 < PENALTY_NOTICE_MS
         })
+    }
+
+    /// The viewer's own car: the entry marked `is_player`.
+    pub fn player_car(&self) -> Option<&RaceCarSnapshot> {
+        self.cars.iter().find(|car| car.is_player)
     }
 }
 
@@ -538,6 +574,15 @@ struct PlayerLaunch {
     moved_before_start: bool,
 }
 
+fn initial_launch() -> PlayerLaunch {
+    PlayerLaunch {
+        rev_rpm: LAUNCH_IDLE_RPM,
+        clutch_out: false,
+        brake_was_held: false,
+        moved_before_start: false,
+    }
+}
+
 /// Weight of one car for the car-to-car contact solver.
 #[derive(Debug, Clone, Copy)]
 struct ContactBody {
@@ -549,37 +594,178 @@ struct ContactBody {
     in_pit: bool,
 }
 
-/// A running Quick Race: the player's car plus 19 AI cars.
+/// One human seat's lobby choices for a live race.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeatConfig {
+    /// Team index 0..=9 (clamped to the roster).
+    pub team: u8,
+    pub preset: Preset,
+    pub calibration: SteeringCalibration,
+    /// Dry starting Compound; wet Weather presets force intermediates or wets.
+    pub compound: Compound,
+}
+
+/// Opaque authoritative state of one human car at a race tick, for
+/// prediction and reconciliation. `Clone` is a deep copy (the `Session` owns
+/// its track geometry and lap trace), so keep checkpoints out of the 500 Hz
+/// host loop.
+#[derive(Debug, Clone)]
+pub struct HumanCheckpoint {
+    session: Session,
+    launch: PlayerLaunch,
+    roll_off_done: bool,
+    finish_time_ms: Option<u64>,
+    pit_stops: u8,
+    was_stopped: bool,
+    off_track_ticks: u64,
+    jump_start_tick: Option<u64>,
+    dnf: bool,
+    contacts: u32,
+    penalty: CarPenaltyState,
+}
+
+impl HumanCheckpoint {
+    /// The checkpointed production `Session`. Read its `snapshot()` for the
+    /// predicted car view.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// Mutable access for replaying unacked inputs while predicting
+    /// (`session_mut().tick(actions)`). Race-level rules such as penalties and
+    /// contacts are not stepped by the bare `Session`.
+    pub fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+}
+
+/// Which controller drives one race car.
+#[derive(Debug, Clone)]
+enum Driver {
+    Human {
+        seat: u8,
+        session: Box<Session>,
+        launch: PlayerLaunch,
+    },
+    Ai(Box<AiCar>),
+}
+
+/// One car in the race: its controller plus the race-control state shared by
+/// every car. AI timing and pit state stay inside `AiCar`; human timing and
+/// pit state stay inside `Session`.
+#[derive(Debug, Clone)]
+struct RaceCar {
+    index: u8,
+    name: &'static str,
+    team: u8,
+    driver: Driver,
+    /// Grid slot world position `(x, z)` used for jump-start detection.
+    grid: (f64, f64),
+    /// True once a human car crossed the start line from the grid once.
+    roll_off_done: bool,
+    finish_time_ms: Option<u64>,
+    pit_stops: u8,
+    was_stopped: bool,
+    off_track_ticks: u64,
+    jump_start_tick: Option<u64>,
+    dnf: bool,
+    contacts: u32,
+    penalty: CarPenaltyState,
+}
+
+impl RaceCar {
+    fn is_human(&self) -> bool {
+        matches!(self.driver, Driver::Human { .. })
+    }
+
+    fn seat(&self) -> Option<u8> {
+        match self.driver {
+            Driver::Human { seat, .. } => Some(seat),
+            Driver::Ai(_) => None,
+        }
+    }
+
+    fn laps_completed(&self) -> u32 {
+        match &self.driver {
+            Driver::Human { session, .. } => session.laps_completed(),
+            Driver::Ai(ai) => ai.laps_completed,
+        }
+    }
+
+    fn roll_off_done(&self) -> bool {
+        match &self.driver {
+            Driver::Human { .. } => self.roll_off_done,
+            Driver::Ai(ai) => ai.grid_roll_off_done,
+        }
+    }
+
+    fn finish_time_ms(&self) -> Option<u64> {
+        match &self.driver {
+            Driver::Human { .. } => self.finish_time_ms,
+            Driver::Ai(ai) => ai.finish_time_ms,
+        }
+    }
+
+    fn pit_stops(&self) -> u8 {
+        match &self.driver {
+            Driver::Human { .. } => self.pit_stops,
+            Driver::Ai(ai) => ai.pit_stops,
+        }
+    }
+
+    fn off_track_ticks(&self) -> u64 {
+        match &self.driver {
+            Driver::Human { .. } => self.off_track_ticks,
+            Driver::Ai(ai) => ai.off_track_ticks,
+        }
+    }
+
+    fn pit_phase(&self) -> PitPhase {
+        match &self.driver {
+            Driver::Human { session, .. } => session.pit_phase(),
+            Driver::Ai(ai) => ai.pit_stage.snapshot_phase(),
+        }
+    }
+
+    fn in_lane(&self) -> bool {
+        self.pit_phase() != PitPhase::OnTrack
+    }
+
+    fn off_track(&self) -> bool {
+        match &self.driver {
+            Driver::Human { session, .. } => session.off_track(),
+            Driver::Ai(ai) => ai.off_track,
+        }
+    }
+}
+
+/// The one race engine: a solo Quick Race / Grand Prix (1 human + 19 AI cars)
+/// or a live multiplayer race (2-8 humans + 0 AI cars).
 #[derive(Debug, Clone)]
 pub struct RaceSession {
     track: TrackGeometry,
     config: RaceConfig,
     total_laps: u32,
-    player: Session,
-    player_grid: (f64, f64),
-    player_launch: PlayerLaunch,
-    player_finish_time_ms: Option<u64>,
-    player_pit_stops: u8,
-    player_was_stopped: bool,
-    player_off_track_ticks: u64,
-    contacts: [u32; RACE_CAR_COUNT],
-    /// Race control state for every car (index 0 is the player).
-    penalties: [CarPenaltyState; RACE_CAR_COUNT],
-    /// Per-pair contact latch and cooldown for collision penalties.
-    contact_active: [[bool; RACE_CAR_COUNT]; RACE_CAR_COUNT],
-    contact_ready_tick: [[u64; RACE_CAR_COUNT]; RACE_CAR_COUNT],
+    cars: Vec<RaceCar>,
+    /// True for a live race (`new_live`): ends when all humans finish or
+    /// retire, or when the grace cap after the first finisher expires. Solo
+    /// races end when the player crosses the line on the final lap.
+    live: bool,
+    /// Race-clock tick (`tick - race_start_tick`) at which the live grace cap
+    /// after the first finisher expires, once a human has finished.
+    grace_end_race_tick: Option<u64>,
+    /// Per-pair contact latch and cooldown for collision penalties, indexed
+    /// `a * cars.len() + b` for `a < b`.
+    contact_active: Vec<bool>,
+    contact_ready_tick: Vec<u64>,
     last_notice: Option<PenaltyNotice>,
-    /// True once the player has crossed the start line from the grid once
-    /// (the roll-off; lap 1 is still in progress).
-    player_roll_off_done: bool,
-    ai: [AiCar; AI_CAR_COUNT],
     lights_on_at: [u64; 5],
     lights_out_at: u64,
     phase: RacePhase,
     tick: u64,
     race_start_tick: u64,
-    jump_start_tick: Option<u64>,
-    locs: [CarLoc; RACE_CAR_COUNT],
+    /// Start-of-tick car locations for AI avoidance and roll-off checks.
+    locs: Vec<CarLoc>,
 }
 
 impl RaceSession {
@@ -660,8 +846,102 @@ impl RaceSession {
         Self::build(track, config, slots)
     }
 
-    /// Shared race builder: `slots[car index]` is the car's grid slot (1 pole
-    /// to 20 last); index 0 is the player and 1..=19 the AI cars in roster order.
+    /// Builds a live race for `seats.len()` humans and zero AI cars. Seat `i`
+    /// starts on grid slot `i + 1` in lobby order and gets its own production
+    /// `Session` rules, team, scheme, calibration, starting Compound and a
+    /// distinct pit box from [`LIVE_PIT_BOX_SLOTS`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when `seats.len()` is outside
+    /// [`MIN_LIVE_SEATS`]`..=`[`MAX_LIVE_SEATS`].
+    pub fn new_live(track: TrackGeometry, config: RaceConfig, seats: &[SeatConfig]) -> Self {
+        assert!(
+            (MIN_LIVE_SEATS..=MAX_LIVE_SEATS).contains(&seats.len()),
+            "a live race needs {MIN_LIVE_SEATS} to {MAX_LIVE_SEATS} human seats, got {}",
+            seats.len()
+        );
+        let mut config = config;
+        config.team = roster::clamp_team(config.team);
+        config.substeps = config.substeps.max(1);
+        config.compound = config.weather.starting_compound(config.compound);
+        let total_laps = config
+            .distance
+            .laps(official_lap_count(&track.pack().circuit));
+        let (lights_on_at, lights_out_at) = start_lights(config.seed);
+        let mut cars = Vec::with_capacity(seats.len());
+        let mut locs = vec![CarLoc::default(); seats.len()];
+        for (seat_index, seat) in seats.iter().enumerate() {
+            let seat_index_u8 = seat_index as u8;
+            let team = roster::clamp_team(seat.team);
+            let compound = config.weather.starting_compound(seat.compound);
+            let slot = grid_slot_pose(&track, seat_index_u8 + 1);
+            let mut session = Session::new(
+                track.clone(),
+                SessionConfig {
+                    preset: seat.preset,
+                    calibration: seat.calibration,
+                    substeps: config.substeps,
+                    seed: config.seed,
+                    weather: config.weather,
+                    compound,
+                },
+            );
+            session.place_car(slot.x, slot.z, slot.yaw, 0.0, 1);
+            session.set_grid_start(true);
+            session.set_lap_invalidation(false);
+            session.set_reset_penalty_ms(0);
+            session.set_pit_box(LIVE_PIT_BOX_SLOTS[seat_index]);
+            locs[seat_index] = CarLoc {
+                s_m: slot.s_m,
+                d_m: slot.lateral_m,
+                speed_ms: 0.0,
+                on_track: true,
+            };
+            cars.push(RaceCar {
+                index: seat_index_u8,
+                name: "",
+                team,
+                driver: Driver::Human {
+                    seat: seat_index_u8,
+                    session: Box::new(session),
+                    launch: initial_launch(),
+                },
+                grid: (slot.x, slot.z),
+                roll_off_done: false,
+                finish_time_ms: None,
+                pit_stops: 0,
+                was_stopped: false,
+                off_track_ticks: 0,
+                jump_start_tick: None,
+                dnf: false,
+                contacts: 0,
+                penalty: CarPenaltyState::default(),
+            });
+        }
+        let count = cars.len();
+        Self {
+            track,
+            config,
+            total_laps,
+            cars,
+            live: true,
+            grace_end_race_tick: None,
+            contact_active: vec![false; count * count],
+            contact_ready_tick: vec![0; count * count],
+            last_notice: None,
+            lights_on_at,
+            lights_out_at,
+            phase: RacePhase::PreStart,
+            tick: 0,
+            race_start_tick: 0,
+            locs,
+        }
+    }
+
+    /// Shared solo race builder: `slots[car index]` is the car's grid slot
+    /// (1 pole to 20 last); index 0 is the player and 1..=19 the AI cars in
+    /// roster order.
     fn build(track: TrackGeometry, config: RaceConfig, slots: [u8; RACE_CAR_COUNT]) -> Self {
         let total_laps = config
             .distance
@@ -670,18 +950,7 @@ impl RaceSession {
 
         // Seeded start-light schedule: five lights one second apart, then a
         // random hold between LIGHTS_HOLD_MIN_S and LIGHTS_HOLD_MAX_S.
-        let mut lights_rng = RaceRng::new(config.seed ^ 0x4c49_4748_5453_0001);
-        let hold_min_ticks = (LIGHTS_HOLD_MIN_S * 1000.0 / TICK_MS as f64).round() as u64;
-        let hold_max_ticks = (LIGHTS_HOLD_MAX_S * 1000.0 / TICK_MS as f64).round() as u64;
-        let hold_ticks = hold_min_ticks + lights_rng.below(hold_max_ticks - hold_min_ticks + 1);
-        let lights_on_at = [
-            PRE_START_TICKS,
-            PRE_START_TICKS + LIGHT_INTERVAL_TICKS,
-            PRE_START_TICKS + 2 * LIGHT_INTERVAL_TICKS,
-            PRE_START_TICKS + 3 * LIGHT_INTERVAL_TICKS,
-            PRE_START_TICKS + 4 * LIGHT_INTERVAL_TICKS,
-        ];
-        let lights_out_at = lights_on_at[4] + hold_ticks;
+        let (lights_on_at, lights_out_at) = start_lights(config.seed);
 
         let field: [FieldDriver; AI_CAR_COUNT] = roster::ai_field(config.team);
 
@@ -712,12 +981,33 @@ impl RaceSession {
         player.set_lap_invalidation(false);
         player.set_reset_penalty_ms(0);
 
+        let mut cars = Vec::with_capacity(RACE_CAR_COUNT);
+        cars.push(RaceCar {
+            index: 0,
+            name: "",
+            team: config.team,
+            driver: Driver::Human {
+                seat: 0,
+                session: Box::new(player),
+                launch: initial_launch(),
+            },
+            grid: player_grid,
+            roll_off_done: false,
+            finish_time_ms: None,
+            pit_stops: 0,
+            was_stopped: false,
+            off_track_ticks: 0,
+            jump_start_tick: None,
+            dnf: false,
+            contacts: 0,
+            penalty: CarPenaltyState::default(),
+        });
+
         // AI cars on their grid slots, on the Compound rule (Dry: Short ->
         // soft, Standard/Full -> medium; wet presets force intermediates or
         // wets).
         let ai_compound = ai_starting_compound(config.weather, config.distance);
-        let mut ai = Vec::with_capacity(AI_CAR_COUNT);
-        let mut locs = [CarLoc::default(); RACE_CAR_COUNT];
+        let mut locs = vec![CarLoc::default(); RACE_CAR_COUNT];
         locs[0] = CarLoc {
             s_m: player_grid_slot.s_m,
             d_m: player_grid_slot.lateral_m,
@@ -743,64 +1033,63 @@ impl RaceSession {
                 speed_ms: 0.0,
                 on_track: true,
             };
-            ai.push(AiCar {
+            cars.push(RaceCar {
+                index: (1 + driver_index) as u8,
                 name: field[driver_index].name,
                 team: field[driver_index].team,
-                driver,
-                rng,
-                car,
-                substeps: config.substeps,
-                track_point,
-                launch_at_tick: lights_out_at + reaction_ticks,
-                grid_roll_off_done: false,
-                laps_completed: 0,
-                lap_start_race_tick: 0,
-                last_lap_ms: None,
-                best_lap_ms: None,
+                driver: Driver::Ai(Box::new(AiCar {
+                    name: field[driver_index].name,
+                    team: field[driver_index].team,
+                    driver,
+                    rng,
+                    car,
+                    substeps: config.substeps,
+                    track_point,
+                    launch_at_tick: lights_out_at + reaction_ticks,
+                    grid_roll_off_done: false,
+                    laps_completed: 0,
+                    lap_start_race_tick: 0,
+                    last_lap_ms: None,
+                    best_lap_ms: None,
+                    finish_time_ms: None,
+                    pit_stage: AiPitStage::OnTrack,
+                    pit_requested: false,
+                    pit_box_slot: 0,
+                    pit_stop_ticks: 0,
+                    pit_stops: 0,
+                    off_track: false,
+                    off_track_ticks: 0,
+                    last_controls: CarControls::default(),
+                })),
+                grid: (slot.x, slot.z),
+                roll_off_done: false,
                 finish_time_ms: None,
-                pit_stage: AiPitStage::OnTrack,
-                pit_requested: false,
-                pit_box_slot: 0,
-                pit_stop_ticks: 0,
                 pit_stops: 0,
-                off_track: false,
+                was_stopped: false,
                 off_track_ticks: 0,
-                last_controls: CarControls::default(),
+                jump_start_tick: None,
+                dnf: false,
+                contacts: 0,
+                penalty: CarPenaltyState::default(),
             });
         }
-        let mut ai_iter = ai.into_iter();
-        let ai =
-            [(); AI_CAR_COUNT].map(|_| ai_iter.next().expect("19 AI cars were built for the grid"));
 
+        let count = cars.len();
         Self {
             track,
             config,
             total_laps,
-            player,
-            player_grid,
-            player_launch: PlayerLaunch {
-                rev_rpm: LAUNCH_IDLE_RPM,
-                clutch_out: false,
-                brake_was_held: false,
-                moved_before_start: false,
-            },
-            player_finish_time_ms: None,
-            player_pit_stops: 0,
-            player_was_stopped: false,
-            player_off_track_ticks: 0,
-            contacts: [0; RACE_CAR_COUNT],
-            penalties: [CarPenaltyState::default(); RACE_CAR_COUNT],
-            contact_active: [[false; RACE_CAR_COUNT]; RACE_CAR_COUNT],
-            contact_ready_tick: [[0; RACE_CAR_COUNT]; RACE_CAR_COUNT],
+            cars,
+            live: false,
+            grace_end_race_tick: None,
+            contact_active: vec![false; count * count],
+            contact_ready_tick: vec![0; count * count],
             last_notice: None,
-            player_roll_off_done: false,
-            ai,
             lights_on_at,
             lights_out_at,
             phase: RacePhase::PreStart,
             tick: 0,
             race_start_tick: 0,
-            jump_start_tick: None,
             locs,
         }
     }
@@ -828,6 +1117,10 @@ impl RaceSession {
         lit
     }
 
+    fn human_index(&self, seat: u8) -> Option<usize> {
+        self.cars.iter().position(|car| car.seat() == Some(seat))
+    }
+
     /// Diagnostic/test helper: puts every car at the start of the final lap on
     /// the grid, so the next line crossing ends the race. Used by the
     /// debug-build terminal test hook and headless classification tests.
@@ -835,19 +1128,26 @@ impl RaceSession {
         if self.total_laps == 0 {
             return;
         }
-        for car in &mut self.ai {
-            car.laps_completed = self.total_laps - 1;
-            car.lap_start_race_tick = 0;
-            car.grid_roll_off_done = true;
-            car.last_lap_ms = None;
-            car.best_lap_ms = None;
-            car.finish_time_ms = None;
+        let final_lap = self.total_laps - 1;
+        for car in &mut self.cars {
+            match &mut car.driver {
+                Driver::Human { session, .. } => {
+                    session.set_laps_completed(final_lap);
+                    car.roll_off_done = true;
+                }
+                Driver::Ai(ai) => {
+                    ai.laps_completed = final_lap;
+                    ai.lap_start_race_tick = 0;
+                    ai.grid_roll_off_done = true;
+                    ai.last_lap_ms = None;
+                    ai.best_lap_ms = None;
+                    ai.finish_time_ms = None;
+                }
+            }
+            car.penalty = CarPenaltyState::default();
         }
-        self.player.set_laps_completed(self.total_laps - 1);
-        self.player_roll_off_done = true;
-        self.penalties = [CarPenaltyState::default(); RACE_CAR_COUNT];
-        self.contact_active = [[false; RACE_CAR_COUNT]; RACE_CAR_COUNT];
-        self.contact_ready_tick = [[0; RACE_CAR_COUNT]; RACE_CAR_COUNT];
+        self.contact_active.fill(false);
+        self.contact_ready_tick.fill(0);
         self.last_notice = None;
     }
 
@@ -859,19 +1159,39 @@ impl RaceSession {
         let old_lights_out = self.lights_out_at;
         self.lights_on_at = [0; 5];
         self.lights_out_at = 0;
-        for car in &mut self.ai {
-            car.launch_at_tick = car.launch_at_tick.saturating_sub(old_lights_out);
+        for car in &mut self.cars {
+            if let Driver::Ai(ai) = &mut car.driver {
+                ai.launch_at_tick = ai.launch_at_tick.saturating_sub(old_lights_out);
+            }
         }
         self.tick = 0;
     }
 
     /// Scenario setup helper for tests and diagnostic hooks: places the
-    /// player's car on the circuit at station `s_m` (metres), signed lateral
-    /// offset `d_m` (positive left), heading offset `yaw_offset_rad` from the
-    /// track tangent, at `speed_ms` in `gear`. Keeps the race clock, AI cars
-    /// and penalties; the player's lap clock restarts as in `Session::place_car`.
+    /// player's car (seat 0) on the circuit at station `s_m` (metres), signed
+    /// lateral offset `d_m` (positive left), heading offset `yaw_offset_rad`
+    /// from the track tangent, at `speed_ms` in `gear`. Keeps the race clock,
+    /// AI cars and penalties; the player's lap clock restarts as in
+    /// `Session::place_car`.
     pub fn place_player(
         &mut self,
+        s_m: f64,
+        d_m: f64,
+        yaw_offset_rad: f64,
+        speed_ms: f64,
+        gear: i8,
+    ) {
+        self.place_human(0, s_m, d_m, yaw_offset_rad, speed_ms, gear);
+    }
+
+    /// Scenario setup helper for live races: places human car `seat` on the
+    /// circuit at station `s_m` (metres), signed lateral offset `d_m`
+    /// (positive left), heading offset `yaw_offset_rad` from the track
+    /// tangent, at `speed_ms` in `gear`. Keeps the race clock, other cars and
+    /// penalties; the car's lap clock restarts as in `Session::place_car`.
+    pub fn place_human(
+        &mut self,
+        seat: u8,
         s_m: f64,
         d_m: f64,
         yaw_offset_rad: f64,
@@ -882,17 +1202,38 @@ impl RaceSession {
         let x = frame.x + frame.left_x * d_m;
         let z = frame.z + frame.left_z * d_m;
         let yaw = frame.tangent_z.atan2(frame.tangent_x) + yaw_offset_rad;
-        self.player.place_car(x, z, yaw, speed_ms, gear);
-        if self.phase == RacePhase::Racing {
-            self.player_launch.clutch_out = true;
-        }
-        let snap = self.player.snapshot();
-        self.locs[0] = CarLoc {
-            s_m: snap.s_m,
-            d_m: snap.d_m,
-            speed_ms: snap.speed_kmh / 3.6,
-            on_track: snap.pit_phase == PitPhase::OnTrack,
+        self.place_human_at(seat, x, z, yaw, speed_ms, gear);
+    }
+
+    /// Scenario setup helper for live races: places human car `seat` at world
+    /// `(x, z)` heading `yaw` radians, at `speed_ms` in `gear`, restarting its
+    /// lap clock as in `Session::place_car`.
+    pub fn place_human_at(&mut self, seat: u8, x: f64, z: f64, yaw: f64, speed_ms: f64, gear: i8) {
+        let Some(index) = self.human_index(seat) else {
+            return;
         };
+        let in_race = self.phase == RacePhase::Racing;
+        let loc = {
+            let RaceCar { driver, .. } = &mut self.cars[index];
+            let Driver::Human {
+                session, launch, ..
+            } = driver
+            else {
+                return;
+            };
+            session.place_car(x, z, yaw, speed_ms, gear);
+            if in_race {
+                launch.clutch_out = true;
+            }
+            let snap = session.snapshot();
+            CarLoc {
+                s_m: snap.s_m,
+                d_m: snap.d_m,
+                speed_ms: snap.speed_kmh / 3.6,
+                on_track: snap.pit_phase == PitPhase::OnTrack,
+            }
+        };
+        self.locs[index] = loc;
     }
 
     /// Scenario setup helper for tests and diagnostic hooks: places AI car
@@ -910,10 +1251,9 @@ impl RaceSession {
         speed_ms: f64,
         gear: i8,
     ) {
-        if !(1..RACE_CAR_COUNT).contains(&car_index) {
+        if !(1..RACE_CAR_COUNT).contains(&car_index) || car_index >= self.cars.len() {
             return;
         }
-        let index = car_index - 1;
         let frame = self.track.frame(s_m);
         let x = frame.x + frame.left_x * d_m;
         let z = frame.z + frame.left_z * d_m;
@@ -921,28 +1261,135 @@ impl RaceSession {
         let track_point = self.track.project_near(x, z, s_m);
         let in_corridor = self.track.in_pit_corridor(x, z);
         let off_ribbon = !self.track.is_on_track(track_point.s, track_point.d);
-        let car = &mut self.ai[index];
-        car.car.place_at_speed(x, z, yaw, speed_ms, gear);
-        car.track_point = track_point;
-        if in_corridor && off_ribbon {
-            car.pit_stage = AiPitStage::InLane;
-            car.pit_box_slot = AI_PIT_BOX_SLOTS[index.min(AI_PIT_BOX_SLOTS.len() - 1)];
-            car.pit_stop_ticks = 0;
-        } else {
-            car.pit_stage = AiPitStage::OnTrack;
-            car.pit_box_slot = 0;
-        }
-        self.locs[car_index] = CarLoc {
-            s_m: track_point.s,
-            d_m: track_point.d,
-            speed_ms: car.car.speed(),
-            on_track: !car.pit_stage.in_lane(),
+        let loc = {
+            let car = &mut self.cars[car_index];
+            let Driver::Ai(ai) = &mut car.driver else {
+                return;
+            };
+            let ai_index = car_index - 1;
+            ai.car.place_at_speed(x, z, yaw, speed_ms, gear);
+            ai.track_point = track_point;
+            if in_corridor && off_ribbon {
+                ai.pit_stage = AiPitStage::InLane;
+                ai.pit_box_slot = AI_PIT_BOX_SLOTS[ai_index.min(AI_PIT_BOX_SLOTS.len() - 1)];
+                ai.pit_stop_ticks = 0;
+            } else {
+                ai.pit_stage = AiPitStage::OnTrack;
+                ai.pit_box_slot = 0;
+            }
+            CarLoc {
+                s_m: track_point.s,
+                d_m: track_point.d,
+                speed_ms: ai.car.speed(),
+                on_track: !ai.pit_stage.in_lane(),
+            }
         };
+        self.locs[car_index] = loc;
+    }
+
+    /// Marks the human car at `seat` as DNF. A retired car stops being
+    /// stepped and is classified behind every running and finished car.
+    /// Returns true when a running car was withdrawn; the race ends when every
+    /// human car has finished or retired.
+    pub fn withdraw(&mut self, seat: u8) -> bool {
+        let Some(index) = self.human_index(seat) else {
+            return false;
+        };
+        {
+            let car = &mut self.cars[index];
+            if car.dnf || car.finish_time_ms.is_some() {
+                return false;
+            }
+            car.dnf = true;
+        }
+        self.locs[index].on_track = false;
+        let all_done = self
+            .cars
+            .iter()
+            .filter(|car| car.is_human())
+            .all(|car| car.dnf || car.finish_time_ms.is_some());
+        if all_done {
+            self.phase = RacePhase::Finished;
+        }
+        true
+    }
+
+    /// Checkpoints one human car's full authoritative state (its production
+    /// `Session` plus race-control fields) for prediction/reconciliation.
+    /// Returns `None` when `seat` has no human car. Clones the `Session`
+    /// deeply, so this is not for the 500 Hz host loop.
+    pub fn checkpoint_human(&self, seat: u8) -> Option<HumanCheckpoint> {
+        let index = self.human_index(seat)?;
+        let car = &self.cars[index];
+        let Driver::Human {
+            session, launch, ..
+        } = &car.driver
+        else {
+            return None;
+        };
+        Some(HumanCheckpoint {
+            session: session.as_ref().clone(),
+            launch: launch.clone(),
+            roll_off_done: car.roll_off_done,
+            finish_time_ms: car.finish_time_ms,
+            pit_stops: car.pit_stops,
+            was_stopped: car.was_stopped,
+            off_track_ticks: car.off_track_ticks,
+            jump_start_tick: car.jump_start_tick,
+            dnf: car.dnf,
+            contacts: car.contacts,
+            penalty: car.penalty,
+        })
+    }
+
+    /// Restores a human car checkpoint taken from this or an identical race.
+    /// Returns false when `seat` has no human car.
+    pub fn restore_human(&mut self, seat: u8, checkpoint: &HumanCheckpoint) -> bool {
+        let Some(index) = self.human_index(seat) else {
+            return false;
+        };
+        let loc = {
+            let car = &mut self.cars[index];
+            car.driver = Driver::Human {
+                seat,
+                session: Box::new(checkpoint.session.clone()),
+                launch: checkpoint.launch.clone(),
+            };
+            car.roll_off_done = checkpoint.roll_off_done;
+            car.finish_time_ms = checkpoint.finish_time_ms;
+            car.pit_stops = checkpoint.pit_stops;
+            car.was_stopped = checkpoint.was_stopped;
+            car.off_track_ticks = checkpoint.off_track_ticks;
+            car.jump_start_tick = checkpoint.jump_start_tick;
+            car.dnf = checkpoint.dnf;
+            car.contacts = checkpoint.contacts;
+            car.penalty = checkpoint.penalty;
+            let Driver::Human { session, .. } = &car.driver else {
+                return false;
+            };
+            let snap = session.snapshot();
+            CarLoc {
+                s_m: snap.s_m,
+                d_m: snap.d_m,
+                speed_ms: snap.speed_kmh / 3.6,
+                on_track: !car.dnf && snap.pit_phase == PitPhase::OnTrack,
+            }
+        };
+        self.locs[index] = loc;
+        true
     }
 
     /// Advances the race by one fixed 2 ms tick with the player's canonical
-    /// actions. Does nothing once the race has finished.
+    /// actions (seat 0). Does nothing once the race has finished.
     pub fn tick(&mut self, actions: ActionState) {
+        self.tick_many(&[actions]);
+    }
+
+    /// Advances the race by one fixed 2 ms tick with one canonical action
+    /// state per seat: `inputs[seat]` drives the human car in that seat; a
+    /// missing input counts as no keys held. AI cars use their own
+    /// controllers. Does nothing once the race has finished.
+    pub fn tick_many(&mut self, inputs: &[ActionState]) {
         if self.phase == RacePhase::Finished {
             return;
         }
@@ -951,7 +1398,7 @@ impl RaceSession {
         let t = self.tick;
 
         if t < self.lights_out_at {
-            self.tick_before_lights(actions, t);
+            self.tick_before_lights(inputs, t);
             self.refresh_locs();
             return;
         }
@@ -960,140 +1407,228 @@ impl RaceSession {
         if lights_out_now {
             self.phase = RacePhase::Racing;
             self.race_start_tick = t;
-            if !self.player_launch.clutch_out {
-                let outcome = if self.config.preset.assists().launch_assist {
-                    LaunchOutcome::Clean
-                } else {
-                    launch_outcome(self.player_launch.rev_rpm)
-                };
-                self.player.begin_launch(outcome);
-                self.player_launch.clutch_out = true;
-            }
-            // Jump-start penalty is served at lights out, when the race starts.
-            if self.jump_start_tick.is_some() {
-                self.award_penalty(0, PenaltyKind::JumpStart);
+            for index in 0..self.cars.len() {
+                let jump_started = self.cars[index].jump_start_tick.is_some();
+                let RaceCar { driver, .. } = &mut self.cars[index];
+                if let Driver::Human {
+                    session, launch, ..
+                } = driver
+                    && !launch.clutch_out
+                {
+                    let outcome = if session.config().preset.assists().launch_assist {
+                        LaunchOutcome::Clean
+                    } else {
+                        launch_outcome(launch.rev_rpm)
+                    };
+                    session.begin_launch(outcome);
+                    launch.clutch_out = true;
+                }
+                // Jump-start penalty is served at lights out, when the race starts.
+                if jump_started {
+                    self.award_penalty(index, PenaltyKind::JumpStart);
+                }
             }
         }
         let race_tick = t - self.race_start_tick;
 
-        // Overtake Mode: feed the gap to the car ahead from live positions.
-        self.feed_overtake_gap();
+        // Overtake Mode: feed the gap to the car ahead from live positions
+        // for every human car.
+        self.feed_overtake_gaps();
 
-        // Player under the production session rules.
-        let player_prev_s = self.locs[0].s_m;
-        if actions.reset() {
-            self.award_penalty(0, PenaltyKind::ResetToTrack);
+        // Human cars under the production session rules.
+        let length = self.track.length_m();
+        for index in 0..self.cars.len() {
+            if self.cars[index].dnf {
+                continue;
+            }
+            let Some(seat) = self.cars[index].seat() else {
+                continue;
+            };
+            let actions = inputs.get(usize::from(seat)).copied().unwrap_or_default();
+            let prev_s = self.locs[index].s_m;
+            if actions.reset() {
+                self.award_penalty(index, PenaltyKind::ResetToTrack);
+            }
+            {
+                let RaceCar {
+                    driver,
+                    roll_off_done,
+                    off_track_ticks,
+                    was_stopped,
+                    pit_stops,
+                    ..
+                } = &mut self.cars[index];
+                let Driver::Human {
+                    session, launch, ..
+                } = driver
+                else {
+                    continue;
+                };
+                session.tick(actions);
+                let snap = session.snapshot();
+                if !*roll_off_done
+                    && !(lights_out_now && launch.moved_before_start)
+                    && prev_s > 0.75 * length
+                    && snap.s_m < 0.25 * length
+                {
+                    *roll_off_done = true;
+                }
+                if snap.off_track {
+                    *off_track_ticks += 1;
+                }
+                if snap.pit_phase == PitPhase::Stopped {
+                    *was_stopped = true;
+                } else if snap.pit_phase == PitPhase::Released && *was_stopped {
+                    *pit_stops = pit_stops.saturating_add(1);
+                    *was_stopped = false;
+                }
+                if lights_out_now && launch.moved_before_start {
+                    session.reset_lap_timing();
+                    *roll_off_done = false;
+                }
+            }
+            self.update_car_penalties(index);
         }
-        self.player.tick(actions);
-        let player_snap = self.player.snapshot();
-        if !self.player_roll_off_done
-            && !(lights_out_now && self.player_launch.moved_before_start)
-            && player_prev_s > 0.75 * self.track.length_m()
-            && player_snap.s_m < 0.25 * self.track.length_m()
-        {
-            self.player_roll_off_done = true;
-        }
-        if player_snap.off_track {
-            self.player_off_track_ticks += 1;
-        }
-        if player_snap.pit_phase == PitPhase::Stopped {
-            self.player_was_stopped = true;
-        } else if player_snap.pit_phase == PitPhase::Released && self.player_was_stopped {
-            self.player_pit_stops = self.player_pit_stops.saturating_add(1);
-            self.player_was_stopped = false;
-        }
-        if lights_out_now && self.player_launch.moved_before_start {
-            self.player.reset_lap_timing();
-            self.player_roll_off_done = false;
-        }
-        self.update_player_penalties();
 
         // AI cars: every controller sees the same start-of-tick locations.
-        let locs = self.locs;
-        for index in 0..AI_CAR_COUNT {
+        let track = &self.track;
+        let corners = &track.pack().corners;
+        let total_laps = self.total_laps;
+        let weather = self.config.weather;
+        for index in 0..self.cars.len() {
             let mut occupied = [false; 21];
-            for (other_index, other) in self.ai.iter().enumerate() {
-                if other_index != index && other.pit_stage != AiPitStage::OnTrack {
-                    let slot = usize::from(other.pit_box_slot);
+            for (other_index, other) in self.cars.iter().enumerate() {
+                if other_index != index
+                    && let Driver::Ai(ai) = &other.driver
+                    && ai.pit_stage != AiPitStage::OnTrack
+                {
+                    let slot = usize::from(ai.pit_box_slot);
                     if slot < occupied.len() {
                         occupied[slot] = true;
                     }
                 }
             }
-            let total_laps = self.total_laps;
-            let weather = self.config.weather;
-            let corners = &self.track.pack().corners;
-            let track = &self.track;
-            let car = &mut self.ai[index];
-            car.tick(
-                track,
-                corners,
-                &locs,
-                index + 1,
-                t,
-                race_tick,
-                total_laps,
-                weather,
-                &occupied,
-                dt,
-            );
+            if let Driver::Ai(ai) = &mut self.cars[index].driver {
+                ai.tick(
+                    track, corners, &self.locs, index, t, race_tick, total_laps, weather,
+                    &occupied, dt,
+                );
+            }
         }
-        self.update_ai_penalties();
+        let mut ai_indices = [0usize; RACE_CAR_COUNT];
+        let mut ai_count = 0usize;
+        for (index, car) in self.cars.iter().enumerate() {
+            if matches!(car.driver, Driver::Ai(_)) {
+                ai_indices[ai_count] = index;
+                ai_count += 1;
+            }
+        }
+        for &index in &ai_indices[..ai_count] {
+            self.update_car_penalties(index);
+        }
 
         // Car-to-car contact impulses and Aero damage.
         self.resolve_contacts();
 
-        // Race end: the player crosses the line on the final lap.
-        let after = self.player.snapshot();
-        let player_laps = after.lap.saturating_sub(1);
-        if player_laps >= self.total_laps {
-            self.phase = RacePhase::Finished;
-            self.player_finish_time_ms = Some(race_tick * TICK_MS);
+        // Human finish: a human car crosses the line on its final lap.
+        let mut all_humans_done = true;
+        for index in 0..self.cars.len() {
+            if self.cars[index].dnf {
+                continue;
+            }
+            let Some(_seat) = self.cars[index].seat() else {
+                continue;
+            };
+            let finished_laps = self.cars[index].laps_completed();
+            let done = finished_laps >= self.total_laps;
+            let RaceCar {
+                finish_time_ms,
+                dnf,
+                ..
+            } = &mut self.cars[index];
+            if !*dnf && finish_time_ms.is_none() && done {
+                *finish_time_ms = Some(race_tick * TICK_MS);
+                if self.live && self.grace_end_race_tick.is_none() {
+                    self.grace_end_race_tick = Some(race_tick + LIVE_FINISH_GRACE_TICKS);
+                }
+            }
+            if finish_time_ms.is_none() && !*dnf {
+                all_humans_done = false;
+            }
+        }
+        if self.live {
+            let grace_expired = self.grace_end_race_tick.is_some_and(|end| race_tick >= end);
+            if all_humans_done || grace_expired {
+                self.phase = RacePhase::Finished;
+            }
+        } else {
+            let player_finished = self
+                .human_index(0)
+                .is_some_and(|index| self.cars[index].finish_time_ms.is_some());
+            if player_finished {
+                self.phase = RacePhase::Finished;
+            }
         }
         self.refresh_locs();
     }
 
     /// Pre-start window and red lights sequence: free-revving engines, clutch
-    /// and jump-start detection. The player's car only moves if the Advanced
-    /// driver releases the clutch (brake key) early; the Beginner launch
+    /// and jump-start detection for every human car. The Advanced driver's car
+    /// only moves if the brake key is released early; the Beginner launch
     /// assist holds the car and releases it automatically at lights out.
-    fn tick_before_lights(&mut self, actions: ActionState, t: u64) {
+    fn tick_before_lights(&mut self, inputs: &[ActionState], t: u64) {
         let dt = TICK_MS as f64 / 1000.0;
-        let assisted = self.config.preset.assists().launch_assist;
         let lit = self.lights_lit_at(t);
-        if assisted {
-            // Launch assist: holds optimal revs and the clutch until lights out.
-            self.player_launch.rev_rpm =
-                approach_rev(self.player_launch.rev_rpm, LAUNCH_ASSIST_RPM, dt);
-        } else if !self.player_launch.clutch_out {
-            let brake = actions.brake();
-            if brake {
-                self.player_launch.brake_was_held = true;
-            }
-            let target = if actions.throttle() {
-                LAUNCH_FULL_REV_RPM
-            } else if actions.half_throttle() {
-                LAUNCH_HALF_REV_RPM
-            } else {
-                LAUNCH_IDLE_RPM
+        for index in 0..self.cars.len() {
+            let Some(seat) = self.cars[index].seat() else {
+                continue;
             };
-            self.player_launch.rev_rpm = approach_rev(self.player_launch.rev_rpm, target, dt);
-            if self.player_launch.brake_was_held && !brake {
-                let outcome = launch_outcome(self.player_launch.rev_rpm);
-                self.player.begin_launch(outcome);
-                self.player_launch.clutch_out = true;
+            let actions = inputs.get(usize::from(seat)).copied().unwrap_or_default();
+            let RaceCar {
+                driver,
+                grid,
+                jump_start_tick,
+                ..
+            } = &mut self.cars[index];
+            let Driver::Human {
+                session, launch, ..
+            } = driver
+            else {
+                continue;
+            };
+            let assisted = session.config().preset.assists().launch_assist;
+            if assisted {
+                // Launch assist: holds optimal revs and the clutch until lights out.
+                launch.rev_rpm = approach_rev(launch.rev_rpm, LAUNCH_ASSIST_RPM, dt);
+            } else if !launch.clutch_out {
+                let brake = actions.brake();
+                if brake {
+                    launch.brake_was_held = true;
+                }
+                let target = if actions.throttle() {
+                    LAUNCH_FULL_REV_RPM
+                } else if actions.half_throttle() {
+                    LAUNCH_HALF_REV_RPM
+                } else {
+                    LAUNCH_IDLE_RPM
+                };
+                launch.rev_rpm = approach_rev(launch.rev_rpm, target, dt);
+                if launch.brake_was_held && !brake {
+                    let outcome = launch_outcome(launch.rev_rpm);
+                    session.begin_launch(outcome);
+                    launch.clutch_out = true;
+                }
             }
-        }
-        if self.player_launch.clutch_out {
-            self.player_launch.moved_before_start = true;
-            self.player.tick(actions);
-            if lit >= JUMP_START_MIN_LIGHT && self.jump_start_tick.is_none() {
-                let snap = self.player.snapshot();
-                let moved = (snap.x - self.player_grid.0).hypot(snap.z - self.player_grid.1)
-                    > JUMP_START_MOVE_M
-                    || snap.speed_kmh > JUMP_START_SPEED_KMH;
-                if moved {
-                    self.jump_start_tick = Some(t);
+            if launch.clutch_out {
+                launch.moved_before_start = true;
+                session.tick(actions);
+                if lit >= JUMP_START_MIN_LIGHT && jump_start_tick.is_none() {
+                    let snap = session.snapshot();
+                    let moved = (snap.x - grid.0).hypot(snap.z - grid.1) > JUMP_START_MOVE_M
+                        || snap.speed_kmh > JUMP_START_SPEED_KMH;
+                    if moved {
+                        *jump_start_tick = Some(t);
+                    }
                 }
             }
         }
@@ -1103,19 +1638,22 @@ impl RaceSession {
             RacePhase::Lights { lit }
         };
         // AI cars wait on the grid during the start sequence; nothing steps.
-        for car in &mut self.ai {
-            car.last_controls = CarControls::default();
+        for car in &mut self.cars {
+            if let Driver::Ai(ai) = &mut car.driver {
+                ai.last_controls = CarControls::default();
+            }
         }
     }
 
-    /// Adds a penalty's time to `car`'s final race time and posts a HUD notice.
-    fn award_penalty(&mut self, car: usize, kind: PenaltyKind) {
+    /// Adds a penalty's time to `car_index`'s final race time and posts a HUD
+    /// notice.
+    fn award_penalty(&mut self, car_index: usize, kind: PenaltyKind) {
         let time_ms = kind.time_ms();
-        let state = &mut self.penalties[car];
+        let state = &mut self.cars[car_index].penalty;
         state.penalty_ms = state.penalty_ms.saturating_add(time_ms);
         self.last_notice = Some(PenaltyNotice {
             kind,
-            car: car as u8,
+            car: car_index as u8,
             time_ms,
             tick: self.tick,
         });
@@ -1124,112 +1662,146 @@ impl RaceSession {
     /// Rising-edge track-limit rule for one car: each excursion from on track
     /// to out of track is one strike; the first strike warns, the third and
     /// every later strike adds `TRACK_LIMITS_PENALTY_MS`.
-    fn record_track_limit_state(&mut self, car: usize, off_track: bool) {
-        let was_off = self.penalties[car].off_track;
-        self.penalties[car].off_track = off_track;
+    fn record_track_limit_state(&mut self, car_index: usize, off_track: bool) {
+        let was_off = self.cars[car_index].penalty.off_track;
+        self.cars[car_index].penalty.off_track = off_track;
         if !off_track || was_off {
             return;
         }
-        let strikes = self.penalties[car].track_limit_strikes.saturating_add(1);
-        self.penalties[car].track_limit_strikes = strikes;
+        let strikes = self.cars[car_index]
+            .penalty
+            .track_limit_strikes
+            .saturating_add(1);
+        self.cars[car_index].penalty.track_limit_strikes = strikes;
         if strikes == 1 {
-            self.award_penalty(car, PenaltyKind::TrackLimitsWarning);
+            self.award_penalty(car_index, PenaltyKind::TrackLimitsWarning);
         } else if strikes >= TRACK_LIMITS_PENALTY_STRIKE {
-            self.award_penalty(car, PenaltyKind::TrackLimits);
+            self.award_penalty(car_index, PenaltyKind::TrackLimits);
         }
     }
 
     /// Rising-edge pit-lane speeding rule for one car: one penalty per
     /// speeding episode while the car is over the limit on dedicated lane
     /// tarmac (off the track ribbon, inside the pit corridor).
-    fn record_pit_speeding_state(&mut self, car: usize, speeding: bool) {
+    fn record_pit_speeding_state(&mut self, car_index: usize, speeding: bool) {
         if !speeding {
-            self.penalties[car].pit_speeding = false;
+            self.cars[car_index].penalty.pit_speeding = false;
             return;
         }
-        if self.penalties[car].pit_speeding {
+        if self.cars[car_index].penalty.pit_speeding {
             return;
         }
-        self.penalties[car].pit_speeding = true;
-        self.award_penalty(car, PenaltyKind::PitSpeeding);
+        self.cars[car_index].penalty.pit_speeding = true;
+        self.award_penalty(car_index, PenaltyKind::PitSpeeding);
     }
 
-    /// Race control checks for the player after its tick: track-limit strike
-    /// and pit-lane speeding. Beginner's Pit Assist owns the throttle in the
-    /// pit lane (and brakes automatically), so a Beginner is not penalised for
-    /// Pit Assist's speed settling.
-    fn update_player_penalties(&mut self) {
-        let snap = self.player.snapshot();
-        self.record_track_limit_state(0, snap.off_track);
+    /// Race control checks for one car after its tick: track-limit strike and
+    /// pit-lane speeding. Beginner's Pit Assist owns the throttle in the pit
+    /// lane (and brakes automatically), so that car is not penalised for Pit
+    /// Assist's speed settling.
+    fn update_car_penalties(&mut self, car_index: usize) {
         let limit_kmh = self.track.pit_lane_speed_limit_kmh();
-        let in_lane = snap.pit_phase != PitPhase::OnTrack;
-        let dedicated_lane = in_lane
-            && !self.track.is_on_track(snap.s_m, snap.d_m)
-            && self.track.in_pit_corridor(snap.x, snap.z);
-        let exempt = self.config.preset.assists().pit_assist;
+        let (off_track, dedicated_lane, exempt, speed_kmh) = {
+            let car = &self.cars[car_index];
+            match &car.driver {
+                Driver::Human { session, .. } => {
+                    let snap = session.snapshot();
+                    let in_lane = snap.pit_phase != PitPhase::OnTrack;
+                    let dedicated_lane = in_lane
+                        && !self.track.is_on_track(snap.s_m, snap.d_m)
+                        && self.track.in_pit_corridor(snap.x, snap.z);
+                    let exempt = session.config().preset.assists().pit_assist;
+                    (snap.off_track, dedicated_lane, exempt, snap.speed_kmh)
+                }
+                Driver::Ai(ai) => {
+                    let dedicated_lane = ai.pit_stage.in_lane()
+                        && !self.track.is_on_track(ai.track_point.s, ai.track_point.d)
+                        && self.track.in_pit_corridor(ai.car.state.x, ai.car.state.y);
+                    (ai.off_track, dedicated_lane, false, ai.car.speed_kmh())
+                }
+            }
+        };
         let speeding =
-            dedicated_lane && !exempt && snap.speed_kmh > limit_kmh + PIT_SPEEDING_TOLERANCE_KMH;
-        self.record_pit_speeding_state(0, speeding);
+            dedicated_lane && !exempt && speed_kmh > limit_kmh + PIT_SPEEDING_TOLERANCE_KMH;
+        self.record_track_limit_state(car_index, off_track);
+        self.record_pit_speeding_state(car_index, speeding);
     }
 
-    /// Race control checks for the 19 AI cars after their ticks. AI cars
-    /// follow the same track-limit and pit-speeding rules as the player.
-    fn update_ai_penalties(&mut self) {
-        let limit_kmh = self.track.pit_lane_speed_limit_kmh();
-        for index in 0..AI_CAR_COUNT {
-            let car = &self.ai[index];
-            let off_track = car.off_track;
-            let dedicated_lane = car.pit_stage.in_lane()
-                && !self.track.is_on_track(car.track_point.s, car.track_point.d)
-                && self.track.in_pit_corridor(car.car.state.x, car.car.state.y);
-            let speeding =
-                dedicated_lane && car.car.speed_kmh() > limit_kmh + PIT_SPEEDING_TOLERANCE_KMH;
-            self.record_track_limit_state(1 + index, off_track);
-            self.record_pit_speeding_state(1 + index, speeding);
-        }
-    }
-
-    /// Feeds the player's Overtake Mode the live gap in seconds to the nearest
-    /// car ahead (None when the player leads).
-    fn feed_overtake_gap(&mut self) {
-        let snap = self.player.snapshot();
+    /// Feeds every human car's Overtake Mode the live gap in seconds to the
+    /// nearest car ahead (None when it leads) from all other cars on track.
+    fn feed_overtake_gaps(&mut self) {
         let length = self.track.length_m();
-        let player_laps = snap.lap.saturating_sub(1);
-        let player_progress =
-            race_progress(player_laps, snap.s_m, self.player_roll_off_done, length);
-        let mut best: Option<f64> = None;
-        for car in &self.ai {
-            let progress = race_progress(
-                car.laps_completed,
-                car.track_point.s,
-                car.grid_roll_off_done,
-                length,
-            );
-            let ahead = progress - player_progress;
-            if ahead > 0.0 && best.is_none_or(|current| ahead < current) {
-                best = Some(ahead);
+        let count = self.cars.len();
+        let mut progress = [0.0_f64; RACE_CAR_COUNT];
+        let mut speed_ms = [0.0_f64; RACE_CAR_COUNT];
+        for index in 0..count {
+            let car = &self.cars[index];
+            let (laps, s_m, roll_off, speed_kmh) = match &car.driver {
+                Driver::Human { session, .. } => {
+                    let snap = session.snapshot();
+                    (
+                        snap.lap.saturating_sub(1),
+                        snap.s_m,
+                        car.roll_off_done,
+                        snap.speed_kmh,
+                    )
+                }
+                Driver::Ai(ai) => (
+                    ai.laps_completed,
+                    ai.track_point.s,
+                    ai.grid_roll_off_done,
+                    ai.car.speed_kmh(),
+                ),
+            };
+            progress[index] = race_progress(laps, s_m, roll_off, length);
+            if car.is_human() {
+                speed_ms[index] = speed_kmh / 3.6;
             }
         }
-        let gap_s = best.map(|ahead| ahead / (snap.speed_kmh / 3.6).max(15.0));
-        self.player.set_car_ahead_gap_s(gap_s);
+        for index in 0..count {
+            if !self.cars[index].is_human() || self.cars[index].dnf {
+                continue;
+            }
+            let my_progress = progress[index];
+            let mut best: Option<f64> = None;
+            for other in 0..count {
+                if other == index || self.cars[other].dnf {
+                    continue;
+                }
+                let ahead = progress[other] - my_progress;
+                if ahead > 0.0 && best.is_none_or(|current| ahead < current) {
+                    best = Some(ahead);
+                }
+            }
+            let gap_s = best.map(|ahead| ahead / speed_ms[index].max(15.0));
+            if let Driver::Human { session, .. } = &mut self.cars[index].driver {
+                session.set_car_ahead_gap_s(gap_s);
+            }
+        }
     }
 
-    /// Rebuilds the start-of-next-tick location cache for all 20 cars.
+    /// Rebuilds the start-of-next-tick location cache for every car.
     fn refresh_locs(&mut self) {
-        let snap = self.player.snapshot();
-        self.locs[0] = CarLoc {
-            s_m: snap.s_m,
-            d_m: snap.d_m,
-            speed_ms: snap.speed_kmh / 3.6,
-            on_track: snap.pit_phase == PitPhase::OnTrack,
-        };
-        for (index, car) in self.ai.iter().enumerate() {
-            self.locs[1 + index] = CarLoc {
-                s_m: car.track_point.s,
-                d_m: car.track_point.d,
-                speed_ms: car.car.speed(),
-                on_track: !car.pit_stage.in_lane(),
+        for index in 0..self.cars.len() {
+            let car = &self.cars[index];
+            let loc = match &car.driver {
+                Driver::Human { session, .. } => {
+                    let snap = session.snapshot();
+                    CarLoc {
+                        s_m: snap.s_m,
+                        d_m: snap.d_m,
+                        speed_ms: snap.speed_kmh / 3.6,
+                        on_track: !car.dnf && snap.pit_phase == PitPhase::OnTrack,
+                    }
+                }
+                Driver::Ai(ai) => CarLoc {
+                    s_m: ai.track_point.s,
+                    d_m: ai.track_point.d,
+                    speed_ms: ai.car.speed(),
+                    on_track: !car.dnf && !ai.pit_stage.in_lane(),
+                },
             };
+            self.locs[index] = loc;
         }
     }
 
@@ -1237,7 +1809,7 @@ impl RaceSession {
     /// separates overlapping bodies, applies a restitution impulse along the
     /// contact normal and Aero damage above the impact threshold.
     fn resolve_contacts(&mut self) {
-        let player_snap = self.player.snapshot();
+        let count = self.cars.len();
         let mut bodies = [ContactBody {
             x: 0.0,
             z: 0.0,
@@ -1246,36 +1818,43 @@ impl RaceSession {
             vz: 0.0,
             in_pit: false,
         }; RACE_CAR_COUNT];
-        {
-            let speed = player_snap.speed_kmh / 3.6;
-            let (sin_yaw, cos_yaw) = player_snap.yaw.sin_cos();
-            bodies[0] = ContactBody {
-                x: player_snap.x,
-                z: player_snap.z,
-                yaw: player_snap.yaw,
-                vx: speed * cos_yaw,
-                vz: speed * sin_yaw,
-                in_pit: player_snap.pit_phase != PitPhase::OnTrack,
-            };
-        }
-        for (index, car) in self.ai.iter().enumerate() {
-            let s = &car.car.state;
-            let (sin_yaw, cos_yaw) = s.yaw.sin_cos();
-            bodies[1 + index] = ContactBody {
-                x: s.x,
-                z: s.y,
-                yaw: s.yaw,
-                vx: s.u * cos_yaw - s.v * sin_yaw,
-                vz: s.u * sin_yaw + s.v * cos_yaw,
-                in_pit: car.pit_stage.in_lane(),
+        for index in 0..count {
+            let car = &self.cars[index];
+            bodies[index] = match &car.driver {
+                Driver::Human { session, .. } => {
+                    let snap = session.snapshot();
+                    let speed = snap.speed_kmh / 3.6;
+                    let (sin_yaw, cos_yaw) = snap.yaw.sin_cos();
+                    ContactBody {
+                        x: snap.x,
+                        z: snap.z,
+                        yaw: snap.yaw,
+                        vx: speed * cos_yaw,
+                        vz: speed * sin_yaw,
+                        in_pit: car.dnf || snap.pit_phase != PitPhase::OnTrack,
+                    }
+                }
+                Driver::Ai(ai) => {
+                    let s = &ai.car.state;
+                    let (sin_yaw, cos_yaw) = s.yaw.sin_cos();
+                    ContactBody {
+                        x: s.x,
+                        z: s.y,
+                        yaw: s.yaw,
+                        vx: s.u * cos_yaw - s.v * sin_yaw,
+                        vz: s.u * sin_yaw + s.v * cos_yaw,
+                        in_pit: car.dnf || ai.pit_stage.in_lane(),
+                    }
+                }
             };
         }
         let initial = bodies;
         let mut closing = [0.0_f64; RACE_CAR_COUNT];
-        for a in 0..RACE_CAR_COUNT {
-            for b in (a + 1)..RACE_CAR_COUNT {
+        for a in 0..count {
+            for b in (a + 1)..count {
+                let pair = a * count + b;
                 if bodies[a].in_pit || bodies[b].in_pit {
-                    self.contact_active[a][b] = false;
+                    self.contact_active[pair] = false;
                     continue;
                 }
                 let dx = bodies[a].x - bodies[b].x;
@@ -1285,13 +1864,13 @@ impl RaceSession {
                 } else {
                     deepest_overlap(&bodies[a], &bodies[b])
                 };
-                let was_active = self.contact_active[a][b];
-                self.contact_active[a][b] = overlap.is_some();
+                let was_active = self.contact_active[pair];
+                self.contact_active[pair] = overlap.is_some();
                 let Some((nx, nz, penetration)) = overlap else {
                     continue;
                 };
-                self.contacts[a] = self.contacts[a].saturating_add(1);
-                self.contacts[b] = self.contacts[b].saturating_add(1);
+                self.cars[a].contacts = self.cars[a].contacts.saturating_add(1);
+                self.cars[b].contacts = self.cars[b].contacts.saturating_add(1);
                 let half = 0.5 * penetration;
                 bodies[a].x += nx * half;
                 bodies[a].z += nz * half;
@@ -1304,7 +1883,7 @@ impl RaceSession {
                     // A new contact episode is a collision: the car with the
                     // larger speed towards the other is at fault (+5 s, or
                     // +10 s when the closing speed is a heavy hit).
-                    if !was_active && self.tick >= self.contact_ready_tick[a][b] {
+                    if !was_active && self.tick >= self.contact_ready_tick[pair] {
                         let approach_a = -(bodies[a].vx * nx + bodies[a].vz * nz);
                         let approach_b = bodies[b].vx * nx + bodies[b].vz * nz;
                         let fault = if approach_a > approach_b { a } else { b };
@@ -1314,7 +1893,7 @@ impl RaceSession {
                             PenaltyKind::Collision
                         };
                         self.award_penalty(fault, kind);
-                        self.contact_ready_tick[a][b] = self.tick + CONTACT_PENALTY_COOLDOWN_TICKS;
+                        self.contact_ready_tick[pair] = self.tick + CONTACT_PENALTY_COOLDOWN_TICKS;
                     }
                     // Equal masses: each car changes velocity by (1 + e) / 2 * closing.
                     let dv = 0.5 * (1.0 + CONTACT_RESTITUTION) * closing_speed;
@@ -1327,7 +1906,8 @@ impl RaceSession {
                 }
             }
         }
-        for index in 0..RACE_CAR_COUNT {
+        let track = &self.track;
+        for index in 0..count {
             let body = bodies[index];
             let start = initial[index];
             let closing_speed = closing[index];
@@ -1342,196 +1922,176 @@ impl RaceSession {
             let dvz = body.vz - start.vz;
             let dx = body.x - start.x;
             let dz = body.z - start.z;
-            if index == 0 {
-                if changed {
-                    self.player.apply_contact(closing_speed, dvx, dvz, dx, dz);
+            match &mut self.cars[index].driver {
+                Driver::Human { session, .. } => {
+                    if changed {
+                        session.apply_contact(closing_speed, dvx, dvz, dx, dz);
+                    }
                 }
-            } else {
-                let car = &mut self.ai[index - 1];
-                if changed {
-                    car.car.apply_world_impulse(dvx, dvz, dx, dz);
-                }
-                if closing_speed >= AERO_DAMAGE_MIN_IMPACT_MS {
-                    car.car.apply_impact(closing_speed);
-                }
-                if changed {
-                    let near_s = car.track_point.s;
-                    car.track_point =
-                        self.track
-                            .project_near(car.car.state.x, car.car.state.y, near_s);
+                Driver::Ai(ai) => {
+                    if changed {
+                        ai.car.apply_world_impulse(dvx, dvz, dx, dz);
+                    }
+                    if closing_speed >= AERO_DAMAGE_MIN_IMPACT_MS {
+                        ai.car.apply_impact(closing_speed);
+                    }
+                    if changed {
+                        let near_s = ai.track_point.s;
+                        ai.track_point = track.project_near(ai.car.state.x, ai.car.state.y, near_s);
+                    }
                 }
             }
         }
     }
 
-    /// Snapshot of the race for the HUD, presenters and tests.
+    /// Snapshot of the race for the viewer in seat 0. In a solo race this is
+    /// the player; `snapshot_for(seat)` selects another human seat's view.
     pub fn snapshot(&self) -> RaceSnapshot {
+        self.snapshot_for(0)
+    }
+
+    /// Snapshot of the race for `seat`'s viewer: `is_player` marks that seat's
+    /// car; `player`, `player_position`, `player_gap_ahead_ms`, launch and
+    /// jump-start fields all describe that viewer's car. An unknown seat
+    /// falls back to seat 0's view.
+    pub fn snapshot_for(&self, seat: u8) -> RaceSnapshot {
+        let count = self.cars.len();
         let length = self.track.length_m();
-        let mut player_snap = self.player.snapshot();
         let before_lights = matches!(self.phase, RacePhase::PreStart | RacePhase::Lights { .. });
         let lights_lit = match self.phase {
             RacePhase::Lights { lit } => lit,
             _ => 0,
         };
-        if before_lights {
-            player_snap.rpm = self.player_launch.rev_rpm;
-            player_snap.gear = 1;
-            player_snap.current_lap_ms = 0;
-            player_snap.last_lap_ms = None;
-            player_snap.best_lap_ms = None;
-            player_snap.sector_times = [None; 3];
-            player_snap.delta_ms = None;
-            if !self.player_launch.clutch_out {
-                player_snap.speed_kmh = 0.0;
-                player_snap.throttle = 0.0;
-                player_snap.brake = 0.0;
+        let viewer_index = self.human_index(seat).unwrap_or(0);
+        let mut viewer_snapshot: Option<SessionSnapshot> = None;
+        let mut cars: Vec<RaceCarSnapshot> = Vec::with_capacity(count);
+        let mut progress: Vec<f64> = Vec::with_capacity(count);
+        for (index, car) in self.cars.iter().enumerate() {
+            match &car.driver {
+                Driver::Human {
+                    session, launch, ..
+                } => {
+                    let mut snap = session.snapshot();
+                    if before_lights {
+                        snap.rpm = launch.rev_rpm;
+                        snap.gear = 1;
+                        snap.current_lap_ms = 0;
+                        snap.last_lap_ms = None;
+                        snap.best_lap_ms = None;
+                        snap.sector_times = [None; SECTOR_COUNT];
+                        snap.delta_ms = None;
+                        if !launch.clutch_out {
+                            snap.speed_kmh = 0.0;
+                            snap.throttle = 0.0;
+                            snap.brake = 0.0;
+                        }
+                    }
+                    if index == viewer_index {
+                        viewer_snapshot = Some(snap);
+                    }
+                    let laps = car.laps_completed();
+                    let finish_time_ms = car.finish_time_ms();
+                    progress.push(race_progress(laps, snap.s_m, car.roll_off_done(), length));
+                    cars.push(RaceCarSnapshot {
+                        index: car.index,
+                        is_player: index == viewer_index,
+                        name: Cow::Borrowed(car.name),
+                        team: car.team,
+                        team_name: roster::selected_team(car.team).name,
+                        x: snap.x,
+                        z: snap.z,
+                        yaw: snap.yaw,
+                        s_m: snap.s_m,
+                        d_m: snap.d_m,
+                        speed_kmh: snap.speed_kmh,
+                        steer_angle: snap.steer_angle,
+                        gear: snap.gear,
+                        compound: snap.compound,
+                        tyre_wear: snap.tyre_wear,
+                        aero_mode: snap.aero_mode,
+                        laps_completed: laps,
+                        position: 1,
+                        finished: finish_time_ms.is_some(),
+                        finish_time_ms,
+                        penalty_ms: car.penalty.penalty_ms,
+                        final_time_ms: finish_time_ms
+                            .map(|ms| ms.saturating_add(car.penalty.penalty_ms)),
+                        track_limit_strikes: car.penalty.track_limit_strikes,
+                        last_lap_ms: snap.last_lap_ms,
+                        best_lap_ms: snap.best_lap_ms,
+                        gap_ahead_ms: None,
+                        pit_phase: car.pit_phase(),
+                        pit_stops: car.pit_stops(),
+                        in_pit_lane: car.in_lane(),
+                        off_track: car.off_track(),
+                        off_track_ticks: car.off_track_ticks(),
+                        wheelspin: snap.wheelspin,
+                        front_lock: snap.front_lock,
+                        aero_damage: snap.aero_damage,
+                        high_wear: snap.tyre_wear >= HIGH_WEAR_THRESHOLD,
+                        mistakes: 0,
+                        contacts: car.contacts,
+                        dnf: car.dnf,
+                    });
+                }
+                Driver::Ai(ai) => {
+                    let laps = car.laps_completed();
+                    let finish_time_ms = car.finish_time_ms();
+                    progress.push(race_progress(
+                        laps,
+                        ai.track_point.s,
+                        car.roll_off_done(),
+                        length,
+                    ));
+                    cars.push(RaceCarSnapshot {
+                        index: car.index,
+                        is_player: false,
+                        name: Cow::Borrowed(car.name),
+                        team: car.team,
+                        team_name: roster::selected_team(car.team).name,
+                        x: ai.car.state.x,
+                        z: ai.car.state.y,
+                        yaw: ai.car.state.yaw,
+                        s_m: ai.track_point.s,
+                        d_m: ai.track_point.d,
+                        speed_kmh: ai.car.speed_kmh(),
+                        steer_angle: ai.last_controls.steer_angle,
+                        gear: ai.car.state.gear,
+                        compound: ai.car.compound,
+                        tyre_wear: ai.car.tyre_wear,
+                        aero_mode: ai.car.state.aero_mode,
+                        laps_completed: laps,
+                        position: 1,
+                        finished: finish_time_ms.is_some(),
+                        finish_time_ms,
+                        penalty_ms: car.penalty.penalty_ms,
+                        final_time_ms: finish_time_ms
+                            .map(|ms| ms.saturating_add(car.penalty.penalty_ms)),
+                        track_limit_strikes: car.penalty.track_limit_strikes,
+                        last_lap_ms: ai.last_lap_ms,
+                        best_lap_ms: ai.best_lap_ms,
+                        gap_ahead_ms: None,
+                        pit_phase: car.pit_phase(),
+                        pit_stops: car.pit_stops(),
+                        in_pit_lane: car.in_lane(),
+                        off_track: car.off_track(),
+                        off_track_ticks: car.off_track_ticks(),
+                        wheelspin: ai_wheelspin(&ai.car, ai.last_controls.throttle),
+                        front_lock: ai_front_lock(&ai.car),
+                        aero_damage: ai.car.aero_damage,
+                        high_wear: ai.car.tyre_wear >= HIGH_WEAR_THRESHOLD,
+                        mistakes: ai.driver.mistakes_started(),
+                        contacts: car.contacts,
+                        dnf: car.dnf,
+                    });
+                }
             }
         }
-        let player_laps = player_snap.lap.saturating_sub(1);
-        let mut cars = [RaceCarSnapshot {
-            index: 0,
-            is_player: true,
-            name: "",
-            team: 0,
-            team_name: "",
-            x: 0.0,
-            z: 0.0,
-            yaw: 0.0,
-            s_m: 0.0,
-            d_m: 0.0,
-            speed_kmh: 0.0,
-            steer_angle: 0.0,
-            gear: 1,
-            compound: self.config.compound,
-            tyre_wear: 0.0,
-            aero_mode: AeroMode::Corner,
-            laps_completed: 0,
-            position: 1,
-            finished: false,
-            finish_time_ms: None,
-            penalty_ms: 0,
-            final_time_ms: None,
-            track_limit_strikes: 0,
-            last_lap_ms: None,
-            best_lap_ms: None,
-            gap_ahead_ms: None,
-            pit_phase: PitPhase::OnTrack,
-            pit_stops: 0,
-            in_pit_lane: false,
-            off_track: false,
-            off_track_ticks: 0,
-            wheelspin: false,
-            front_lock: false,
-            aero_damage: AeroDamage::default(),
-            high_wear: false,
-            mistakes: 0,
-            contacts: 0,
-        }; RACE_CAR_COUNT];
-        let player_team = roster::selected_team(self.config.team);
-        cars[0] = RaceCarSnapshot {
-            index: 0,
-            is_player: true,
-            name: "",
-            team: self.config.team,
-            team_name: player_team.name,
-            x: player_snap.x,
-            z: player_snap.z,
-            yaw: player_snap.yaw,
-            s_m: player_snap.s_m,
-            d_m: player_snap.d_m,
-            speed_kmh: player_snap.speed_kmh,
-            steer_angle: player_snap.steer_angle,
-            gear: player_snap.gear,
-            compound: player_snap.compound,
-            tyre_wear: player_snap.tyre_wear,
-            aero_mode: player_snap.aero_mode,
-            laps_completed: player_laps,
-            position: 1,
-            finished: self.player_finish_time_ms.is_some(),
-            finish_time_ms: self.player_finish_time_ms,
-            penalty_ms: self.penalties[0].penalty_ms,
-            final_time_ms: self
-                .player_finish_time_ms
-                .map(|ms| ms.saturating_add(self.penalties[0].penalty_ms)),
-            track_limit_strikes: self.penalties[0].track_limit_strikes,
-            last_lap_ms: player_snap.last_lap_ms,
-            best_lap_ms: player_snap.best_lap_ms,
-            gap_ahead_ms: None,
-            pit_phase: player_snap.pit_phase,
-            pit_stops: self.player_pit_stops,
-            in_pit_lane: player_snap.pit_phase != PitPhase::OnTrack,
-            off_track: player_snap.off_track,
-            off_track_ticks: self.player_off_track_ticks,
-            wheelspin: player_snap.wheelspin,
-            front_lock: player_snap.front_lock,
-            aero_damage: player_snap.aero_damage,
-            high_wear: player_snap.tyre_wear >= HIGH_WEAR_THRESHOLD,
-            mistakes: 0,
-            contacts: self.contacts[0],
-        };
-        for (index, car) in self.ai.iter().enumerate() {
-            cars[1 + index] = RaceCarSnapshot {
-                index: (1 + index) as u8,
-                is_player: false,
-                name: car.name,
-                team: car.team,
-                team_name: roster::selected_team(car.team).name,
-                x: car.car.state.x,
-                z: car.car.state.y,
-                yaw: car.car.state.yaw,
-                s_m: car.track_point.s,
-                d_m: car.track_point.d,
-                speed_kmh: car.car.speed_kmh(),
-                steer_angle: car.last_controls.steer_angle,
-                gear: car.car.state.gear,
-                compound: car.car.compound,
-                tyre_wear: car.car.tyre_wear,
-                aero_mode: car.car.state.aero_mode,
-                laps_completed: car.laps_completed,
-                position: 1,
-                finished: car.finish_time_ms.is_some(),
-                finish_time_ms: car.finish_time_ms,
-                penalty_ms: self.penalties[1 + index].penalty_ms,
-                final_time_ms: car
-                    .finish_time_ms
-                    .map(|ms| ms.saturating_add(self.penalties[1 + index].penalty_ms)),
-                track_limit_strikes: self.penalties[1 + index].track_limit_strikes,
-                last_lap_ms: car.last_lap_ms,
-                best_lap_ms: car.best_lap_ms,
-                gap_ahead_ms: None,
-                pit_phase: car.pit_stage.snapshot_phase(),
-                pit_stops: car.pit_stops,
-                in_pit_lane: car.pit_stage.in_lane(),
-                off_track: car.off_track,
-                off_track_ticks: car.off_track_ticks,
-                wheelspin: ai_wheelspin(&car.car, car.last_controls.throttle),
-                front_lock: ai_front_lock(&car.car),
-                aero_damage: car.car.aero_damage,
-                high_wear: car.car.tyre_wear >= HIGH_WEAR_THRESHOLD,
-                mistakes: car.driver.mistakes_started(),
-                contacts: self.contacts[1 + index],
-            };
-        }
+        let player_snap = viewer_snapshot.expect("every race has a human car for the viewer seat");
 
         // Running order: finished cars by final time including penalties, then
-        // unfinished cars by progress from the grid (laps completed, then
-        // distance along the lap; the roll-off crossing keeps progress continuous).
-        let mut progress = [0.0_f64; RACE_CAR_COUNT];
-        progress[0] = race_progress(
-            player_laps,
-            player_snap.s_m,
-            self.player_roll_off_done,
-            length,
-        );
-        for (index, car) in self.ai.iter().enumerate() {
-            progress[1 + index] = race_progress(
-                car.laps_completed,
-                car.track_point.s,
-                car.grid_roll_off_done,
-                length,
-            );
-        }
-        let mut order: [u8; RACE_CAR_COUNT] = std::array::from_fn(|index| index as u8);
+        // unfinished cars by progress from the grid; DNF cars always last.
+        let mut order: Vec<u8> = (0..count as u8).collect();
         order.sort_by(|&a, &b| {
             let ia = usize::from(a);
             let ib = usize::from(b);
@@ -1542,17 +2102,22 @@ impl RaceSession {
         for (rank, &car_index) in order.iter().enumerate() {
             cars[usize::from(car_index)].position = (rank + 1) as u8;
         }
-        for rank in 1..RACE_CAR_COUNT {
+        for rank in 1..count {
             let ahead_index = usize::from(order[rank - 1]);
             let me_index = usize::from(order[rank]);
-            let ahead = cars[ahead_index];
-            let me = cars[me_index];
-            let gap = match (ahead.final_time_ms, me.final_time_ms) {
+            if cars[me_index].dnf {
+                cars[me_index].gap_ahead_ms = None;
+                continue;
+            }
+            let gap = match (
+                cars[ahead_index].final_time_ms,
+                cars[me_index].final_time_ms,
+            ) {
                 (Some(ahead_ms), Some(me_ms)) => Some(me_ms.saturating_sub(ahead_ms)),
                 (Some(_), None) => None,
                 _ => {
                     let distance = (progress[ahead_index] - progress[me_index]).max(0.0);
-                    let speed = (me.speed_kmh / 3.6).max(25.0);
+                    let speed = (cars[me_index].speed_kmh / 3.6).max(25.0);
                     Some((distance / speed * 1000.0).round() as u64)
                 }
             };
@@ -1582,7 +2147,13 @@ impl RaceSession {
         } else {
             0
         };
-        let launch_rpm = self.player_launch.rev_rpm;
+        let viewer_car = &self.cars[viewer_index];
+        let (launch_rpm, jump_start_tick) = match &viewer_car.driver {
+            Driver::Human { launch, .. } => (launch.rev_rpm, viewer_car.jump_start_tick),
+            Driver::Ai(_) => (0.0, None),
+        };
+        let player_position = cars[viewer_index].position;
+        let player_gap_ahead_ms = cars[viewer_index].gap_ahead_ms;
         RaceSnapshot {
             tick: self.tick,
             phase: self.phase,
@@ -1594,19 +2165,146 @@ impl RaceSession {
             player: player_snap,
             cars,
             order,
-            player_position: cars[0].position,
-            player_gap_ahead_ms: cars[0].gap_ahead_ms,
+            player_position,
+            player_gap_ahead_ms,
             lights_lit,
             pre_start_remaining_ms,
             launch_rpm,
             launch_band: before_lights
                 && (LAUNCH_OPTIMAL_LOW_RPM..=LAUNCH_OPTIMAL_HIGH_RPM).contains(&launch_rpm),
-            jump_start: self.jump_start_tick.is_some(),
-            jump_start_tick: self.jump_start_tick,
+            jump_start: jump_start_tick.is_some(),
+            jump_start_tick,
             fastest_lap_ms,
             fastest_lap_car,
             last_notice: self.last_notice,
         }
+    }
+
+    /// Hash of the complete race state for replay and debugging: every car's
+    /// full session or AI state, race-control penalties and contact latches,
+    /// start-light schedule, launch state, finish flags and the running order.
+    pub fn state_hash(&self) -> u64 {
+        let mut fnv = Fnv::new();
+        let config = &self.config;
+        for value in [
+            u64::from(config.preset.as_u8()),
+            u64::from(config.calibration.as_u8()),
+            u64::from(config.substeps),
+            config.seed,
+            u64::from(config.weather.as_u8()),
+            u64::from(config.compound.as_u8()),
+            u64::from(config.distance.as_u8()),
+            u64::from(config.difficulty.as_u8()),
+            u64::from(config.team),
+            u64::from(config.grid_slot),
+            u64::from(self.total_laps),
+            u64::from(self.live),
+        ] {
+            fnv.write_u64(value);
+        }
+        for tick in self.lights_on_at {
+            fnv.write_u64(tick);
+        }
+        fnv.write_u64(self.lights_out_at);
+        fnv.write_u64(u64::from(self.phase.as_u8()));
+        fnv.write_u64(self.tick);
+        fnv.write_u64(self.race_start_tick);
+        hash_option_u64(&mut fnv, self.grace_end_race_tick);
+        match self.last_notice {
+            Some(notice) => {
+                fnv.write_u64(1);
+                fnv.write_u64(notice.kind.time_ms());
+                fnv.write_u64(u64::from(notice.car));
+                fnv.write_u64(notice.time_ms);
+                fnv.write_u64(notice.tick);
+            }
+            None => fnv.write_u64(0),
+        }
+        fnv.write_u64(self.cars.len() as u64);
+        fnv.write_u64(self.contact_active.len() as u64);
+        for &active in &self.contact_active {
+            fnv.write_u64(u64::from(active));
+        }
+        for &ready in &self.contact_ready_tick {
+            fnv.write_u64(ready);
+        }
+        for loc in &self.locs {
+            fnv.write_f64(loc.s_m);
+            fnv.write_f64(loc.d_m);
+            fnv.write_f64(loc.speed_ms);
+            fnv.write_u64(u64::from(loc.on_track));
+        }
+        for car in &self.cars {
+            fnv.write_u64(u64::from(car.index));
+            hash_str(&mut fnv, car.name);
+            fnv.write_u64(u64::from(car.team));
+            fnv.write_f64(car.grid.0);
+            fnv.write_f64(car.grid.1);
+            fnv.write_u64(u64::from(car.roll_off_done));
+            hash_option_u64(&mut fnv, car.finish_time_ms);
+            fnv.write_u64(u64::from(car.pit_stops));
+            fnv.write_u64(u64::from(car.was_stopped));
+            fnv.write_u64(car.off_track_ticks);
+            hash_option_u64(&mut fnv, car.jump_start_tick);
+            fnv.write_u64(u64::from(car.dnf));
+            fnv.write_u64(u64::from(car.contacts));
+            fnv.write_u64(car.penalty.penalty_ms);
+            fnv.write_u64(u64::from(car.penalty.track_limit_strikes));
+            fnv.write_u64(u64::from(car.penalty.off_track));
+            fnv.write_u64(u64::from(car.penalty.pit_speeding));
+            match &car.driver {
+                Driver::Human {
+                    seat,
+                    session,
+                    launch,
+                } => {
+                    fnv.write_u64(0);
+                    fnv.write_u64(u64::from(*seat));
+                    fnv.write_f64(launch.rev_rpm);
+                    fnv.write_u64(u64::from(launch.clutch_out));
+                    fnv.write_u64(u64::from(launch.brake_was_held));
+                    fnv.write_u64(u64::from(launch.moved_before_start));
+                    fnv.write_u64(session.full_state_hash());
+                }
+                Driver::Ai(ai) => {
+                    fnv.write_u64(1);
+                    hash_str(&mut fnv, ai.name);
+                    fnv.write_u64(u64::from(ai.team));
+                    ai.driver.write_hash(&mut fnv);
+                    ai.rng.write_hash(&mut fnv);
+                    ai.car.write_state_hash(&mut fnv);
+                    fnv.write_u64(u64::from(ai.substeps));
+                    fnv.write_f64(ai.track_point.s);
+                    fnv.write_f64(ai.track_point.d);
+                    fnv.write_u64(ai.launch_at_tick);
+                    fnv.write_u64(u64::from(ai.grid_roll_off_done));
+                    fnv.write_u64(u64::from(ai.laps_completed));
+                    fnv.write_u64(ai.lap_start_race_tick);
+                    hash_option_u64(&mut fnv, ai.last_lap_ms);
+                    hash_option_u64(&mut fnv, ai.best_lap_ms);
+                    hash_option_u64(&mut fnv, ai.finish_time_ms);
+                    fnv.write_u64(u64::from(ai.pit_stage as u8));
+                    fnv.write_u64(u64::from(ai.pit_requested));
+                    fnv.write_u64(u64::from(ai.pit_box_slot));
+                    fnv.write_u64(u64::from(ai.pit_stop_ticks));
+                    fnv.write_u64(u64::from(ai.pit_stops));
+                    fnv.write_u64(u64::from(ai.off_track));
+                    fnv.write_u64(ai.off_track_ticks);
+                    fnv.write_f64(ai.last_controls.throttle);
+                    fnv.write_f64(ai.last_controls.brake);
+                    fnv.write_f64(ai.last_controls.steer_angle);
+                    fnv.write_u64(u64::from(ai.last_controls.boost));
+                    fnv.write_u64(u64::from(ai.last_controls.shift_up));
+                    fnv.write_u64(u64::from(ai.last_controls.shift_down));
+                }
+            }
+        }
+        let snapshot = self.snapshot_for(0);
+        fnv.write_u64(snapshot.order.len() as u64);
+        for &index in &snapshot.order {
+            fnv.write_u64(u64::from(index));
+        }
+        fnv.finish()
     }
 }
 
@@ -1621,7 +2319,7 @@ impl AiCar {
         &mut self,
         track: &TrackGeometry,
         corners: &[crate::track::Corner],
-        locs: &[CarLoc; RACE_CAR_COUNT],
+        locs: &[CarLoc],
         car_index: usize,
         t: u64,
         race_tick: u64,
@@ -1870,6 +2568,42 @@ fn launch_outcome(rev_rpm: f64) -> LaunchOutcome {
     }
 }
 
+/// Seeded start-light schedule: five lights one second apart after the
+/// pre-start window, then a random hold between `LIGHTS_HOLD_MIN_S` and
+/// `LIGHTS_HOLD_MAX_S`.
+fn start_lights(seed: u64) -> ([u64; 5], u64) {
+    let mut lights_rng = RaceRng::new(seed ^ 0x4c49_4748_5453_0001);
+    let hold_min_ticks = (LIGHTS_HOLD_MIN_S * 1000.0 / TICK_MS as f64).round() as u64;
+    let hold_max_ticks = (LIGHTS_HOLD_MAX_S * 1000.0 / TICK_MS as f64).round() as u64;
+    let hold_ticks = hold_min_ticks + lights_rng.below(hold_max_ticks - hold_min_ticks + 1);
+    let lights_on_at = [
+        PRE_START_TICKS,
+        PRE_START_TICKS + LIGHT_INTERVAL_TICKS,
+        PRE_START_TICKS + 2 * LIGHT_INTERVAL_TICKS,
+        PRE_START_TICKS + 3 * LIGHT_INTERVAL_TICKS,
+        PRE_START_TICKS + 4 * LIGHT_INTERVAL_TICKS,
+    ];
+    let lights_out_at = lights_on_at[4] + hold_ticks;
+    (lights_on_at, lights_out_at)
+}
+
+/// Writes an optional u64 into the shared FNV hasher.
+fn hash_option_u64(fnv: &mut Fnv, value: Option<u64>) {
+    match value {
+        Some(value) => {
+            fnv.write_u64(1);
+            fnv.write_u64(value);
+        }
+        None => fnv.write_u64(0),
+    }
+}
+
+/// Writes a length-prefixed string into the shared FNV hasher.
+fn hash_str(fnv: &mut Fnv, value: &str) {
+    fnv.write_u64(value.len() as u64);
+    fnv.write(value.as_bytes());
+}
+
 /// Grid pose for a 1-based slot on `track`.
 struct GridPose {
     x: f64,
@@ -1982,8 +2716,15 @@ fn race_progress(laps_completed: u32, s_m: f64, roll_off_done: bool, length_m: f
 
 /// Running-order comparison: finished cars by finish time, then unfinished
 /// cars by laps completed; the caller breaks remaining ties by progress from
-/// the grid and then by car index.
+/// the grid and then by car index. DNF cars always rank behind running and
+/// finished cars and sort among themselves by car index.
 fn compare_running(a: &RaceCarSnapshot, b: &RaceCarSnapshot) -> Ordering {
+    match (a.dnf, b.dnf) {
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (true, true) => return a.index.cmp(&b.index),
+        (false, false) => {}
+    }
     match (a.final_time_ms, b.final_time_ms) {
         (Some(ta), Some(tb)) => ta.cmp(&tb).then_with(|| a.index.cmp(&b.index)),
         (Some(_), None) => Ordering::Less,

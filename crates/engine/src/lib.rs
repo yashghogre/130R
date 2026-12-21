@@ -43,8 +43,9 @@ pub use qualifying::{
     QualifyingEntry, QualifyingPhase, QualifyingResult, QualifyingSession, QualifyingSnapshot,
 };
 pub use race::{
+    HumanCheckpoint, LIVE_FINISH_GRACE_MS, LIVE_PIT_BOX_SLOTS, MAX_LIVE_SEATS, MIN_LIVE_SEATS,
     PenaltyKind, PenaltyNotice, RaceCarSnapshot, RaceConfig, RaceDistance, RacePhase, RaceSession,
-    RaceSnapshot, official_lap_count,
+    RaceSnapshot, SeatConfig, official_lap_count,
 };
 pub use records::{Ghost, LapRecord, RECORDS_SCHEMA_VERSION, RecordKey, Records};
 pub use roster::{

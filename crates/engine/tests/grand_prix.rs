@@ -726,7 +726,7 @@ fn assert_grid_matches_qualifying(
 ) {
     let snap = race.snapshot();
     for entry in &result.entries {
-        let car = snap.cars[usize::from(entry.car)];
+        let car = &snap.cars[usize::from(entry.car)];
         let slot = track
             .pack()
             .grid_slots

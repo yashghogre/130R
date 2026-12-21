@@ -10,7 +10,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use engine::RACE_CAR_COUNT;
 use engine::career::{CAREER_ROUND_COUNT, points_for_position};
 use engine::input::{Action, ActionState, Bindings, Layout};
 use engine::log::TrackId;
@@ -679,7 +678,7 @@ fn run_text_loop(
     let max_gap_ns = MAX_FRAME_GAP_MS * 1_000_000;
     let mut last_frame = Instant::now();
     let mut prev = race.snapshot();
-    let mut current = prev;
+    let mut current = prev.clone();
     let audio = AudioSession::start(settings);
     audio.publish(current.player);
 
@@ -972,9 +971,11 @@ fn draw_textmode(
 ) -> io::Result<()> {
     view.grid.clear();
     view.map.blit(&mut view.grid);
-    for index in 1..RACE_CAR_COUNT {
-        let car = current.cars[index];
-        let pose = interpolate_car_pose(&prev.cars[index], &car, alpha);
+    for (index, car) in current.cars.iter().enumerate() {
+        if car.is_player {
+            continue;
+        }
+        let pose = interpolate_car_pose(&prev.cars[index], car, alpha);
         view.map
             .draw_car_with_ink(&mut view.grid, &pose, team_ink(car.team));
     }
@@ -1099,10 +1100,14 @@ struct RaceRow {
 }
 
 fn race_rows(snapshot: &RaceSnapshot, player_name: &str) -> Vec<RaceRow> {
-    let winner_time = snapshot.cars[usize::from(snapshot.order[0])].final_time_ms;
-    let mut rows = Vec::with_capacity(RACE_CAR_COUNT);
+    let winner_time = snapshot
+        .order
+        .first()
+        .and_then(|&car_index| snapshot.cars.get(usize::from(car_index)))
+        .and_then(|car| car.final_time_ms);
+    let mut rows = Vec::with_capacity(snapshot.order.len());
     for (rank, &car_index) in snapshot.order.iter().enumerate() {
-        let car = snapshot.cars[usize::from(car_index)];
+        let car = &snapshot.cars[usize::from(car_index)];
         let name = if car.is_player {
             player_name.to_string()
         } else {
@@ -1114,6 +1119,7 @@ fn race_rows(snapshot: &RaceSnapshot, player_name: &str) -> Vec<RaceRow> {
                 Some(winner) => format!("+{:.3} s", ms.saturating_sub(winner) as f64 / 1000.0),
                 None => format_race_time(ms),
             },
+            None if car.dnf => "DNF".to_string(),
             None => {
                 let laps_down = snapshot
                     .total_laps
@@ -1206,7 +1212,7 @@ fn race_gap_text(player: &RaceRow) -> String {
 
 fn fastest_lap(snapshot: &RaceSnapshot, player_name: &str) -> Option<(String, u8, String)> {
     let ms = snapshot.fastest_lap_ms?;
-    let car = snapshot.cars[usize::from(snapshot.fastest_lap_car?)];
+    let car = &snapshot.cars[usize::from(snapshot.fastest_lap_car?)];
     let name = if car.is_player {
         player_name.to_string()
     } else {
@@ -2261,7 +2267,7 @@ mod tests {
     use crate::textmode::{ColourMode, Grid};
     use engine::RACE_CAR_COUNT;
     use engine::car::{Compound, WeatherPreset};
-    use engine::input::{ActionState, Preset};
+    use engine::input::{ActionState, Preset, SteeringCalibration};
     use engine::log::TrackId;
     use engine::profile::Settings;
     use engine::qualifying::{QualifyingEntry, QualifyingResult};
@@ -2432,6 +2438,81 @@ mod tests {
     }
 
     #[test]
+    fn live_two_seat_results_render_two_rows_and_seat_denominator() {
+        let track = load_track(TrackId::Monza).expect("Monza pack loads");
+        let seats = [
+            engine::SeatConfig {
+                team: 0,
+                preset: Preset::Beginner,
+                calibration: SteeringCalibration::X,
+                compound: Compound::Medium,
+            },
+            engine::SeatConfig {
+                team: 4,
+                preset: Preset::Beginner,
+                calibration: SteeringCalibration::X,
+                compound: Compound::Medium,
+            },
+        ];
+        let config = RaceConfig {
+            weather: WeatherPreset::Dry,
+            ..RaceConfig::default()
+        };
+        let mut race = RaceSession::new_live(track.clone(), config, &seats);
+        race.start_on_final_lap();
+        race.skip_start_sequence();
+        let line = track.length_m() - 20.0;
+        race.place_human(0, line, 0.0, 0.0, 30.0, 4);
+        race.place_human(1, line - 60.0, 0.0, 0.0, 30.0, 4);
+        let throttle = ActionState::default().with(ActionState::THROTTLE, true);
+        for _ in 0..20_000 {
+            if race.snapshot().phase.is_finished() {
+                break;
+            }
+            race.tick_many(&[throttle, throttle]);
+        }
+        let snapshot = race.snapshot();
+        assert!(
+            snapshot.phase.is_finished(),
+            "the two-seat live race finished"
+        );
+        assert_eq!(snapshot.cars.len(), 2);
+        let settings = Settings::default();
+        let profile = results_profile(&settings, "Yash", 0);
+        let view = RaceResultsView {
+            snapshot: &snapshot,
+            track: &track,
+            player_name: "Yash",
+            mode: ResultsMode::QuickRace,
+            next_action: "Press Enter to return to the main menu.",
+        };
+        let (ansi, lines) = render_race(&view, Some(&profile), 120, 24, ColourMode::TrueColor);
+        let text = plain(&ansi);
+        assert!(
+            text.contains("Position: P1 of 2"),
+            "denominator is 2 seats:\n{text}"
+        );
+        assert!(text.contains("Yash"), "player name appears:\n{text}");
+        assert!(
+            text.contains("Helios Racing"),
+            "second seat team appears:\n{text}"
+        );
+        let table_rows: Vec<&String> = lines[3..23]
+            .iter()
+            .filter(|line| line.contains("Asterion Motorsport") || line.contains("Helios Racing"))
+            .collect();
+        assert_eq!(
+            table_rows.len(),
+            2,
+            "only two result rows for two seats:\n{text}"
+        );
+        let rows = super::race_rows(&snapshot, "Yash");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].position, 1);
+        assert_eq!(rows[1].position, 2);
+    }
+
+    #[test]
     fn wide_race_results_show_shared_shell_full_table_summary_and_highlight() {
         let track = load_track(TrackId::Monza).expect("Monza pack loads");
         let snapshot = finished_race(&track, WeatherPreset::Dry);
@@ -2528,8 +2609,12 @@ mod tests {
         );
         // Podium lines: `N. <driver>` for the top three in classification order.
         for rank in 0..3 {
-            let car = snapshot.cars[usize::from(snapshot.order[rank])];
-            let name = if car.is_player { "Yash" } else { car.name };
+            let car = &snapshot.cars[usize::from(snapshot.order[rank])];
+            let name = if car.is_player {
+                "Yash"
+            } else {
+                car.name.as_ref()
+            };
             let podium_line = format!("{}. {name}", rank + 1);
             assert!(
                 lines.iter().any(|line| line.contains(&podium_line)),
@@ -2537,11 +2622,11 @@ mod tests {
             );
         }
         let fastest_car =
-            snapshot.cars[usize::from(snapshot.fastest_lap_car.expect("fastest car"))];
+            &snapshot.cars[usize::from(snapshot.fastest_lap_car.expect("fastest car"))];
         let fastest_name = if fastest_car.is_player {
             "Yash"
         } else {
-            fastest_car.name
+            fastest_car.name.as_ref()
         };
         let fastest_line = format!("■ {fastest_name} {}", format_race_time(fastest_lap_ms));
         assert!(
@@ -2575,7 +2660,7 @@ mod tests {
             let team_ok = TEAMS.iter().any(|team| line.contains(team.name));
             assert!(team_ok, "row {} names its team: {line}", rank + 1);
         }
-        let winner = snapshot.cars[usize::from(snapshot.order[0])];
+        let winner = &snapshot.cars[usize::from(snapshot.order[0])];
         let winner_time = format_race_time(winner.final_time_ms.expect("winner finish time"));
         assert!(
             table_rows[0].contains(&winner_time),
@@ -2959,7 +3044,7 @@ mod tests {
         }
 
         // Put the player 11th: no points, +0 pts in the summary and compact rail.
-        let mut eleventh = snapshot;
+        let mut eleventh = snapshot.clone();
         let player_slot = eleventh
             .order
             .iter()
@@ -3072,7 +3157,7 @@ mod tests {
         snapshot.cars[player_car_index].final_time_ms = Some(finish + 5_000);
         snapshot.cars[player_car_index].best_lap_ms = None;
         let ai_car = usize::from(snapshot.order[1]);
-        let ai_name = snapshot.cars[ai_car].name;
+        let ai_name = snapshot.cars[ai_car].name.to_string();
         snapshot.cars[ai_car].best_lap_ms = None;
         snapshot.cars[ai_car].laps_completed = snapshot.total_laps.saturating_sub(2);
         snapshot.cars[ai_car].final_time_ms = None;
@@ -3102,7 +3187,7 @@ mod tests {
             let text = plain(&true_ansi);
             let unfinished_row = lines
                 .iter()
-                .find(|line| line.contains(ai_name))
+                .find(|line| line.contains(ai_name.as_str()))
                 .expect("unfinished AI car row");
             assert!(
                 unfinished_row.contains("+2 laps"),

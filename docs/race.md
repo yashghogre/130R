@@ -7,6 +7,12 @@ the AI drivers with their four AI difficulty presets, AI pit strategy,
 positions, race-end classification, track limits, race penalties and the
 results screen. It works in both the **3D view** and **Textmode**.
 
+The same `RaceSession` engine also runs human-only live races
+(`RaceSession::new_live`: 2–8 humans, zero AI cars, one production `Session`
+per seat, distinct pit boxes, a 60 s finish grace cap and DNF classification).
+Quick Race, Grand Prix and Career keep the solo 1-human + 19-AI composition
+documented here; live race rules belong to the multiplayer documentation.
+
 Rules come from the spec's Simulation contract and Sessions/rules sections and
 the design research report (`.devlocal/research/terminal-f1-game-design.md`
 §1.3 and §5.2: 5 s pre-start rev window, five red lights one per second,
@@ -103,14 +109,17 @@ Textmode, with the player's yellow arrow drawn on top.
 - **Gap to the car ahead** on the HUD is displayed for the player from progress
   distance divided by the player's current speed (the leader shows `LEADER`;
   a lapped car shows `+N LAP`).
-- **Overtake Mode** in the player's car receives its "car ahead" gap from live
-  race positions: the nearest of the 19 AI cars ahead in progress, in seconds
-  at the player's current speed.
-- **Race end**: the race ends on the tick the player crosses the line on the
-  final lap. AI cars that already crossed the line keep their finish time; AI
-  cars still running are classified by current running order and shown with a
-  lap gap (`+1 lap`, `+2 laps`, ...). All 20 cars are classified. The race
-  state then freezes until the player leaves the results screen.
+- **Overtake Mode** in each human car receives its "car ahead" gap from live
+  race positions: the nearest of the other cars ahead in progress (the 19 AI
+  cars in a solo race, the other humans in a live race), in seconds at that
+  car's current speed.
+- **Race end**: in Quick Race, Grand Prix and Career the race ends on the tick
+  the player crosses the line on the final lap. AI cars that already crossed
+  the line keep their finish time; AI cars still running are classified by
+  current running order and shown with a lap gap (`+1 lap`, `+2 laps`, ...).
+  All 20 cars are classified. The race state then freezes until the player
+  leaves the results screen. A live race instead ends when every human finishes
+  or after the finish grace cap, with DNF cars classified last.
 - Finish times and lap times are milliseconds from lights out (AI finish time =
   race tick of the final-lap crossing × 2 ms), so the sum of the player's lap
   times equals the player's finish time. The fastest lap is the lowest best lap

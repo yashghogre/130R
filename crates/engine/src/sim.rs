@@ -738,38 +738,39 @@ impl TickAccumulator {
     }
 }
 
-struct Fnv(u64);
+/// Small FNV-1a hasher shared by session, car, AI and race state hashes.
+pub(crate) struct Fnv(u64);
 
 impl Fnv {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Self::OFFSET)
     }
 
-    fn new_from(value: u64) -> Self {
+    pub(crate) fn new_from(value: u64) -> Self {
         Self(value)
     }
 
-    fn write(&mut self, bytes: &[u8]) {
+    pub(crate) fn write(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             self.0 ^= u64::from(byte);
             self.0 = self.0.wrapping_mul(Self::PRIME);
         }
     }
 
-    fn write_u64(&mut self, value: u64) {
+    pub(crate) fn write_u64(&mut self, value: u64) {
         self.write(&value.to_le_bytes());
     }
 
-    fn write_f64(&mut self, value: f64) {
+    pub(crate) fn write_f64(&mut self, value: f64) {
         // Normalise negative zero so hashes depend on number value, not sign bit.
         let bits = if value == 0.0 { 0 } else { value.to_bits() };
         self.write(&bits.to_le_bytes());
     }
 
-    fn finish(&self) -> u64 {
+    pub(crate) fn finish(&self) -> u64 {
         self.0
     }
 }

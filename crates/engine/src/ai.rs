@@ -14,6 +14,7 @@ use crate::car::{
 use serde::{Deserialize, Serialize};
 
 use crate::input::{InputParams, Preset, SteeringCalibration, steering_lock_angle};
+use crate::sim::Fnv;
 use crate::track::{Corner, TrackGeometry};
 
 /// Number of AI cars on a Quick Race grid: the player's teammate plus both
@@ -57,6 +58,11 @@ impl RaceRng {
     /// Uniform integer draw in `0..bound` (bound must be non-zero).
     pub fn below(&mut self, bound: u64) -> u64 {
         self.next_u64() % bound.max(1)
+    }
+
+    /// Feeds the generator's full state into the shared FNV hasher.
+    pub(crate) fn write_hash(&self, fnv: &mut Fnv) {
+        fnv.write_u64(self.state);
     }
 }
 
@@ -358,6 +364,40 @@ impl AiDriver {
         self.mistakes_started
     }
 
+    /// Feeds every field of the driver controller into the shared FNV hasher.
+    pub(crate) fn write_hash(&self, fnv: &mut Fnv) {
+        fnv.write_u64(u64::from(self.difficulty.as_u8()));
+        fnv.write_f64(self.pace_offset);
+        fnv.write_f64(self.lap_form);
+        match self.mistake_plan {
+            Some(plan) => {
+                fnv.write_u64(1);
+                fnv.write_u64(u64::from(matches!(plan.kind, MistakeKind::LockUp)));
+                fnv.write_f64(plan.trigger_s_m);
+            }
+            None => fnv.write_u64(0),
+        }
+        match self.mistake_active {
+            Some(active) => {
+                fnv.write_u64(1);
+                fnv.write_u64(u64::from(matches!(active.kind, MistakeKind::LockUp)));
+                fnv.write_f64(active.remaining_s);
+                fnv.write_f64(active.offset_m);
+            }
+            None => fnv.write_u64(0),
+        }
+        fnv.write_f64(self.lane_offset);
+        match self.overtake_target {
+            Some(target) => {
+                fnv.write_u64(1);
+                fnv.write_u64(target as u64);
+            }
+            None => fnv.write_u64(0),
+        }
+        fnv.write_f64(self.overtake_side);
+        fnv.write_u64(u64::from(self.mistakes_started));
+    }
+
     /// True while the active mistake is a lock-up braking pulse.
     fn lockup_pulse(&self) -> bool {
         matches!(
@@ -404,7 +444,7 @@ impl AiDriver {
         track: &TrackGeometry,
         s_m: f64,
         d_m: f64,
-        others: &[CarLoc; RACE_CAR_COUNT],
+        others: &[CarLoc],
         own_index: usize,
         dt: f64,
     ) -> AiOutput {

@@ -1132,6 +1132,64 @@ impl Car {
         }
     }
 
+    /// Feeds every mutable field of this car into the shared FNV hasher for
+    /// deterministic state checks in races.
+    pub(crate) fn write_state_hash(&self, fnv: &mut crate::sim::Fnv) {
+        let s = &self.state;
+        for value in [
+            s.x,
+            s.y,
+            s.yaw,
+            s.u,
+            s.v,
+            s.yaw_rate,
+            s.shift_timer,
+            s.reverse_hold,
+            s.battery_j,
+            s.battery_extra_j,
+            s.brake_bias,
+            s.fuel_used_kg,
+            s.deploy_power_w,
+            s.harvest_power_w,
+            s.ax_filt,
+            s.ay_filt,
+            s.engine_rpm,
+            s.drive_power_w,
+            s.help_throttle,
+            s.help_brake,
+            self.grip_scale,
+            self.tyre_wear,
+            self.launch_bog_s,
+            self.launch_wheelspin_s,
+        ] {
+            fnv.write_f64(value);
+        }
+        for wheel in s.wheels {
+            fnv.write_f64(wheel);
+        }
+        for i in 0..4 {
+            fnv.write_f64(s.slip_ratio[i]);
+            fnv.write_f64(s.slip_angle[i]);
+            fnv.write_f64(s.wheel_load[i]);
+            fnv.write_f64(s.tyre_fx[i]);
+            fnv.write_f64(s.tyre_fy[i]);
+            fnv.write_u64(u64::from(s.locked[i]));
+        }
+        fnv.write_u64(s.gear as i64 as u64);
+        fnv.write_u64(u64::from(s.aero_mode as u8));
+        fnv.write_u64(u64::from(s.brake_migration));
+        fnv.write_u64(u64::from(s.diff_entry));
+        fnv.write_u64(u64::from(s.diff_mid));
+        fnv.write_u64(u64::from(s.diff_exit));
+        fnv.write_u64(u64::from(s.diff_phase as u8));
+        fnv.write_u64(u64::from(s.engine_map as u8));
+        fnv.write_u64(u64::from(s.overtake_active));
+        fnv.write_u64(u64::from(self.compound.as_u8()));
+        fnv.write_u64(u64::from(self.weather.as_u8()));
+        fnv.write_u64(u64::from(self.aero_damage.front_wing));
+        fnv.write_u64(u64::from(self.aero_damage.floor));
+    }
+
     /// Fits a fresh set of tyres: sets the Compound and resets Tyre wear to zero.
     pub fn fit_compound(&mut self, compound: Compound) {
         self.compound = compound;
