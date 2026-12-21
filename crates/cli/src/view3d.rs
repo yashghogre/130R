@@ -33,6 +33,7 @@ use crate::caps::Capability;
 use crate::keyboard::{HeldKeys, HoldMode};
 use crate::kitty::{self, FrameSize, Medium};
 use crate::presenter::{self, Presenter, PresenterConfig};
+use crate::race_source::RaceSource;
 use crate::race_ui;
 use crate::render::camera::{CameraPose, CameraRig, CarPose};
 use crate::render::car::{
@@ -91,8 +92,9 @@ struct ViewRun {
     qualifying_snapshot: Option<QualifyingSnapshot>,
 }
 
-/// The simulation behind the 3D view: a Time Trial `Session`, a Quick Race or
-/// Grand Prix race, or a Grand Prix Qualifying session.
+/// The non-race simulation behind the 3D view: a Time Trial `Session` or a
+/// Grand Prix Qualifying session. Race modes get their frames from the shared
+/// [`RaceSource`] instead.
 #[derive(Debug, Clone, Copy)]
 enum ViewMode<'a> {
     Solo {
@@ -101,9 +103,6 @@ enum ViewMode<'a> {
     },
     Race {
         config: RaceConfig,
-        /// Qualifying classification the race grid comes from (Grand Prix or
-        /// Career); `None` for Quick Race.
-        qualifying: Option<&'a QualifyingResult>,
         /// HUD mode label: "Quick Race", "Grand Prix" or "Career".
         title: &'a str,
     },
@@ -111,6 +110,16 @@ enum ViewMode<'a> {
         config: RaceConfig,
         /// HUD mode label: "Grand Prix Qualifying" or "Career Qualifying".
         title: &'a str,
+    },
+    Live {
+        preset: engine::Preset,
+        weather: WeatherPreset,
+        /// HUD mode label: "Multiplayer".
+        title: &'a str,
+        /// Viewer's own live seat name.
+        player_name: &'a str,
+        /// Viewer's own live seat team index.
+        team: u8,
     },
 }
 
@@ -120,6 +129,7 @@ impl ViewMode<'_> {
             ViewMode::Solo { config, .. } => config.preset,
             ViewMode::Race { config, .. } => config.preset,
             ViewMode::Qualifying { config, .. } => config.preset,
+            ViewMode::Live { preset, .. } => preset,
         }
     }
 
@@ -128,14 +138,25 @@ impl ViewMode<'_> {
             ViewMode::Solo { config, .. } => config.weather,
             ViewMode::Race { config, .. } => config.weather,
             ViewMode::Qualifying { config, .. } => config.weather,
+            ViewMode::Live { weather, .. } => weather,
         }
     }
 }
 
-/// The running simulation inside the 3D view loop.
+/// Viewer details for a live race in the 3D view: own seat name and team,
+/// scheme and Weather preset from the live seat config.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LiveRaceInfo<'a> {
+    pub mode_title: &'a str,
+    pub player_name: &'a str,
+    pub team: u8,
+    pub preset: engine::Preset,
+    pub weather: WeatherPreset,
+}
+
+/// The running simulation inside the 3D view loop for non-race modes.
 enum Drive {
     Solo(Box<Session>),
-    Race(Box<RaceSession>),
     Qualifying(Box<QualifyingSession>),
 }
 
@@ -143,7 +164,6 @@ impl Drive {
     fn tick(&mut self, actions: ActionState) {
         match self {
             Drive::Solo(session) => session.tick(actions),
-            Drive::Race(race) => race.tick(actions),
             Drive::Qualifying(qualifying) => qualifying.tick(actions),
         }
     }
@@ -157,22 +177,14 @@ impl Drive {
     fn player_snapshot(&self) -> SessionSnapshot {
         match self {
             Drive::Solo(session) => session.snapshot(),
-            Drive::Race(race) => race.snapshot().player,
             Drive::Qualifying(qualifying) => qualifying.snapshot().player,
-        }
-    }
-
-    fn race_snapshot(&self) -> Option<RaceSnapshot> {
-        match self {
-            Drive::Race(race) => Some(race.snapshot()),
-            _ => None,
         }
     }
 
     fn qualifying_snapshot(&self) -> Option<QualifyingSnapshot> {
         match self {
             Drive::Qualifying(qualifying) => Some(qualifying.snapshot()),
-            _ => None,
+            Drive::Solo(_) => None,
         }
     }
 }
@@ -289,7 +301,16 @@ pub fn run(
 ) -> View3dOutcome {
     let mode = ViewMode::Solo { track_id, config };
     match run_inner(
-        track, mode, team, bindings, capability, settings, "", record,
+        track,
+        mode,
+        team,
+        bindings,
+        capability,
+        settings,
+        "",
+        record,
+        None,
+        Instant::now(),
     ) {
         Ok(Some(run)) => View3dOutcome::Finished(
             run.outcome,
@@ -300,7 +321,9 @@ pub fn run(
 }
 
 /// Runs a Quick Race or a Grand Prix/Career race in the 3D view. Falls back
-/// to Textmode when the terminal or GPU cannot show the 3D view.
+/// to Textmode when the terminal or GPU cannot show the 3D view. The race
+/// runs on a local [`RaceSource`] with the existing 500 Hz accumulator and no
+/// network pump, exactly like the Textmode race loop.
 #[allow(
     clippy::too_many_arguments,
     reason = "a race 3D run needs the track, config, optional Qualifying grid, HUD title, bindings, capability, settings and player name"
@@ -315,9 +338,14 @@ pub fn run_race(
     settings: &Settings,
     player_name: &str,
 ) -> View3dOutcome {
+    let mut race = match qualifying {
+        Some(result) => RaceSession::new_from_qualifying(track.clone(), config, result),
+        None => RaceSession::new(track.clone(), config),
+    };
+    race_ui::apply_test_start(&mut race);
+    let mut source = RaceSource::local(race);
     let mode = ViewMode::Race {
         config,
-        qualifying,
         title: mode_title,
     };
     let mut no_record = None;
@@ -330,6 +358,50 @@ pub fn run_race(
         settings,
         player_name,
         &mut no_record,
+        Some(&mut source),
+        Instant::now(),
+    ) {
+        Ok(Some(run)) => View3dOutcome::RaceFinished(run.outcome, run.race_snapshot.map(Box::new)),
+        Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
+    }
+}
+
+/// Runs a live multiplayer race in the 3D view. The caller owns the shared
+/// [`RaceSource`]; if the 3D view cannot start or fails mid-race this returns
+/// `FallbackToTextmode` and the Textmode loop continues the same live race
+/// from the source's latest state instead of building a new session.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a live 3D run needs the track, frame source, clock epoch, viewer details, bindings, capability and settings"
+)]
+pub(crate) fn run_race_live(
+    track: &TrackGeometry,
+    source: &mut RaceSource,
+    epoch: Instant,
+    info: LiveRaceInfo<'_>,
+    bindings: &Bindings,
+    capability: &Capability,
+    settings: &Settings,
+) -> View3dOutcome {
+    let mode = ViewMode::Live {
+        preset: info.preset,
+        weather: info.weather,
+        title: info.mode_title,
+        player_name: info.player_name,
+        team: info.team,
+    };
+    let mut no_record = None;
+    match run_inner(
+        track,
+        mode,
+        info.team,
+        bindings,
+        capability,
+        settings,
+        info.player_name,
+        &mut no_record,
+        Some(source),
+        epoch,
     ) {
         Ok(Some(run)) => View3dOutcome::RaceFinished(run.outcome, run.race_snapshot.map(Box::new)),
         Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
@@ -367,6 +439,8 @@ pub fn run_qualifying(
         settings,
         player_name,
         &mut no_record,
+        None,
+        Instant::now(),
     ) {
         Ok(Some(run)) => {
             View3dOutcome::QualifyingFinished(run.outcome, run.qualifying_snapshot.map(Box::new))
@@ -388,6 +462,8 @@ fn run_inner(
     settings: &Settings,
     player_name: &str,
     record: &mut Option<RecordKeeper<'_>>,
+    race_source: Option<&mut RaceSource>,
+    epoch: Instant,
 ) -> Result<Option<ViewRun>, String> {
     // A freshly opened terminal window can report a zero size for a few
     // milliseconds; wait briefly for a usable size before giving up.
@@ -432,6 +508,8 @@ fn run_inner(
         &mut presenter,
         &mut layout,
         record,
+        race_source,
+        epoch,
     );
     drop(keyboard);
     result
@@ -469,45 +547,71 @@ fn run_loop(
     presenter: &mut Presenter,
     layout: &mut Layout,
     record: &mut Option<RecordKeeper<'_>>,
+    mut race_source: Option<&mut RaceSource>,
+    epoch: Instant,
 ) -> Result<Option<ViewRun>, String> {
     let is_solo = matches!(mode, ViewMode::Solo { .. });
+    let is_race = matches!(mode, ViewMode::Race { .. } | ViewMode::Live { .. });
+    let live = matches!(mode, ViewMode::Live { .. });
     let mut qualifying_hook = race_ui::QualifyingTestHook::from_env();
-    let mut drive = match mode {
+    let mut drive: Option<Drive> = match mode {
         ViewMode::Solo {
             track_id, config, ..
         } => {
             let session = Box::new(session_ui::new_time_trial_session(
                 track, track_id, config, record,
             )?);
-            Drive::Solo(session)
-        }
-        ViewMode::Race {
-            config, qualifying, ..
-        } => {
-            let mut race = Box::new(match qualifying {
-                Some(result) => RaceSession::new_from_qualifying(track.clone(), config, result),
-                None => RaceSession::new(track.clone(), config),
-            });
-            race_ui::apply_test_start(&mut race);
-            Drive::Race(race)
+            Some(Drive::Solo(session))
         }
         ViewMode::Qualifying { config, .. } => {
             let mut qualifying = Box::new(QualifyingSession::new(track.clone(), config));
             qualifying_hook.start(&mut qualifying);
-            Drive::Qualifying(qualifying)
+            Some(Drive::Qualifying(qualifying))
         }
+        ViewMode::Race { .. } | ViewMode::Live { .. } => None,
     };
-    let is_race = matches!(mode, ViewMode::Race { .. });
     let mut state = PauseState::Running;
+    let mut leave_dialog = false;
     let mut held = HeldKeys::new(hold_mode);
     let mut actions_pending = ActionState::default();
     let mut actions_log: Vec<ActionState> = Vec::with_capacity(120_000);
     let mut accumulator = TickAccumulator::new();
-    let mut prev = drive.player_snapshot();
+    let (mut prev, mut current, mut prev_race, mut current_race) = if is_race {
+        let source = race_source
+            .as_deref_mut()
+            .expect("race modes run from a race source");
+        let (prev_race, current_race) = loop {
+            let now = epoch.elapsed();
+            let mut idle = || ActionState::default();
+            source.step(now, 0, &mut idle);
+            if let Some(frame) = source.frame(now, false) {
+                break (frame.prev.clone(), frame.current.clone());
+            }
+            if source.is_finished() || source.disconnect().is_some() {
+                let race_snapshot = source.final_snapshot().cloned();
+                return Ok(Some(ViewRun {
+                    outcome: SessionOutcome::QuitToMenu,
+                    log: None,
+                    race_snapshot,
+                    qualifying_snapshot: None,
+                }));
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        (
+            prev_race.player,
+            current_race.player,
+            Some(prev_race),
+            Some(current_race),
+        )
+    } else {
+        let snapshot = drive
+            .as_ref()
+            .expect("non-race modes have a drive")
+            .player_snapshot();
+        (snapshot, snapshot, None, None)
+    };
     let mut seen_best = prev.best_lap_ms;
-    let mut current = prev;
-    let mut current_race = drive.race_snapshot();
-    let mut prev_race = current_race.clone();
     let has_ghost = current.ghost.is_some();
     let car_count = if is_race {
         current_race.as_ref().map_or(0, |race| race.cars.len())
@@ -516,7 +620,7 @@ fn run_loop(
     } else {
         1
     };
-    let mut current_qualifying = drive.qualifying_snapshot();
+    let mut current_qualifying = drive.as_ref().and_then(Drive::qualifying_snapshot);
     let audio = AudioSession::start(settings);
     audio.publish(current);
 
@@ -533,7 +637,6 @@ fn run_loop(
         ViewMode::Race {
             config,
             title: mode_title,
-            ..
         } => {
             view.set_title(format!(
                 "130R | {} | {} | {} | {} | {} ({})",
@@ -543,6 +646,22 @@ fn run_loop(
                 config.difficulty.label(),
                 player_name,
                 engine::roster::selected_team(config.team).name
+            ));
+        }
+        ViewMode::Live {
+            preset,
+            title: mode_title,
+            player_name: seat_name,
+            team: seat_team,
+            ..
+        } => {
+            view.set_title(format!(
+                "130R | {} | {} | {} | {} ({})",
+                session_ui::circuit_title(track),
+                mode_title,
+                preset.name(),
+                seat_name,
+                team_name(seat_team)
             ));
         }
         ViewMode::Qualifying {
@@ -569,6 +688,12 @@ fn run_loop(
         }
     }
     let input_layout = session_ui::layout_for(mode.preset());
+    if live {
+        view.hints = session_ui::live_hints(mode.preset(), input_layout, bindings);
+        if let Some(source) = race_source.as_deref() {
+            view.set_link_tag(source.link_tag());
+        }
+    }
     let hints = view.hints.clone();
     let mut top_rows = layout.top_rows();
     let mut bottom_rows = layout.bottom_rows();
@@ -656,6 +781,7 @@ fn run_loop(
             current_race.as_ref(),
             current_qualifying.as_ref(),
             PauseState::Running,
+            false,
             rig.mode(),
             bindings,
             &hints,
@@ -706,10 +832,32 @@ fn run_loop(
                     if key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
                     {
+                        if live && let Some(source) = race_source.as_deref_mut() {
+                            source.leave(epoch.elapsed());
+                        }
                         quit = Some(SessionOutcome::QuitApp);
                         break;
                     }
-                    if let Some(result) = session_ui::handle_key(
+                    if live {
+                        if session_ui::handle_live_key(
+                            &key,
+                            &mut leave_dialog,
+                            bindings,
+                            input_layout,
+                            &mut held,
+                            &mut actions_pending,
+                            &mut || {
+                                rig.cycle();
+                            },
+                        ) == session_ui::LiveKey::Leave
+                        {
+                            if let Some(source) = race_source.as_deref_mut() {
+                                source.leave(epoch.elapsed());
+                            }
+                            quit = Some(SessionOutcome::QuitToMenu);
+                            break;
+                        }
+                    } else if let Some(result) = session_ui::handle_key(
                         &key,
                         &mut state,
                         bindings,
@@ -739,10 +887,97 @@ fn run_loop(
             break LoopEnd::Quit(result);
         }
 
-        // Fixed 500 Hz simulation ticks behind the render loop.
+        // Fixed 500 Hz simulation ticks (local race, Time Trial, Qualifying)
+        // or one non-blocking network pump per rendered frame (host/client).
         let mut camera_dt = 0.0f32;
-        if state == PauseState::Running {
-            drive.set_paused(false);
+        let mut source_alpha: Option<f64> = None;
+        if is_race {
+            let source = race_source
+                .as_deref_mut()
+                .expect("race modes run from a race source");
+            if live {
+                let now_inst = Instant::now();
+                let now = epoch.elapsed();
+                camera_dt = now_inst
+                    .duration_since(last_camera_time)
+                    .as_secs_f32()
+                    .min(0.1);
+                last_tick_time = now_inst;
+                let mut sampler = || {
+                    let actions = held.apply(Instant::now(), actions_pending);
+                    actions_pending = ActionState::default();
+                    actions
+                };
+                source.step(now, 0, &mut sampler);
+                if source.is_finished()
+                    && let Some(snapshot) = source.final_snapshot()
+                {
+                    break LoopEnd::RaceFinished(Box::new(snapshot.clone()));
+                }
+                if source.disconnect().is_some() {
+                    break LoopEnd::Quit(SessionOutcome::QuitToMenu);
+                }
+                if let Some(frame) = source.frame(now, false) {
+                    source_alpha = Some(frame.alpha);
+                    let current_changed = current_race.as_ref().is_none_or(|current_snapshot| {
+                        current_snapshot.tick != frame.current.tick
+                            || current_snapshot != frame.current
+                    });
+                    let prev_changed = prev_race.as_ref().is_none_or(|prev_snapshot| {
+                        prev_snapshot.tick != frame.prev.tick || prev_snapshot != frame.prev
+                    });
+                    if current_changed || prev_changed {
+                        prev_race = Some(frame.prev.clone());
+                        current_race = Some(frame.current.clone());
+                        prev = frame.prev.player;
+                        current = frame.current.player;
+                    }
+                }
+            } else if state == PauseState::Running {
+                let now_inst = Instant::now();
+                let elapsed_ns = now_inst
+                    .saturating_duration_since(last_tick_time)
+                    .as_nanos()
+                    .min(u128::from(MAX_FRAME_GAP_MS * 1_000_000))
+                    as u64;
+                last_tick_time = now_inst;
+                camera_dt = now_inst
+                    .duration_since(last_camera_time)
+                    .as_secs_f32()
+                    .min(0.1);
+                let now = epoch.elapsed();
+                let mut sampler = || {
+                    let actions = held.apply(Instant::now(), actions_pending);
+                    actions_pending = ActionState::default();
+                    actions
+                };
+                source.step(now, elapsed_ns, &mut sampler);
+                if let Some(frame) = source.frame(now, false) {
+                    source_alpha = Some(frame.alpha);
+                    if current_race
+                        .as_ref()
+                        .is_none_or(|current_snapshot| current_snapshot.tick != frame.current.tick)
+                    {
+                        prev_race = Some(frame.prev.clone());
+                        current_race = Some(frame.current.clone());
+                        prev = frame.prev.player;
+                        current = frame.current.player;
+                    }
+                }
+                if source.is_finished()
+                    && let Some(snapshot) = source.final_snapshot()
+                {
+                    break LoopEnd::RaceFinished(Box::new(snapshot.clone()));
+                }
+            } else {
+                last_tick_time = Instant::now();
+            }
+            audio.publish(current);
+        } else if state == PauseState::Running {
+            let Some(drive_ref) = drive.as_mut() else {
+                break LoopEnd::Quit(SessionOutcome::QuitToMenu);
+            };
+            drive_ref.set_paused(false);
             let now = Instant::now();
             let elapsed_ns = now
                 .saturating_duration_since(last_tick_time)
@@ -754,13 +989,13 @@ fn run_loop(
             for _ in 0..due {
                 let actions = held.apply(Instant::now(), actions_pending);
                 actions_pending = ActionState::default();
-                drive.tick(actions);
+                drive_ref.tick(actions);
                 if is_solo {
                     actions_log.push(actions);
                     if let ViewMode::Solo {
                         track_id, config, ..
                     } = mode
-                        && let Drive::Solo(session) = &drive
+                        && let Drive::Solo(session) = &*drive_ref
                         && let Some(keeper) = record.as_mut()
                     {
                         seen_best = keeper.save_new_best(
@@ -774,32 +1009,36 @@ fn run_loop(
                 }
             }
             if due > 0 {
-                if let Drive::Qualifying(qualifying) = &mut drive {
+                let qualifying_finished = if let Drive::Qualifying(qualifying) = drive_ref {
                     qualifying_hook.step(qualifying);
                     let qualifying_snap = qualifying.snapshot();
                     if qualifying_snap.phase == QualifyingPhase::Finished {
-                        break LoopEnd::QualifyingFinished(Box::new(qualifying_snap));
+                        Some(qualifying_snap)
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(qualifying_snap) = qualifying_finished {
+                    break LoopEnd::QualifyingFinished(Box::new(qualifying_snap));
                 }
                 prev = current;
-                current = drive.player_snapshot();
-                prev_race = current_race.take();
-                current_race = drive.race_snapshot();
-                current_qualifying = drive.qualifying_snapshot();
-            }
-            if let Some(race) = current_race.as_ref()
-                && race.phase.is_finished()
-            {
-                break LoopEnd::RaceFinished(Box::new(race.clone()));
+                current = drive_ref.player_snapshot();
+                current_qualifying = drive_ref.qualifying_snapshot();
             }
             audio.publish(current);
         } else {
             last_tick_time = Instant::now();
-            drive.set_paused(true);
-            audio.publish(drive.player_snapshot());
+            if let Some(drive_ref) = drive.as_mut() {
+                drive_ref.set_paused(true);
+                audio.publish(drive_ref.player_snapshot());
+            }
         }
         last_camera_time = Instant::now();
-        let alpha = if state == PauseState::Running {
+        let alpha = if is_race {
+            source_alpha.unwrap_or(0.0)
+        } else if state == PauseState::Running {
             accumulator.alpha()
         } else {
             0.0
@@ -947,12 +1186,16 @@ fn run_loop(
         }
 
         // HUD text in the rows above and below the image.
+        if live && let Some(source) = race_source.as_deref() {
+            view.set_link_tag(source.link_tag());
+        }
         compose_hud(
             &mut view,
             &current,
             current_race.as_ref(),
             current_qualifying.as_ref(),
             state,
+            leave_dialog && live,
             rig.mode(),
             bindings,
             &hints,
@@ -1037,6 +1280,13 @@ fn run_loop(
         if env_u64("130R_PANIC_AFTER_FRAMES") == Some(presented) {
             panic!("deliberate test panic inside the 3D view");
         }
+        // Test hook for the mid-race 3D fallback: fails the 3D loop like a
+        // renderer or presenter error so the live race continues in Textmode
+        // from the same `RaceSource`. Debug builds only.
+        #[cfg(debug_assertions)]
+        if env_u64("130R_VIEW3D_FAIL_AFTER_FRAMES") == Some(presented) {
+            return Err("simulated 3D view failure".to_string());
+        }
 
         // Absolute 60 Hz deadline: coarse sleep first, then a short spin so
         // the operating system's sleep overshoot does not eat the budget.
@@ -1094,7 +1344,7 @@ fn run_loop(
             compound: config.weather.starting_compound(config.compound),
             actions: actions_log,
         }),
-        ViewMode::Race { .. } | ViewMode::Qualifying { .. } => None,
+        ViewMode::Race { .. } | ViewMode::Qualifying { .. } | ViewMode::Live { .. } => None,
     };
     Ok(Some(ViewRun {
         outcome,
@@ -1333,6 +1583,7 @@ fn compose_hud(
     race: Option<&RaceSnapshot>,
     qualifying: Option<&QualifyingSnapshot>,
     state: PauseState,
+    live_leave: bool,
     camera: engine::profile::Camera,
     bindings: &Bindings,
     hints: &str,
@@ -1349,11 +1600,15 @@ fn compose_hud(
         (None, Some(qualifying)) => view.draw_qualifying_hud(qualifying),
         (None, None) => view.draw_hud(snapshot),
     }
-    if snapshot.mfd.open && state == PauseState::Running {
+    if !live_leave && snapshot.mfd.open && state == PauseState::Running {
         view.draw_mfd_status(snapshot, layout.rows - 2, layout.rows - 1);
     } else {
-        let status = session_ui::status_line(state, camera, bindings, view.layout);
-        let status_ink = if state == PauseState::Running {
+        let status = if live_leave {
+            " Leave race? Y/N   Y leave race   N keep racing".to_string()
+        } else {
+            session_ui::status_line(state, camera, bindings, view.layout)
+        };
+        let status_ink = if state == PauseState::Running && !live_leave {
             INK_DIM
         } else {
             INK_ACCENT
@@ -1363,7 +1618,7 @@ fn compose_hud(
             layout.rows - 2,
             &status,
             status_ink,
-            state != PauseState::Running,
+            state != PauseState::Running || live_leave,
         );
         view.grid.put_str(1, layout.rows - 1, hints, INK_DIM, false);
     }

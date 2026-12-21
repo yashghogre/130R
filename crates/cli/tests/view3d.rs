@@ -22,6 +22,9 @@ use engine::profile::{DisplayOverride, Profile};
 use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
 use vt100::Parser;
 
+mod common;
+use common::{MENU_MULTIPLAYER, MENU_RECORDS, MENU_SETTINGS};
+
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2508,7 +2511,7 @@ fn three_d_view_time_trial_ghost_and_records_survive_restarts() {
     session.wait_for_screen(&["Quit session?", "Y quit to main menu"]);
     session.send(b"y");
     session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
-    for _ in 0..4 {
+    for _ in 0..MENU_RECORDS {
         session.send(b"\x1b[B");
     }
     session.wait_for_screen(&["> Records"]);
@@ -3266,8 +3269,8 @@ fn display_override_changes_in_settings_take_effect_on_return_to_the_menu() {
     });
     let probe_count = count_occurrences(&session.raw, b"\x1b_Ga=q,i=31");
 
-    // Enter Settings (sixth row) and open the Display row (fourth row).
-    for _ in 0..5 {
+    // Enter Settings and open the Display row (fourth row).
+    for _ in 0..MENU_SETTINGS {
         session.send(b"\x1b[B");
     }
     session.wait_for_screen(&["> Settings"]);
@@ -3385,4 +3388,248 @@ fn measured_probe_showroom_frame_rate() {
     for line in log.lines().filter(|line| line.starts_with("showroom:")) {
         println!("{line}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Live multiplayer in the 3D view (fake Kitty terminal, in-memory test
+// transport, no sockets): host race + results, mid-race fallback continuing
+// the same race in Textmode, and the showroom hero lifecycle around the
+// Multiplayer screens.
+// ---------------------------------------------------------------------------
+
+/// Navigates the main menu -> Multiplayer -> Host race -> Host setup ->
+/// Host lobby and waits until the embedded test client is ready.
+fn open_ready_host_lobby_3d(session: &mut PtyTerminal) {
+    session.wait_for_screen(&["Player profile: Yash", "Time Trial", "Settings"]);
+    for _ in 0..MENU_MULTIPLAYER {
+        session.send(b"\x1b[B");
+    }
+    session.wait_until("Multiplayer highlighted on the main menu", |session| {
+        session
+            .screen()
+            .lines()
+            .any(|line| row_text(line).starts_with("> Multiplayer"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer", "> Host race", "Join race"]);
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer - Host setup", "Enter open lobby"]);
+    session.send(b"\r");
+    session.wait_for_screen(&[
+        "130R - Multiplayer - Host lobby",
+        "PLAYERS 2/8",
+        "Guest One",
+    ]);
+    session.wait_until("host lobby is ready to start", |session| {
+        session
+            .screen()
+            .contains("All ready. Press Enter to start the race.")
+    });
+}
+
+#[test]
+fn three_d_view_live_multiplayer_host_race_tag_and_results() {
+    let dir = TempDir::new("3d-mp-host");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config);
+    env.push(("130R_MP_TEST", "host"));
+    env.push(("130R_MP_TEST_BOTS", "1"));
+    env.push(("130R_MP_FAST_START", "1"));
+    env.push(("130R_MP_TEST_PATH", "direct"));
+    env.push(("130R_RACE_SEED", "130"));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+
+    open_ready_host_lobby_3d(&mut session);
+    session.send(b"\r");
+    session.wait_for_raw("live race 3D view frame", |raw| {
+        last_frame_header(raw, "s=960").is_some()
+    });
+    session.wait_for_screen(&[
+        "130R | Monza | Multiplayer | Beginner | Yash (Asterion Motorsport)",
+        "POS",
+        "LAP 3/3",
+        "FINAL LAP",
+        "DIRECT",
+    ]);
+    let race_screen = session.screen();
+    assert!(
+        race_screen.contains(" ms"),
+        "3D live HUD shows the DIRECT link tag with RTT:\n{race_screen}"
+    );
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(12),
+        &[
+            "Multiplayer · Results · Monza",
+            "Press Enter to return to the main menu.",
+        ],
+    );
+    let results = session.screen();
+    for needle in [
+        "Multiplayer · Results · Monza",
+        "RACE SUMMARY",
+        "Yash",
+        "Guest One",
+        "Helios Racing",
+        "Circuit: Monza",
+    ] {
+        assert!(
+            results.contains(needle),
+            "3D live results missing {needle:?}; screen:\n{results}"
+        );
+    }
+    assert!(
+        !results.contains("AI difficulty"),
+        "3D live results hide the AI difficulty line:\n{results}"
+    );
+    assert!(
+        session.raw_text().contains("\x1b_Ga=d,d=A"),
+        "leaving the 3D view for live results deletes its terminal image"
+    );
+    session.send(b"\r");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn three_d_view_live_mid_race_failure_continues_the_same_race_in_textmode() {
+    let dir = TempDir::new("3d-mp-fallback");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config);
+    env.push(("130R_MP_TEST", "host"));
+    env.push(("130R_MP_TEST_BOTS", "1"));
+    env.push(("130R_MP_FAST_START", "1"));
+    env.push(("130R_MP_TEST_PATH", "direct"));
+    env.push(("130R_RACE_SEED", "130"));
+    env.push(("130R_VIEW3D_FAIL_AFTER_FRAMES", "4"));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+
+    open_ready_host_lobby_3d(&mut session);
+    session.send(b"\r");
+    session.wait_for_raw("3D live race frames before the failure", |raw| {
+        last_frame_header(raw, "s=960").is_some()
+    });
+    // The 3D loop fails after four presented frames; the Textmode loop takes
+    // over the same live race: live title, race HUD (already under way), map
+    // arrows and the live hints.
+    session.wait_until("Textmode live race after fallback", |session| {
+        let screen = session.screen();
+        screen.contains("130R | Monza | Multiplayer | Beginner | Yash (Asterion Motorsport)")
+            && screen.contains("Esc leave race")
+            && screen.contains("POS")
+            && screen.contains("LAP 3/3")
+            && screen.contains("FINAL LAP")
+            && (screen.contains('↑')
+                || screen.contains('→')
+                || screen.contains('↗')
+                || screen.contains('↖'))
+    });
+    let fallback_raw = session.raw_text();
+    assert!(
+        fallback_raw.contains("\x1b_Ga=d,d=A"),
+        "the failed 3D view deletes its terminal image before Textmode takes over"
+    );
+    assert!(
+        !session.screen().contains("PRE-START"),
+        "the live race continues instead of starting a new RaceSession:\n{}",
+        session.screen()
+    );
+    let before_results = session.raw.len();
+    session.hold_keys_until(
+        b"w",
+        Duration::from_secs(12),
+        &[
+            "Multiplayer · Results · Monza",
+            "Press Enter to return to the main menu.",
+        ],
+    );
+    let results = session.screen();
+    assert!(
+        results.contains("Yash") && results.contains("Guest One"),
+        "the same two-seat live race reaches the results screen:\n{results}"
+    );
+    assert!(
+        !results.contains("AI difficulty"),
+        "live results hide the AI difficulty line:\n{results}"
+    );
+    assert!(
+        frame_headers(&session.raw[before_results.min(session.raw.len())..]).is_empty(),
+        "no 3D view frame is sent once Textmode has taken over"
+    );
+    session.send(b"\r");
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn showroom_hero_stops_before_multiplayer_screens_and_restores_on_return() {
+    let dir = TempDir::new("showroom-multiplayer");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    session.wait_for_raw("showroom frames on the main menu", |raw| {
+        count_occurrences(raw, b"c=68,r=26") >= 2
+    });
+
+    for _ in 0..MENU_MULTIPLAYER {
+        session.send(b"\x1b[B");
+    }
+    session.wait_until("Multiplayer highlighted", |session| {
+        session
+            .screen()
+            .lines()
+            .any(|line| row_text(line).starts_with("> Multiplayer"))
+    });
+    session.send(b"\r");
+    session.wait_for_screen(&["130R - Multiplayer", "Host race", "Join race"]);
+    let raw = session.raw_text();
+    let last_frame = raw
+        .rfind("\x1b_Ga=T")
+        .expect("showroom frames before the Multiplayer hub");
+    let delete_pos = raw
+        .rfind("\x1b_Ga=d,d=A")
+        .expect("delete-all when leaving the main menu for Multiplayer");
+    let hub_text = raw
+        .rfind("130R - Multiplayer")
+        .expect("Multiplayer hub text");
+    assert!(
+        delete_pos > last_frame,
+        "the showroom hero is deleted before the Multiplayer hub is drawn"
+    );
+    assert!(
+        hub_text > delete_pos,
+        "delete-all happens before the Multiplayer hub appears"
+    );
+    assert!(
+        !raw[delete_pos..].contains("\x1b_Ga=T"),
+        "no showroom frame is sent on the Multiplayer hub"
+    );
+
+    // Esc returns to the main menu: the hero starts and animates again.
+    let before_return = session.raw.len();
+    session.send(b"\x1b");
+    session.wait_for_screen(&["Player profile: Yash", "DRIVE", "Press q to quit"]);
+    session.wait_until("restored showroom frames after Multiplayer", |session| {
+        frame_headers(&session.raw[before_return..])
+            .iter()
+            .filter(|header| header.contains("c=68,r=26"))
+            .count()
+            >= 3
+    });
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
 }

@@ -723,6 +723,38 @@ pub fn input_field(grid: &mut Grid, x: usize, y: usize, width: usize, input: &st
     }
 }
 
+/// Draws a text input field for long single-line input (tickets, addresses):
+/// same styling as [`input_field`] but shows the tail of the input so the
+/// cursor and the latest pasted characters stay visible (horizontal tail
+/// scroll).
+pub fn input_field_tail(grid: &mut Grid, x: usize, y: usize, width: usize, input: &str) {
+    for col in x..x + width {
+        grid.put_bg(col, y, ' ', INK_SELECT_FG, INK_BORDER, false);
+    }
+    if width < 5 || y >= grid.rows() {
+        return;
+    }
+    let capacity = width - 4;
+    let chars: Vec<char> = input.chars().collect();
+    let start = chars.len().saturating_sub(capacity);
+    let shown: String = chars[start..].iter().collect();
+    let line = format!("> {shown}");
+    let written = put_styled(
+        grid,
+        x + 1,
+        y,
+        width.saturating_sub(1),
+        &line,
+        INK_SELECT_FG,
+        true,
+        Some(INK_BORDER),
+    );
+    let cursor = x + 1 + written;
+    if cursor < x + width - 1 && cursor < grid.cols() {
+        grid.put_bg(cursor, y, '█', INK_ACCENT, INK_BORDER, true);
+    }
+}
+
 /// Draws a screen title row: red block, bold title text and a trailing rule.
 pub fn title_row(grid: &mut Grid, x: usize, y: usize, width: usize, title: &str) {
     if width == 0 || y >= grid.rows() || x >= grid.cols() {

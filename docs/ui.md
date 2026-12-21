@@ -110,7 +110,7 @@ Settings → Rename uses the same panel with a `RENAME` card and Esc cancels.
 
 The main menu is the Paddock hub:
 
-- **DRIVE:** Time Trial, Quick Race, Grand Prix, Career.
+- **DRIVE:** Time Trial, Quick Race, Grand Prix, Career, Multiplayer.
 - **GARAGE:** Records, Settings, Quit.
 - **Description:** one line for the highlighted item (for example Time Trial:
   "A solo session against the clock. Your best lap is saved as a Ghost.").
@@ -176,8 +176,8 @@ unchanged, and the hero covers only the right column's cell rectangle.
   read between frame deadlines and are never blocked by animation; first-run
   typing, menu navigation, display override changes and quit behave exactly as
   before. With the hero inactive the loop blocks on input as before.
-- **Lifecycle:** entering any picker, Settings, Records, Career screen or a
-  session deletes the hero image (`ESC_Ga=d,d=A`), closes its presenter
+- **Lifecycle:** entering any picker, Settings, Records, Career screen,
+  Multiplayer screen or a session deletes the hero image (`ESC_Ga=d,d=A`), closes its presenter
   (cleaning shared-memory objects and temp files) and drops its renderer before
   the new screen draws; returning to the main menu starts a fresh hero.
   Resizing out of the wide layout or changing its rectangle stops the hero and
@@ -195,12 +195,173 @@ unchanged, and the hero covers only the right column's cell rectangle.
   `130R_SHOWROOM_NO_GPU=1` makes showroom renderer creation fail so a PTY test
   can cover the renderer-failure fallback.
 
+## Multiplayer screens
+
+Multiplayer is a DRIVE item on the main menu after Career. The section grouping
+is data-driven: `MAIN_SECTIONS` in `src/main.rs` lists the `MAIN_ITEMS` indices
+under DRIVE and GARAGE, and the PTY tests share the same index constants from
+`crates/cli/tests/common/mod.rs`. The hub (`130R - Multiplayer`) lists `Host
+race` and `Join race`; Esc backs out to the main menu with Multiplayer still
+highlighted. Live races have 2 to 8 human drivers, no AI cars, and write
+nothing to Records, Ghosts or Career.
+
+### Host flow
+
+- **Host setup** reuses the Paddock selection shell for Circuit (five shipped
+  circuits), Race distance (Short 3 laps, Standard 5 laps, Full official lap
+  count) and Weather preset (Dry, Light rain, Heavy rain). The host car uses
+  the Player profile name and team with the Beginner scheme, steering
+  calibration X and Medium starting Compound; each client picks its own car in
+  the lobby. Enter opens the lobby, Esc returns to the hub. A transport error
+  shows inline in red.
+- **Host lobby** (`130R - Multiplayer - Host lobby`) shows the ticket (wrapped
+  across lines, never truncated), the picked Circuit, Race distance and
+  Weather preset, and a `PLAYERS n/8` table with seat, team colour swatch,
+  driver name, team, ready flag (`Yes`/`No`), ping (`N ms`) and Direct/Relayed
+  path when the transport reports one. The host row shows the host's own
+  details. Up/Down moves the red bar over client rows, `K` (or Backspace)
+  removes the selected waiting client (`Removed <name>.`), Enter starts the
+  race when the net rule holds (at least two players connected and every client
+  ready), and Esc leaves the lobby and sends `Bye`. A status line reads `All
+  ready. Press Enter to start the race.`, `Waiting for players (2 to 8). Share
+  the ticket.` or `Waiting for every client to be ready.`; join/leave events
+  appear as a message line.
+- Starting moves straight into the shared race screen with the live
+  `RaceSession` (N human seats, grid in lobby order).
+
+### Join and client flow
+
+- **Join race** (`130R - Multiplayer - Join race`) has a text input that shows
+  the tail of long tickets or Direct addresses (horizontal tail scroll, so a
+  pasted ticket stays visible at the latest characters) and accepts typing and
+  paste. Enter validates the ticket before dialling; inline red errors cover an
+  empty ticket (`Paste the host's ticket first.`), spaces (`A ticket cannot
+  contain spaces.`), an over-long ticket (`That ticket is too long.`) and a
+  malformed ticket or address (`That is not a valid ticket or Direct
+  address.`). Esc goes back to the hub. In a non-test build without the real
+  transport wired yet, the join screen shows the seam error inline.
+- **Client lobby** (`130R - Multiplayer - Join lobby`) shows `JOINING` with the
+  ticket while dialling and the handshake runs. Once welcomed it shows the host
+  config (host name, Circuit, Race distance with laps, Weather preset), the
+  ticket, the player list (own seat highlighted in red), the own link tag
+  (`DIRECT 8 ms` / `RELAY 41 ms`, or RTT only before the path is known) and
+  five selectable rows: Team (10 fictional teams), Scheme (Beginner/Advanced),
+  Steering calibration (X/Y), Starting compound (Soft/Medium/Hard, dry
+  presets) and Ready (`No`/`Yes`). Up/Down moves the red bar, Left/Right
+  changes the value, Enter on Ready or `R` toggles Ready, and every change is
+  sent to the host. Defaults come from the Player profile: profile team,
+  Beginner, calibration X, Medium. Esc leaves the lobby with `Bye` and returns
+  to the hub.
+- A rejected join shows the plain-English reject reason on the Join race
+  screen (`The lobby is full.`, `The race is already in progress.`, ... ) with
+  the ticket still in the field. Host closed, kicked, timed out or connection
+  lost while in the lobby returns to the main menu with a clear message
+  (`The host closed the lobby.`, `The host removed you from the lobby.`,
+  `Connection lost.`, `Host lost. Connection closed.`). When the host sends
+  `Started`, the client enters the same live race screen as the host.
+
+### Live race HUD, leave dialog and results
+
+- Live races use the Quick Race screen in Textmode or the 3D view, chosen
+  independently on each terminal. The HUD title reads `130R | <Circuit> |
+  Multiplayer | <Scheme> | <own seat name> (<own team>)` from the viewer's own
+  live seat config (not the host's `RaceConfig`), and the live link tag
+  (`DIRECT 8 ms` / `RELAY 41 ms`, or `8 ms` before the path is known) is
+  right-aligned on the HUD title row in Textmode and the 3D view's top rows.
+  There is no AI difficulty line in the title. Textmode maps and the 3D view
+  draw the N live cars; the camera, player car and HUD follow the viewer's
+  seat. The host's tag shows the highest client ping, the client's its own.
+- Live races have no pause. Esc (or the Pause action) opens `Leave race? Y/N`
+  without freezing ticks or input sampling: the host keeps pumping the network
+  and stepping the race, the client keeps sampling inputs and reading
+  snapshots. `Y` leaves: the host sends `Bye { HostLeft }` and ends the race for
+  everyone; the client sends `Bye { Leaving }`, its seat becomes DNF on the
+  host and the host race continues. `N` or Esc closes the dialog and resumes
+  control. Ctrl-C quits the app with the usual terminal, image and network
+  cleanup (the leaving `Bye` is sent).
+- Finished live races use the Paddock results screen with mode title
+  `Multiplayer` (`Multiplayer · Results · <Circuit>`), fed by the final
+  authoritative `RaceSnapshot` from the host: the host sees its own
+  `HostSession::final_snapshot()`, the client the `RaceOver` snapshot. Both
+  ends show the same order, times, penalties and `DNF` entries for N seats.
+  Live results hide the AI difficulty line and show no Career points line.
+  Enter, Esc and Q return to the main menu with Multiplayer highlighted;
+  Ctrl-C quits.
+
+### Layout, colour and idle updates
+
+- Lobby and join screens use `paddock::begin` (header with wordmark, tagline,
+  driver, team swatch and sound; footer hints) and `paddock::panel`,
+  `draw_wrapped` and `draw_side_card`, with the red selection bar in 24-bit
+  colour or the xterm-256 fallback. Wide layouts (108 columns and 22 rows) put
+  the players and own options on the left and a `LOBBY` / `LIVE LOBBY` card
+  with setup, ticket, link tag and help on the right. 80×24 layouts are single
+  column and are covered by 80×24 PTY tests (host setup, host lobby with 2–3
+  players, join screen and client lobby). The worst-case row budget fits the
+  22-row body exactly: the host lobby needs 1 title + 1 setup + 4 wrapped
+  ticket lines (252 characters at 78 columns) + 11 player panel rows (8
+  players) + 1 status = 18 rows, and the client lobby needs 1 + 1 + 4 + 11 + 5
+  option rows = 22 rows. Every menu and lobby element stays real terminal
+  text.
+- Host lobby, client lobby and the join screen are poll-driven: the game loop
+  waits with `event::poll(25 ms)` and calls `App::tick()` on timeout instead
+  of blocking in `event::read()`. Ticks pump the active `HostSession` or
+  `ClientSession`, handle net events and start the race when the host starts or
+  `Started` arrives; a redraw happens only when an event, lobby change, RTT
+  change or screen change happens. The showroom hero is stopped and its image
+  deleted before any Multiplayer screen opens, and a fresh hero starts when
+  the main menu is shown again.
+
+### Transport seam and test hooks
+
+`crates/cli/src/multiplayer.rs` is the only place a transport is constructed:
+`create_host_link(&MpRuntime)` and `create_client_link(&MpRuntime)` return a
+`HostLink` (`Box<dyn NetTransport>`, ticket, `PathReporter`) or `ClientLink`
+(`Box<dyn NetTransport>`, `PathReporter`). The CLI creates the tokio runtime
+(`MpRuntime`) when Multiplayer opens and drops it when it closes (ADR 0003).
+**Wiring step for the real transport:** ticket 36's iroh/Direct
+`IrohTransport` replaces the `TRANSPORT_NOT_WIRED` fallback in those two
+functions, bound on `runtime.handle()`, with the ticket string it produces and
+a `PathReporter` that reads the selected path from the transport for the
+client (`seat = None`) or a host client seat (`Some(seat)`). Until then,
+non-test builds show `Multiplayer transport is not wired in this build yet.`
+inline on the setup/join screen.
+
+Debug builds (`debug_assertions`) plug in the offline deterministic in-memory
+transport (`net::InMemoryNetwork`, no sockets) when `130R_MP_TEST` is set:
+
+| Variable | Purpose |
+| --- | --- |
+| `130R_MP_TEST=host` | Host side uses an in-memory host endpoint plus scripted in-memory clients; the ticket is `inmem:1`. |
+| `130R_MP_TEST_BOTS=<1..7>` | Number of scripted clients (default 1). They join, ready up automatically and hold throttle in the race. |
+| `130R_MP_TEST=client` | Client side uses an in-memory client endpoint and an embedded scripted host; tickets must look like `inmem:<id>` (`inmem:1`). |
+| `130R_MP_TEST_HOST=ok\|full\|racing\|host-leaves\|race-host-leaves` | Embedded host scenario: normal lobby and auto-start ~700 ms after every client is ready; lobby prefilled to 8 players; race already in progress; host closes the lobby after ~0.9 s; host closes the race 350 ms after starting. |
+| `130R_MP_TEST_PATH=direct\|relay` | Simulates the `PathReporter` path kind for lobby rows and the HUD tag; unset reports RTT only. |
+| `130R_MP_FAST_START=1` | Debug hook: starts the host live race on its final lap with lights skipped, every human car 20 m before the line at 30 m/s, and the shortest Start lead (64 ms) so PTY tests finish in about a second. |
+| `130R_VIEW3D_FAIL_AFTER_FRAMES=<n>` | Debug hook: the 3D view returns a renderer/presenter-style error after `n` presented frames so a PTY test can check the live mid-race fallback to Textmode. |
+
+### Measured numbers (in-memory test transport)
+
+Measured on 21 December 2026 with `cargo nextest` on the debug binary (Apple
+M5, macOS aarch64), no sockets:
+
+| Check | Result |
+| --- | --- |
+| `RaceSource` unit tests (`race_source::tests`, 5 tests) | pass in 0.06 s: local stepping matches a direct `RaceSession` frame for frame; host sampler runs at the fixed ~125 Hz rate (tolerance ±16 calls); client source hits 125 Hz sampling, interpolates host/client snapshots and reports `HostLost` after the 3 s snapshot timeout; a leaving client becomes DNF for the host |
+| Host PTY flow (80×24 Textmode, embedded client) | 2.0 s including lobby, race and results; lobby join/ready appears within the first 25 ms idle ticks |
+| Client PTY flow (80×24 Textmode, DIRECT tag, choices, race, results) | 2.7 s; lobby link tag `DIRECT 0–30 ms` over the in-memory clean link |
+| Join rejection PTY test (racing and full) | 0.4 s for both scenarios |
+| Leave confirmation during live host race | 0.7 s dialog wait shows the PRE-START countdown advancing; 1.2 s total test |
+| 3D live host race (fake Kitty, 30×120) | 1.8 s to results; HUD link tag `DIRECT 0 ms`; frames at the normal 960×540 tier |
+| 3D mid-race fallback to Textmode | 1.8 s; after 4 frames the Textmode loop continues the same race to results |
+| Showroom hero stop/restore around Multiplayer | 0.6 s; delete-all sent before the hub text and hero frames restart on return |
+
 ## Results and classification screens
 
 The post-session screens use the same Paddock shell: Quick Race results, Grand
 Prix Qualifying classification (before the race and again after the race),
-Grand Prix race results, Career Qualifying classification and Career round
-results. `crates/cli/src/race_ui.rs` draws them into a fresh `Grid` through
+Grand Prix race results, Career Qualifying classification, Career round
+results and Multiplayer live race results. `crates/cli/src/race_ui.rs` draws them into a fresh `Grid` through
 `paddock::begin`: the `130R` wordmark chip, the `Terminal Formula Racing`
 tagline, the driver name, the session team name with its `■` swatch in the
 team colour and `Sound: On` / `Sound: Off` from the session settings. The
@@ -211,7 +372,7 @@ the mode, screen and circuit:
 - `<Mode> · Results · <Circuit>` for race results.
 - `<Mode> · Qualifying classification · <Circuit>` for Qualifying.
 
-`<Mode>` is `Quick Race`, `Grand Prix` or `Career Round n/5`. Footer hints show
+`<Mode>` is `Quick Race`, `Grand Prix`, `Career Round n/5` or `Multiplayer`. Footer hints show
 the Enter action (`Press Enter to start the race.` before a Grand Prix or
 Career race, `Press Enter for the Qualifying classification.`,
 `Press Enter for the standings.` or `Press Enter to return to the main menu.`)
@@ -280,7 +441,10 @@ normally after the 3D view image is deleted.
   `Tyre: <Compound> · N stops`, `Penalty: +Ns` / `Penalty: None`, the player's
   best lap and the fastest lap (driver with team swatch + time). Values come
   from the engine classification after penalties, so the winner and gaps match
-  `RaceSnapshot::order` and `final_time_ms`.
+  `RaceSnapshot::order` and `final_time_ms`. In `Multiplayer` mode the table
+  shows N seats, `DNF` for withdrawn cars (and `+N lap(s)` for classified cars
+  behind the winner), and the summary hides the AI difficulty line — live races
+  have no AI cars — and shows no Career points line.
 - **Qualifying classification:** mode title, Circuit, Race distance + lap
   count, AI difficulty and Weather preset; grid-order rows with `GRID`,
   `DRIVER`, `TEAM`, `TIME`; `NO TIME` for a car with no valid time (an
@@ -328,12 +492,18 @@ flag saves nothing.
 | Records | 15-row circuit × Weather preset table | Wide card with records count, best lap and Ghost note; narrow summary lines |
 | Settings | 8 rows | Per-row explanation (rename rules, bindings, camera, display, resolution, sound status, Volume) |
 | Key bindings | 26 actions, 3 layouts | Header title carries column and visible range; capture prompt and messages stay on the last inner row |
+| Multiplayer hub | Host race, Join race | Live race summary (2–8 human drivers, no AI cars) and key steps |
+| Host setup | Circuit, Race distance, Weather preset | Circuit stats/map, lap rule for the distance, weather effect/map |
+| Host lobby | Players table; Up/Down selects a client | Ticket (wrapped), setup, start-rule status, ping/path per player, message line; `K` removes the selected client |
+| Join race | Ticket/address input | Inline validation errors, tail-scroll tip, how-to-join card |
+| Join lobby | Players table and five own-car rows | Host config, ticket, link tag, ready status, message line |
 
 All keys and flows are unchanged: Up/Down moves, Left/Right changes values or
 tabs, Enter confirms or starts, Esc goes back (and cancels rebinding/rename),
 Q quits from the main menu and records, N starts a new Career from Career
 screens, Y/N confirm overwrites and quitting a session, and Ctrl-C quits the
-app everywhere.
+app everywhere. Multiplayer adds K in the host lobby, R/Enter for Ready in the
+client lobby, and Esc → Y/N for leaving a live race (no pause).
 
 ## Tests
 
@@ -361,6 +531,20 @@ app everywhere.
   `results_keep_penalties_best_lap_fallback_and_lap_gaps_and_render_in_256_colours`,
   `wide_qualifying_and_race_thresholds_switch_layouts_and_wet_career_card_fits`,
   `footer_hints_include_next_action_and_exit_keys`).
+- Multiplayer tests: `race_source::tests` cover the shared local, host and
+  client sources; `race_ui::tests` covers live results (Multiplayer title,
+  DNF, no AI difficulty, no Career points); `main::tests` covers the
+  data-driven main-menu sections, ticket wrapping and host setup cycling.
+  New PTY tests in `terminal.rs` cover the Multiplayer menu and 80×24 layout,
+  join input validation and long-ticket tail scroll, the host setup → lobby →
+  race → results flow with an embedded in-memory client, kicking a waiting
+  client, join rejection reasons, the client lobby choices with DIRECT tag and
+  80×24 race/results, RELAY tag and host-closed/connection messages, the live
+  leave confirmation without freezing the host, and unchanged Player profile
+  bytes after live races (no Records, Ghosts or Career writes). Fake-Kitty PTY
+  tests in `view3d.rs` cover the 3D live host race with DIRECT tag and results,
+  mid-race 3D failure continuing the same live race in Textmode, and the
+  showroom hero stopping before Multiplayer and restoring on return.
 - PTY tests in `crates/cli/tests/terminal.rs` cover the splash (visible, any key
   skips, auto-advance, `130R_SKIP_SPLASH=1`), the main-menu hub (groups,
   descriptions, live context, mini map and info card, Career next-up), narrow

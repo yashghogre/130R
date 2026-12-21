@@ -18,6 +18,10 @@ use engine::sim::DEFAULT_SUBSTEPS;
 use engine::teams::{cycle_team, team_name};
 use engine::track::TrackGeometry;
 use engine::{InputLog, RACE_CAR_COUNT};
+use net::{
+    ClientConfig, ClientEvent, ClientPhase, ClientSession, HostConfig, HostEvent, HostSession,
+    Lobby, LobbyConfig, PlayerChoice,
+};
 
 mod audio_demo;
 mod audio_out;
@@ -28,8 +32,10 @@ mod drive;
 mod gallery;
 mod keyboard;
 mod kitty;
+mod multiplayer;
 mod paddock;
 mod presenter;
+mod race_source;
 mod race_ui;
 mod render;
 mod session_ui;
@@ -42,7 +48,7 @@ mod view3d;
 use paddock::{HeaderProfile, MenuItem, SelectionPage, SideCard, TextLine};
 use terminal::TerminalGuard;
 use textmode::{
-    ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DIM, INK_GOOD, INK_LABEL, INK_VALUE, Ink,
+    ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DIM, INK_GOOD, INK_LABEL, INK_VALUE, Ink, team_ink,
 };
 
 const USAGE: &str = "\
@@ -79,6 +85,7 @@ const MAIN_ITEMS: &[&str] = &[
     "Quick Race",
     "Grand Prix",
     "Career",
+    "Multiplayer",
     "Records",
     "Settings",
     "Quit",
@@ -86,11 +93,12 @@ const MAIN_ITEMS: &[&str] = &[
 
 /// One-line description of each highlighted main-menu item, in `MAIN_ITEMS`
 /// order. Uses the glossary words (Time Trial, Ghost, Weather preset, ...).
-const MAIN_DESCRIPTIONS: [&str; 7] = [
+const MAIN_DESCRIPTIONS: [&str; 8] = [
     "A solo session against the clock. Your best lap is saved as a Ghost.",
     "Pick circuit, Race distance, AI difficulty and grid slot, then go straight to lights out.",
     "Qualifying sets the grid, then comes the race.",
     "One season of five Grand Prix rounds with your team.",
+    "Host or join a live race with 2 to 8 human drivers. No AI cars.",
     "Best laps and sector times for every circuit and Weather preset.",
     "Rename driver, rebind keys, camera, display, sound and volume.",
     "Leave the Paddock and return to the terminal.",
@@ -105,9 +113,113 @@ const MENU_TIME_TRIAL: usize = 0;
 const MENU_QUICK_RACE: usize = 1;
 const MENU_GRAND_PRIX: usize = 2;
 const MENU_CAREER: usize = 3;
-const MENU_RECORDS: usize = 4;
-const MENU_SETTINGS: usize = 5;
-const MENU_QUIT: usize = 6;
+const MENU_MULTIPLAYER: usize = 4;
+const MENU_RECORDS: usize = 5;
+const MENU_SETTINGS: usize = 6;
+const MENU_QUIT: usize = 7;
+/// Main-menu section grouping: section title and the `MAIN_ITEMS` indices
+/// drawn under it, in menu order.
+const MAIN_SECTIONS: [(&str, &[usize]); 2] = [
+    (
+        "DRIVE",
+        &[
+            MENU_TIME_TRIAL,
+            MENU_QUICK_RACE,
+            MENU_GRAND_PRIX,
+            MENU_CAREER,
+            MENU_MULTIPLAYER,
+        ],
+    ),
+    ("GARAGE", &[MENU_RECORDS, MENU_SETTINGS, MENU_QUIT]),
+];
+/// Multiplayer hub entries: Host race, Join race.
+const MULTIPLAYER_ITEMS: [&str; 2] = ["Host race", "Join race"];
+const MP_HOST_RACE: usize = 0;
+const MP_JOIN_RACE: usize = 1;
+/// Host setup rows: Circuit, Race distance, Weather preset.
+const HOST_SETUP_ROW_COUNT: usize = 3;
+const HOST_SETUP_LABELS: [&str; HOST_SETUP_ROW_COUNT] =
+    ["Circuit", "Race distance", "Weather preset"];
+/// Client lobby rows: Team, Scheme, Steering calibration, Starting compound,
+/// Ready.
+const CLIENT_SETUP_ROW_COUNT: usize = 5;
+const CLIENT_READY_ROW: usize = 4;
+/// Idle poll timeout for the lobby and join screens, ms (poll-driven updates
+/// instead of blocking in `event::read`).
+const MP_IDLE_TICK_MS: u64 = 25;
+
+/// Menu items for the main menu with the data-driven DRIVE/GARAGE section
+/// grouping; the order matches `MAIN_ITEMS` and `MAIN_DESCRIPTIONS`.
+fn main_menu_items() -> Vec<MenuItem> {
+    let mut items = Vec::with_capacity(MAIN_ITEMS.len());
+    for (section, indices) in MAIN_SECTIONS {
+        for (position, &index) in indices.iter().enumerate() {
+            if let Some(label) = MAIN_ITEMS.get(index) {
+                items.push(if position == 0 {
+                    MenuItem::with_section(section, *label)
+                } else {
+                    MenuItem::new(*label)
+                });
+            }
+        }
+    }
+    items
+}
+
+/// Host setup choices: circuit, Race distance and Weather preset.
+#[derive(Debug, Clone, Copy, Default)]
+struct HostSetupChoices {
+    track_index: usize,
+    distance_index: usize,
+    weather_index: usize,
+}
+
+impl HostSetupChoices {
+    fn track_id(&self) -> TrackId {
+        TrackId::SHIPPED[self.track_index.min(TrackId::SHIPPED.len() - 1)]
+    }
+
+    fn distance(&self) -> RaceDistance {
+        RaceDistance::ALL[self.distance_index.min(RaceDistance::ALL.len() - 1)]
+    }
+
+    fn weather(&self) -> WeatherPreset {
+        WeatherPreset::ALL[self.weather_index.min(WeatherPreset::ALL.len() - 1)]
+    }
+
+    fn lobby_config(&self) -> LobbyConfig {
+        LobbyConfig {
+            circuit: self.track_id(),
+            distance: self.distance(),
+            weather: self.weather(),
+        }
+    }
+
+    fn adjust(&mut self, selected: usize, delta: i8) {
+        let step = |index: usize, len: usize| -> usize {
+            ((index as i8 + delta).rem_euclid(len as i8)) as usize
+        };
+        match selected {
+            0 => self.track_index = step(self.track_index, TrackId::SHIPPED.len()),
+            1 => self.distance_index = step(self.distance_index, RaceDistance::ALL.len()),
+            2 => self.weather_index = step(self.weather_index, WeatherPreset::ALL.len()),
+            _ => {}
+        }
+    }
+
+    fn value_text(&self, row: usize) -> String {
+        match row {
+            0 => self.track_id().display_name().to_string(),
+            1 => {
+                let laps = self
+                    .distance()
+                    .laps(official_lap_count(self.track_id().label()));
+                format!("{} ({} laps)", self.distance().label(), laps)
+            }
+            _ => self.weather().label().to_string(),
+        }
+    }
+}
 const SETTINGS_ITEMS: usize = 8;
 /// Tabs on the Career calendar/standings screen between rounds.
 const CAREER_HUB_TABS: usize = 3;
@@ -667,6 +779,47 @@ enum Screen {
         capturing: bool,
         message: Option<String>,
     },
+    Multiplayer {
+        selected: usize,
+    },
+    HostSetup {
+        selected: usize,
+        choices: HostSetupChoices,
+        message: Option<String>,
+    },
+    HostLobby,
+    JoinRace {
+        input: String,
+        error: Option<String>,
+    },
+    ClientLobby,
+}
+
+/// Host lobby session owned while the host lobby screen is open.
+struct HostLobbyState {
+    session: HostSession,
+    epoch: Instant,
+    ticket: String,
+    paths: Box<dyn multiplayer::PathReporter>,
+    selected_seat: u8,
+    message: Option<String>,
+}
+
+/// Client lobby session owned from the join request until the race starts or
+/// the join ends.
+struct ClientLobbyState {
+    session: ClientSession,
+    epoch: Instant,
+    ticket: String,
+    paths: Box<dyn multiplayer::PathReporter>,
+    selected: usize,
+    last_rtt: Option<u32>,
+    message: Option<String>,
+}
+
+enum MpSession {
+    Host(Box<HostLobbyState>),
+    Client(Box<ClientLobbyState>),
 }
 
 struct App {
@@ -677,6 +830,12 @@ struct App {
     /// Lazily loaded track packs for the Paddock mini maps (one slot per
     /// shipped circuit, in `TrackId::SHIPPED` order).
     tracks: Vec<OnceCell<Option<TrackGeometry>>>,
+    /// Active multiplayer lobby session (host or client) while on a lobby
+    /// screen; moved into the race source when the race starts.
+    mp: Option<MpSession>,
+    /// Tokio runtime owned by the CLI from opening Multiplayer until leaving
+    /// it (ADR 0003); ticket 36's transport tasks run on it.
+    mp_runtime: Option<multiplayer::MpRuntime>,
 }
 
 /// Terminal size in cells, clamped like the Paddock grid.
@@ -706,6 +865,8 @@ fn game_ui(dir: PathBuf, loaded: Option<Profile>) -> Result<(), String> {
         tracks: (0..TrackId::SHIPPED.len())
             .map(|_| OnceCell::new())
             .collect(),
+        mp: None,
+        mp_runtime: None,
     };
 
     let _guard = TerminalGuard::enter().map_err(|err| format!("terminal error: {err}"))?;
@@ -740,11 +901,21 @@ fn game_ui(dir: PathBuf, loaded: Option<Profile>) -> Result<(), String> {
 
     loop {
         // Wait for input: with the hero live, wake at the next frame deadline;
-        // otherwise block until an event arrives.
+        // on poll-driven multiplayer screens (lobby, join), wake at the idle
+        // tick to pump the network; otherwise block until an event arrives.
+        let idle = app.needs_idle_tick();
         let event = match next_frame {
             Some(deadline) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if event::poll(remaining).map_err(|err| format!("terminal error: {err}"))? {
+                    Some(event::read().map_err(|err| format!("terminal error: {err}"))?)
+                } else {
+                    None
+                }
+            }
+            None if idle => {
+                let timeout = Duration::from_millis(MP_IDLE_TICK_MS);
+                if event::poll(timeout).map_err(|err| format!("terminal error: {err}"))? {
                     Some(event::read().map_err(|err| format!("terminal error: {err}"))?)
                 } else {
                     None
@@ -772,6 +943,13 @@ fn game_ui(dir: PathBuf, loaded: Option<Profile>) -> Result<(), String> {
                 }
                 _ => {}
             }
+        } else if idle && next_frame.is_none() {
+            let (changed, flow) = app.tick()?;
+            if flow == Flow::Quit {
+                hero.stop();
+                return Ok(());
+            }
+            redraw = changed;
         }
 
         // Redraw text only when input changed the screen or the terminal size
@@ -880,6 +1058,252 @@ fn plain_char(key: &KeyEvent, c: char) -> bool {
 }
 
 /// Turns a captured key press into a bindable key. Esc is handled by the caller.
+/// Current client car choice from the lobby copy of the client's own seat.
+fn client_choice(state: &ClientLobbyState) -> PlayerChoice {
+    let player = state.session.lobby().and_then(|lobby| {
+        state
+            .session
+            .seat()
+            .and_then(|seat| lobby.players.get(usize::from(seat)))
+    });
+    match player {
+        Some(player) => PlayerChoice {
+            team: player.team,
+            preset: player.preset,
+            calibration: player.calibration,
+            compound: player.compound,
+            ready: player.ready,
+        },
+        None => PlayerChoice {
+            team: 0,
+            preset: Preset::Beginner,
+            calibration: SteeringCalibration::X,
+            compound: Compound::Medium,
+            ready: false,
+        },
+    }
+}
+
+/// Applies Left/Right on the selected client lobby row.
+fn client_lobby_adjust(state: &mut ClientLobbyState, delta: i8) {
+    let now = state.epoch.elapsed();
+    let mut choice = client_choice(state);
+    let step = |index: usize, len: usize| -> usize {
+        ((index as i8 + delta).rem_euclid(len as i8)) as usize
+    };
+    match state.selected {
+        0 => choice.team = step(usize::from(choice.team), TEAMS.len()) as u8,
+        1 => {
+            choice.preset = match choice.preset {
+                Preset::Beginner => Preset::Advanced,
+                Preset::Advanced => Preset::Beginner,
+            };
+        }
+        2 => {
+            choice.calibration = match choice.calibration {
+                SteeringCalibration::X => SteeringCalibration::Y,
+                SteeringCalibration::Y => SteeringCalibration::X,
+            };
+        }
+        3 => {
+            let index = Compound::DRY
+                .iter()
+                .position(|compound| *compound == choice.compound)
+                .unwrap_or(1);
+            let next = step(index, Compound::DRY.len());
+            choice.compound = Compound::DRY[next.min(Compound::DRY.len() - 1)];
+        }
+        _ => choice.ready = !choice.ready,
+    }
+    match state.session.set_choice(now, choice) {
+        Ok(()) => state.message = None,
+        Err(err) => state.message = Some(err.to_string()),
+    }
+}
+
+/// Toggles the client's Ready flag, keeping its current car choice.
+fn client_lobby_toggle_ready(state: &mut ClientLobbyState) {
+    let now = state.epoch.elapsed();
+    let ready = client_choice(state).ready;
+    if let Err(err) = state.session.set_ready(now, !ready) {
+        state.message = Some(err.to_string());
+    }
+}
+
+/// Live link tag text, or `measuring...` before any RTT is known.
+fn link_text(path: Option<multiplayer::LinkPath>, rtt_ms: Option<u32>) -> String {
+    multiplayer::LinkTag { path, rtt_ms }
+        .text()
+        .unwrap_or_else(|| "measuring...".to_string())
+}
+
+/// Wraps a ticket or Direct address to `width` cells with `label` on the
+/// first line, hard-splitting long tickets so the whole ticket is shown.
+fn ticket_lines(ticket: &str, width: usize, label: &str) -> Vec<String> {
+    let width = width.max(8);
+    let mut lines = Vec::new();
+    let mut line = format!("{label} ");
+    let mut count = line.chars().count();
+    for ch in ticket.chars() {
+        if count >= width {
+            lines.push(std::mem::take(&mut line));
+            count = 0;
+        }
+        line.push(ch);
+        count += 1;
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// Host lobby start-rule status line.
+fn host_lobby_status(lobby: &Lobby, can_start: bool) -> String {
+    if can_start {
+        "All ready. Press Enter to start the race.".to_string()
+    } else if lobby.players.len() < engine::race::MIN_LIVE_SEATS {
+        "Waiting for players (2 to 8). Share the ticket.".to_string()
+    } else if lobby.players.iter().skip(1).any(|player| !player.ready) {
+        "Waiting for every client to be ready.".to_string()
+    } else {
+        "Waiting for the lobby.".to_string()
+    }
+}
+
+/// Client lobby option rows: label and current value for Team, Scheme,
+/// Steering calibration, Starting compound and Ready.
+fn client_option_rows(choice: &PlayerChoice) -> [(String, String); CLIENT_SETUP_ROW_COUNT] {
+    [
+        (
+            "Team".to_string(),
+            selected_team(choice.team).name.to_string(),
+        ),
+        ("Scheme".to_string(), choice.preset.name().to_string()),
+        (
+            "Steering calibration".to_string(),
+            choice.calibration.label().to_string(),
+        ),
+        (
+            "Starting compound".to_string(),
+            choice.compound.label().to_string(),
+        ),
+        (
+            "Ready".to_string(),
+            if choice.ready { "Yes" } else { "No" }.to_string(),
+        ),
+    ]
+}
+
+/// Draws the lobby players table inside `inner`: seat, team swatch, driver
+/// name, team, ready flag, ping and Direct/Relayed path when reported. The
+/// row at `highlight_seat` gets the red selection bar.
+fn draw_lobby_players(
+    grid: &mut Grid,
+    inner: paddock::Rect,
+    lobby: &Lobby,
+    paths: &dyn multiplayer::PathReporter,
+    highlight_seat: Option<u8>,
+) {
+    if inner.is_empty() {
+        return;
+    }
+    let mut y = inner.y;
+    paddock::put_clipped(
+        grid,
+        inner.x,
+        y,
+        inner.w,
+        &format!(
+            " #   {:<12} {:<19} {:<3} {:<6} {:<7}",
+            "DRIVER", "TEAM", "RDY", "PING", "PATH"
+        ),
+        INK_LABEL,
+        true,
+    );
+    y += 1;
+    for player in &lobby.players {
+        if y >= inner.bottom() {
+            break;
+        }
+        let ping = player
+            .ping_ms
+            .map_or_else(|| "-".to_string(), |ms| format!("{ms} ms"));
+        let path = paths
+            .path_for(Some(player.seat))
+            .map_or("-", multiplayer::LinkPath::label);
+        let ready = if player.ready { "Yes" } else { "No" };
+        let name: String = player.name.chars().take(12).collect();
+        let team = selected_team(player.team).name;
+        if highlight_seat == Some(player.seat) {
+            let content = format!(
+                "{} ■ {name:<12} {team:<19} {ready:<3} {ping:<6} {path:<7}",
+                player.seat
+            );
+            paddock::selection_bar(grid, inner.x, y, inner.w, &content);
+        } else {
+            paddock::put_clipped(
+                grid,
+                inner.x + 1,
+                y,
+                1,
+                &player.seat.to_string(),
+                INK_VALUE,
+                false,
+            );
+            grid.put(inner.x + 3, y, '■', team_ink(player.team), true);
+            paddock::put_clipped(grid, inner.x + 5, y, 12, &name, INK_VALUE, false);
+            paddock::put_clipped(grid, inner.x + 18, y, 19, team, INK_DIM, false);
+            paddock::put_clipped(
+                grid,
+                inner.x + 38,
+                y,
+                3,
+                ready,
+                if player.ready { INK_GOOD } else { INK_LABEL },
+                false,
+            );
+            paddock::put_clipped(grid, inner.x + 42, y, 6, &ping, INK_VALUE, false);
+            paddock::put_clipped(grid, inner.x + 49, y, 8, path, INK_VALUE, false);
+        }
+        y += 1;
+    }
+}
+
+/// Draws the five client lobby option rows (Team, Scheme, Steering
+/// calibration, Starting compound, Ready) with the red bar on `selected`.
+fn draw_client_options(
+    grid: &mut Grid,
+    x: usize,
+    y: &mut usize,
+    width: usize,
+    bottom: usize,
+    options: &[(String, String); CLIENT_SETUP_ROW_COUNT],
+    selected: usize,
+) {
+    for (index, (label, value)) in options.iter().enumerate() {
+        if *y >= bottom {
+            break;
+        }
+        let text = format!("{label:<20} {value}");
+        if index == selected {
+            paddock::selection_bar(grid, x, *y, width, &text);
+        } else {
+            paddock::put_clipped(grid, x, *y, width, &format!("   {text}"), INK_VALUE, false);
+        }
+        *y += 1;
+    }
+}
+
+/// Race seed for a host lobby, overridable by `130R_RACE_SEED` like Quick
+/// Race.
+fn mp_race_seed() -> u64 {
+    std::env::var("130R_RACE_SEED")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(race_ui::DEFAULT_RACE_SEED)
+}
+
 pub(crate) fn key_from_event(key: &KeyEvent) -> Option<Key> {
     match key.code {
         KeyCode::Char(c) if plain_char(key, c) => Some(Key::from_char(c)),
@@ -940,6 +1364,7 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent) -> Result<Flow, String> {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.close_mp_session();
             return Ok(Flow::Quit);
         }
 
@@ -955,6 +1380,9 @@ impl App {
         let mut create_career: Option<(CareerChoices, bool)> = None;
         let mut open_round_intro = false;
         let mut start_career_round = false;
+        let mut host_start = false;
+        let mut open_host: Option<HostSetupChoices> = None;
+        let mut join_attempt: Option<Result<String, String>> = None;
         match &mut self.screen {
             Screen::FirstRun { input, error } => match key.code {
                 KeyCode::Enter => match Profile::new(input) {
@@ -1011,6 +1439,11 @@ impl App {
                         } else {
                             Screen::CareerHub { tab: 0 }
                         };
+                    }
+                    MENU_MULTIPLAYER => {
+                        self.mp = None;
+                        self.mp_runtime = Some(multiplayer::MpRuntime::new()?);
+                        self.screen = Screen::Multiplayer { selected: 0 };
                     }
                     MENU_RECORDS => {
                         self.screen = Screen::Records;
@@ -1454,6 +1887,184 @@ impl App {
                     }
                 }
             }
+            Screen::Multiplayer { selected } => match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => {
+                    *selected = (*selected + 1).min(MULTIPLAYER_ITEMS.len() - 1);
+                }
+                KeyCode::Enter => match *selected {
+                    MP_HOST_RACE => {
+                        self.screen = Screen::HostSetup {
+                            selected: 0,
+                            choices: HostSetupChoices::default(),
+                            message: None,
+                        };
+                    }
+                    MP_JOIN_RACE => {
+                        self.screen = Screen::JoinRace {
+                            input: String::new(),
+                            error: None,
+                        };
+                    }
+                    _ => {}
+                },
+                KeyCode::Esc => {
+                    self.screen = Screen::MainMenu {
+                        selected: MENU_MULTIPLAYER,
+                        message: None,
+                    };
+                }
+                _ => {}
+            },
+            Screen::HostSetup {
+                selected,
+                choices,
+                message,
+            } => match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => {
+                    *selected = (*selected + 1).min(HOST_SETUP_ROW_COUNT - 1);
+                }
+                KeyCode::Left => {
+                    choices.adjust(*selected, -1);
+                    *message = None;
+                }
+                KeyCode::Right => {
+                    choices.adjust(*selected, 1);
+                    *message = None;
+                }
+                KeyCode::Esc => {
+                    self.screen = Screen::Multiplayer {
+                        selected: MP_HOST_RACE,
+                    };
+                }
+                KeyCode::Enter => open_host = Some(*choices),
+                _ => {}
+            },
+            Screen::HostLobby => {
+                if let Some(MpSession::Host(state)) = self.mp.as_mut() {
+                    let now = state.epoch.elapsed();
+                    match key.code {
+                        KeyCode::Up => {
+                            let client_seats =
+                                state.session.lobby().players.len().saturating_sub(1);
+                            state.selected_seat = if client_seats == 0 {
+                                0
+                            } else {
+                                state.selected_seat.saturating_sub(1).max(1)
+                            };
+                        }
+                        KeyCode::Down => {
+                            let client_seats =
+                                state.session.lobby().players.len().saturating_sub(1);
+                            state.selected_seat = if client_seats == 0 {
+                                0
+                            } else {
+                                (state.selected_seat + 1).min(client_seats as u8).max(1)
+                            };
+                        }
+                        KeyCode::Char('k') | KeyCode::Char('K') | KeyCode::Backspace => {
+                            let players = state.session.lobby().players;
+                            let seat = state.selected_seat;
+                            if seat >= 1 && usize::from(seat) < players.len() {
+                                let name = players[usize::from(seat)].name.clone();
+                                match state.session.kick(now, seat, net::ByeReason::Kicked) {
+                                    Ok(()) => state.message = Some(format!("Removed {name}.")),
+                                    Err(err) => state.message = Some(err.to_string()),
+                                }
+                                let clients = state.session.lobby().players.len().saturating_sub(1);
+                                state.selected_seat = if clients == 0 { 0 } else { 1 };
+                            } else {
+                                state.message = Some("No client selected to remove.".to_string());
+                            }
+                        }
+                        KeyCode::Enter => match state.session.start_race(now) {
+                            Ok(_) => {
+                                multiplayer::apply_live_fast_start(&mut state.session);
+                                host_start = true;
+                            }
+                            Err(err) => state.message = Some(err.to_string()),
+                        },
+                        KeyCode::Esc => {
+                            state.session.leave(now);
+                            self.mp = None;
+                            self.screen = Screen::Multiplayer {
+                                selected: MP_HOST_RACE,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Screen::JoinRace { input, error } => match key.code {
+                KeyCode::Esc => {
+                    self.screen = Screen::Multiplayer {
+                        selected: MP_JOIN_RACE,
+                    };
+                }
+                KeyCode::Enter => join_attempt = Some(multiplayer::validate_ticket(input)),
+                KeyCode::Backspace => {
+                    input.pop();
+                    *error = None;
+                }
+                KeyCode::Char(c) if plain_char(&key, c) => {
+                    input.push(c);
+                    *error = None;
+                }
+                _ => {}
+            },
+            Screen::ClientLobby => {
+                if let Some(MpSession::Client(state)) = self.mp.as_mut() {
+                    let now = state.epoch.elapsed();
+                    let joined = state.session.phase() == ClientPhase::Lobby;
+                    match key.code {
+                        KeyCode::Esc => {
+                            state.session.leave(now, net::ByeReason::Leaving);
+                            self.mp = None;
+                            self.screen = Screen::Multiplayer {
+                                selected: MP_JOIN_RACE,
+                            };
+                        }
+                        KeyCode::Up if joined => {
+                            state.selected = state.selected.saturating_sub(1);
+                        }
+                        KeyCode::Down if joined => {
+                            state.selected = (state.selected + 1).min(CLIENT_SETUP_ROW_COUNT - 1);
+                        }
+                        KeyCode::Left | KeyCode::Right if joined => {
+                            let delta = if key.code == KeyCode::Left { -1 } else { 1 };
+                            client_lobby_adjust(state, delta);
+                        }
+                        KeyCode::Enter if joined && state.selected == CLIENT_READY_ROW => {
+                            client_lobby_toggle_ready(state);
+                        }
+                        KeyCode::Char('r') | KeyCode::Char('R') if joined => {
+                            client_lobby_toggle_ready(state);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(choices) = open_host
+            && let Err(err) = self.open_host_lobby(&choices)
+            && let Screen::HostSetup { message, .. } = &mut self.screen
+        {
+            *message = Some(err);
+        }
+        if let Some(attempt) = join_attempt {
+            let result = match attempt {
+                Ok(ticket) => self.open_client_lobby(ticket),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = result
+                && let Screen::JoinRace { error, .. } = &mut self.screen
+            {
+                *error = Some(err);
+            }
+        }
+        if host_start {
+            return self.start_host_live_race();
         }
         if let Some((track_index, preset, weather, compound)) = start_session {
             return self.start_session(track_index, preset, weather, compound);
@@ -1472,6 +2083,10 @@ impl App {
         }
         if start_career_round {
             return self.start_career_round();
+        }
+        if matches!(self.screen, Screen::MainMenu { .. }) {
+            self.mp = None;
+            self.mp_runtime = None;
         }
         Ok(Flow::Continue)
     }
@@ -1687,6 +2302,299 @@ impl App {
         })
     }
 
+    /// True on screens that run a poll-driven idle tick (multiplayer lobby
+    /// and join screens).
+    fn needs_idle_tick(&self) -> bool {
+        matches!(
+            self.screen,
+            Screen::HostLobby | Screen::ClientLobby | Screen::JoinRace { .. }
+        )
+    }
+
+    /// Calls `leave` on the active lobby session (sends `Bye`) and drops the
+    /// multiplayer runtime; used when the app quits from a lobby screen.
+    fn close_mp_session(&mut self) {
+        if let Some(session) = self.mp.take() {
+            match session {
+                MpSession::Host(mut state) => {
+                    let now = state.epoch.elapsed();
+                    state.session.leave(now);
+                }
+                MpSession::Client(mut state) => {
+                    let now = state.epoch.elapsed();
+                    state.session.leave(now, net::ByeReason::Leaving);
+                }
+            }
+        }
+        self.mp_runtime = None;
+    }
+
+    /// One poll-driven idle tick for a lobby or join screen. Returns whether
+    /// the screen needs a redraw and whether the app should quit.
+    fn tick(&mut self) -> Result<(bool, Flow), String> {
+        match &self.screen {
+            Screen::HostLobby => Ok((self.tick_host_lobby(), Flow::Continue)),
+            Screen::ClientLobby => self.tick_client_lobby(),
+            _ => Ok((false, Flow::Continue)),
+        }
+    }
+
+    /// Pumps the host session once and turns its events into lobby updates.
+    fn tick_host_lobby(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(MpSession::Host(state)) = self.mp.as_mut() {
+            let now = state.epoch.elapsed();
+            let events = state.session.poll(now, engine::input::ActionState::default);
+            if !events.is_empty() {
+                changed = true;
+            }
+            for event in events {
+                match event {
+                    HostEvent::PlayerJoined { name, .. } => {
+                        state.message = Some(format!("{name} joined the lobby."));
+                    }
+                    HostEvent::PlayerLeft { name, reason, .. } => {
+                        state.message = Some(match reason {
+                            net::ByeReason::Kicked => format!("Removed {name}."),
+                            _ => format!("{name} left the lobby."),
+                        });
+                    }
+                    HostEvent::PlayerTimedOut { name, .. } => {
+                        state.message = Some(format!("{name} timed out."));
+                    }
+                    HostEvent::PlayerRejected { .. } => {
+                        state.message = Some("A join request was rejected.".to_string());
+                    }
+                    HostEvent::Lobby(_)
+                    | HostEvent::PlayerPing { .. }
+                    | HostEvent::RaceStarted { .. }
+                    | HostEvent::RaceFinished(_) => {}
+                }
+            }
+            let clients = state.session.lobby().players.len().saturating_sub(1);
+            state.selected_seat = if clients == 0 {
+                0
+            } else {
+                state.selected_seat.max(1).min(clients as u8)
+            };
+        }
+        changed
+    }
+
+    /// Pumps the client session once: handles join rejection (back to the
+    /// join screen with the reason), host-closed/connection-lost (to the main
+    /// menu with a clear message), lobby/rtt/ping updates and the host's
+    /// `Started` event (starts the live race).
+    fn tick_client_lobby(&mut self) -> Result<(bool, Flow), String> {
+        enum ClientTick {
+            None,
+            Rejected(String),
+            Closed(String),
+            Started,
+        }
+        let mut changed = false;
+        let mut action = ClientTick::None;
+        if let Some(MpSession::Client(state)) = self.mp.as_mut() {
+            let now = state.epoch.elapsed();
+            let events = state.session.poll(now, engine::input::ActionState::default);
+            if !events.is_empty() {
+                changed = true;
+            }
+            for event in events {
+                match event {
+                    ClientEvent::Started { .. } => action = ClientTick::Started,
+                    ClientEvent::Rejected(reason) => {
+                        action = ClientTick::Rejected(
+                            multiplayer::reject_reason_text(reason).to_string(),
+                        );
+                    }
+                    ClientEvent::Bye(reason) => {
+                        action =
+                            ClientTick::Closed(multiplayer::bye_reason_text(reason).to_string());
+                    }
+                    ClientEvent::HostLost => {
+                        action = ClientTick::Closed("Host lost. Connection closed.".to_string());
+                    }
+                    ClientEvent::Disconnected => {
+                        action = ClientTick::Closed("Connection lost.".to_string());
+                    }
+                    ClientEvent::Connected
+                    | ClientEvent::Joined { .. }
+                    | ClientEvent::Lobby(_)
+                    | ClientEvent::RaceOver(_) => {}
+                }
+            }
+            let rtt = state.session.rtt_ms();
+            if rtt != state.last_rtt {
+                state.last_rtt = rtt;
+                changed = true;
+            }
+        }
+        match action {
+            ClientTick::None => Ok((changed, Flow::Continue)),
+            ClientTick::Rejected(message) => {
+                let ticket = match self.mp.take() {
+                    Some(MpSession::Client(state)) => state.ticket.clone(),
+                    _ => String::new(),
+                };
+                self.screen = Screen::JoinRace {
+                    input: ticket,
+                    error: Some(message),
+                };
+                Ok((true, Flow::Continue))
+            }
+            ClientTick::Closed(message) => {
+                self.mp = None;
+                self.mp_runtime = None;
+                self.screen = Screen::MainMenu {
+                    selected: MENU_MULTIPLAYER,
+                    message: Some(message),
+                };
+                Ok((true, Flow::Continue))
+            }
+            ClientTick::Started => {
+                let flow = self.start_client_live_race()?;
+                Ok((true, flow))
+            }
+        }
+    }
+
+    /// Creates the host transport through the transport seam and opens the
+    /// host lobby with the picked setup and the Player profile defaults.
+    fn open_host_lobby(&mut self, choices: &HostSetupChoices) -> Result<(), String> {
+        let runtime = self
+            .mp_runtime
+            .as_ref()
+            .ok_or("the multiplayer runtime is not running")?;
+        let link = multiplayer::create_host_link(runtime)?;
+        let track_id = choices.track_id();
+        let track = self
+            .track(track_id)
+            .cloned()
+            .ok_or_else(|| format!("circuit {} is unavailable", track_id.display_name()))?;
+        let (name, team) = {
+            let profile = self
+                .profile
+                .as_ref()
+                .ok_or("the Player profile is missing")?;
+            (
+                profile.name.clone(),
+                profile.settings.team.min((TEAMS.len() - 1) as u8),
+            )
+        };
+        let setup = choices.lobby_config();
+        let mut config = HostConfig::new(track, setup, name, mp_race_seed());
+        config.team = team;
+        config.preset = Preset::Beginner;
+        config.calibration = SteeringCalibration::X;
+        config.compound = Compound::Medium;
+        // Debug diagnostic hook: pair the fast-start final-lap setup with the
+        // shortest Start lead so terminal tests reach the race HUD quickly.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("130R_MP_FAST_START").is_some() {
+            config.start_lead_ticks = net::host::MIN_START_LEAD_TICKS;
+        }
+        let session = HostSession::new(link.transport, config).map_err(|err| err.to_string())?;
+        self.mp = Some(MpSession::Host(Box::new(HostLobbyState {
+            session,
+            epoch: Instant::now(),
+            ticket: link.ticket,
+            paths: link.paths,
+            selected_seat: 0,
+            message: None,
+        })));
+        self.screen = Screen::HostLobby;
+        Ok(())
+    }
+
+    /// Creates the client transport through the transport seam and opens the
+    /// client lobby for `ticket` with the Player profile defaults.
+    fn open_client_lobby(&mut self, ticket: String) -> Result<(), String> {
+        let runtime = self
+            .mp_runtime
+            .as_ref()
+            .ok_or("the multiplayer runtime is not running")?;
+        let link = multiplayer::create_client_link(runtime)?;
+        let (name, team) = {
+            let profile = self
+                .profile
+                .as_ref()
+                .ok_or("the Player profile is missing")?;
+            (
+                profile.name.clone(),
+                profile.settings.team.min((TEAMS.len() - 1) as u8),
+            )
+        };
+        let mut config = ClientConfig::new(ticket.clone(), name);
+        config.team = team;
+        config.preset = Preset::Beginner;
+        config.calibration = SteeringCalibration::X;
+        config.compound = Compound::Medium;
+        let session = ClientSession::new(link.transport, config).map_err(|err| err.to_string())?;
+        self.mp = Some(MpSession::Client(Box::new(ClientLobbyState {
+            session,
+            epoch: Instant::now(),
+            ticket,
+            paths: link.paths,
+            selected: 0,
+            last_rtt: None,
+            message: None,
+        })));
+        self.screen = Screen::ClientLobby;
+        Ok(())
+    }
+
+    /// Runs the live race from the host lobby (the race was already started
+    /// and, in debug tests, fast-started) through the shared race screens and
+    /// results, then returns to the main menu or quits the app.
+    fn start_host_live_race(&mut self) -> Result<Flow, String> {
+        let Some(MpSession::Host(state)) = self.mp.take() else {
+            return Ok(Flow::Continue);
+        };
+        let HostLobbyState {
+            session,
+            epoch,
+            paths,
+            ..
+        } = *state;
+        let settings = self.profile().settings.clone();
+        let exit = race_ui::run_live_host(session, epoch, paths, &settings.bindings, &settings)?;
+        self.mp_runtime = None;
+        self.screen = Screen::MainMenu {
+            selected: MENU_MULTIPLAYER,
+            message: exit.message,
+        };
+        Ok(match exit.outcome {
+            session_ui::SessionOutcome::QuitToMenu => Flow::Continue,
+            session_ui::SessionOutcome::QuitApp => Flow::Quit,
+        })
+    }
+
+    /// Runs the live race after the host sent `Started`, through the shared
+    /// race screens and results, then returns to the main menu or quits.
+    fn start_client_live_race(&mut self) -> Result<Flow, String> {
+        let Some(MpSession::Client(state)) = self.mp.take() else {
+            return Ok(Flow::Continue);
+        };
+        let ClientLobbyState {
+            session,
+            epoch,
+            paths,
+            ..
+        } = *state;
+        let settings = self.profile().settings.clone();
+        let exit = race_ui::run_live_client(session, epoch, paths, &settings.bindings, &settings)?;
+        self.mp_runtime = None;
+        self.screen = Screen::MainMenu {
+            selected: MENU_MULTIPLAYER,
+            message: exit.message,
+        };
+        Ok(match exit.outcome {
+            session_ui::SessionOutcome::QuitToMenu => Flow::Continue,
+            session_ui::SessionOutcome::QuitApp => Flow::Quit,
+        })
+    }
+
     /// Draws the whole Paddock grid and writes it to the terminal. With
     /// `hero_active` the opening screens leave the showroom column empty (the
     /// live 3D hero sits there instead of the Textmode info card).
@@ -1786,6 +2694,28 @@ impl App {
                     message.as_deref(),
                 );
             }
+            Screen::Multiplayer { selected } => {
+                self.draw_multiplayer(&mut grid, cols, rows, *selected);
+            }
+            Screen::HostSetup {
+                selected,
+                choices,
+                message,
+            } => {
+                self.draw_host_setup(
+                    &mut grid,
+                    cols,
+                    rows,
+                    *selected,
+                    choices,
+                    message.as_deref(),
+                );
+            }
+            Screen::HostLobby => self.draw_host_lobby(&mut grid, cols, rows),
+            Screen::JoinRace { input, error } => {
+                self.draw_join_race(&mut grid, cols, rows, input, error.as_deref());
+            }
+            Screen::ClientLobby => self.draw_client_lobby(&mut grid, cols, rows),
         }
         let mut ansi = String::new();
         grid.render(self.colour, &mut ansi);
@@ -1964,15 +2894,7 @@ impl App {
         } else {
             body.w
         };
-        let items: Vec<MenuItem> = MAIN_ITEMS
-            .iter()
-            .enumerate()
-            .map(|(index, label)| match index {
-                0 => MenuItem::with_section("DRIVE", *label),
-                4 => MenuItem::with_section("GARAGE", *label),
-                _ => MenuItem::new(*label),
-            })
-            .collect();
+        let items: Vec<MenuItem> = main_menu_items();
         let item_rows: usize = items
             .iter()
             .map(|item| 1 + usize::from(item.section.is_some()))
@@ -2021,7 +2943,8 @@ impl App {
             if let Some(message) = message {
                 context.push(TextLine::good(message));
             }
-            if y < body.bottom() {
+            // Draw the LIVE header only when it leaves room for every line.
+            if y < body.bottom() && body.bottom() - y > context.len() + 1 {
                 paddock::section_row(grid, body.x, y, left_w, "LIVE");
                 y += 1;
             }
@@ -2048,7 +2971,9 @@ impl App {
             context.push(TextLine::new(
                 "Tip: Esc pauses a session; Q then Y returns to the Paddock.",
             ));
-            if y < body.bottom() {
+            // Short terminals drop the LIVE header row so the next-up facts
+            // still fit above the footer.
+            if y < body.bottom() && body.bottom() - y > context.len() + 1 {
                 paddock::section_row(grid, body.x, y, left_w, "LIVE");
                 y += 1;
             }
@@ -2073,6 +2998,640 @@ impl App {
                 card = card.with_map(track, next_weather, 7);
             }
             paddock::draw_side_card(grid, card_rect, &card);
+        }
+    }
+
+    fn draw_multiplayer(&self, grid: &mut Grid, cols: usize, rows: usize, selected: usize) {
+        let selected = selected.min(MULTIPLAYER_ITEMS.len() - 1);
+        let items = MULTIPLAYER_ITEMS
+            .iter()
+            .map(|label| MenuItem::new(*label))
+            .collect();
+        let description = match selected {
+            MP_HOST_RACE => {
+                "Pick circuit, Race distance and Weather preset, then open a lobby and share its ticket."
+            }
+            _ => {
+                "Paste the host's ticket or Direct address, pick your car and toggle Ready in the lobby."
+            }
+        };
+        let notes = vec![
+            TextLine::new("Live races have 2 to 8 human drivers and no AI cars."),
+            TextLine::new("No Records, Ghosts or Career progress are saved from a live race."),
+        ];
+        let card = SideCard::new(
+            "LIVE RACE",
+            vec![
+                TextLine::accent("Host").bold(),
+                TextLine::new("Setup -> Lobby ticket -> Race -> Results."),
+                TextLine::dim(""),
+                TextLine::accent("Client").bold(),
+                TextLine::new(
+                    "Join -> paste ticket -> pick team, scheme, steering calibration and Starting compound -> Ready.",
+                ),
+                TextLine::dim(""),
+                TextLine::new("Esc opens Leave race? Y/N in a live race. There is no pause."),
+            ],
+        );
+        let page = SelectionPage {
+            title: "130R - Multiplayer".to_string(),
+            panel_title: "MULTIPLAYER",
+            note: None,
+            context: Vec::new(),
+            items,
+            selected,
+            description: vec![TextLine::new(description)],
+            notes,
+            message: None,
+            card: Some(card),
+            hints: "Up/Down move   Enter select   Esc back".to_string(),
+            narrow_hints: None,
+        };
+        let header = self.header();
+        paddock::draw_selection(grid, cols, rows, header.as_ref(), &page);
+    }
+
+    fn draw_host_setup(
+        &self,
+        grid: &mut Grid,
+        cols: usize,
+        rows: usize,
+        selected: usize,
+        choices: &HostSetupChoices,
+        message: Option<&str>,
+    ) {
+        let selected = selected.min(HOST_SETUP_ROW_COUNT - 1);
+        let items = HOST_SETUP_LABELS
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                MenuItem::new(format!("{label:<15} {}", choices.value_text(index)))
+            })
+            .collect();
+        let track_id = choices.track_id();
+        let track = self.track(track_id);
+        let weather = choices.weather();
+        let distance = choices.distance();
+        let laps = distance.laps(official_lap_count(track_id.label()));
+        let card = match selected {
+            0 => {
+                let mut lines = Self::circuit_stats_lines(track_id, track);
+                lines.push(TextLine::dim(""));
+                lines.push(TextLine::new(
+                    "Grid order is the lobby seat order: host first, then join order.",
+                ));
+                let mut card = SideCard::new(
+                    format!("CIRCUIT · {}", track_id.display_name().to_uppercase()),
+                    lines,
+                );
+                if let Some(track) = track {
+                    card = card.with_map(track, WeatherPreset::Dry, 6);
+                }
+                card
+            }
+            1 => SideCard::new(
+                format!("RACE DISTANCE · {}", distance.label().to_uppercase()),
+                vec![
+                    TextLine::new(format!(
+                        "{} at {}: {laps} laps.",
+                        distance.label(),
+                        track_id.display_name()
+                    )),
+                    TextLine::new(
+                        "Short is 3 laps, Standard is 5 laps, Full is the circuit's official lap count.",
+                    ),
+                ],
+            ),
+            _ => {
+                let mut card = SideCard::new(
+                    format!("WEATHER PRESET · {}", weather.label().to_uppercase()),
+                    vec![
+                        TextLine::new(weather_effect(weather)),
+                        TextLine::new(
+                            "Fixed for the whole race; wet presets force Intermediate or Wet tyres.",
+                        ),
+                    ],
+                );
+                if let Some(track) = track {
+                    card = card.with_map(track, weather, 5);
+                }
+                card
+            }
+        };
+        let description = match selected {
+            0 => "Pick the circuit every player races on.",
+            1 => "Short (3 laps), Standard (5 laps) or Full (the circuit's official lap count).",
+            _ => "Dry, Light rain or Heavy rain: fixed for the whole live race.",
+        };
+        let note = Some(TextLine::with_ink(
+            "Host car: your Player profile name and team, Beginner scheme, Medium tyres. Clients pick their own car in the lobby.",
+            INK_LABEL,
+        ));
+        let page = SelectionPage {
+            title: "130R - Multiplayer - Host setup".to_string(),
+            panel_title: "HOST SETUP",
+            note,
+            context: Vec::new(),
+            items,
+            selected,
+            description: vec![TextLine::new(description)],
+            notes: Vec::new(),
+            message: message.map(|text| TextLine::with_ink(text, INK_BAD).bold()),
+            card: Some(card),
+            hints: "Up/Down move   Left/Right change   Enter open lobby   Esc back".to_string(),
+            narrow_hints: None,
+        };
+        let header = self.header();
+        paddock::draw_selection(grid, cols, rows, header.as_ref(), &page);
+    }
+
+    fn draw_host_lobby(&self, grid: &mut Grid, cols: usize, rows: usize) {
+        let header = self.header();
+        let hints = "Up/Down select  K remove  Enter start race  Esc leave";
+        let shell = paddock::begin(grid, cols, rows, header.as_ref(), hints);
+        let body = shell.body;
+        if body.is_empty() {
+            return;
+        }
+        let mut y = body.y;
+        paddock::title_row(grid, body.x, y, body.w, "130R - Multiplayer - Host lobby");
+        y += 1;
+        let Some(MpSession::Host(state)) = &self.mp else {
+            return;
+        };
+        let lobby = state.session.lobby();
+        let setup = lobby.config;
+        let laps = setup
+            .distance
+            .laps(official_lap_count(setup.circuit.label()));
+        let can_start = state.session.can_start();
+        let status = host_lobby_status(&lobby, can_start);
+        let selected =
+            if state.selected_seat >= 1 && usize::from(state.selected_seat) < lobby.players.len() {
+                Some(state.selected_seat)
+            } else {
+                None
+            };
+        let players_title = format!(
+            "PLAYERS {}/{}",
+            lobby.players.len(),
+            engine::race::MAX_LIVE_SEATS
+        );
+        if shell.wide {
+            let left_w = 59.min(body.w);
+            let panel_h = (lobby.players.len() + 3).min(body.bottom().saturating_sub(y));
+            let inner = paddock::panel(
+                grid,
+                paddock::Rect::new(body.x, y, left_w, panel_h),
+                &players_title,
+            );
+            draw_lobby_players(grid, inner, &lobby, state.paths.as_ref(), selected);
+            let mut ly = y + panel_h;
+            if ly < body.bottom() {
+                paddock::put_clipped(
+                    grid,
+                    body.x,
+                    ly,
+                    left_w,
+                    &status,
+                    if can_start { INK_GOOD } else { INK_LABEL },
+                    can_start,
+                );
+                ly += 1;
+            }
+            if let Some(message) = &state.message
+                && ly < body.bottom()
+            {
+                paddock::draw_wrapped(
+                    grid,
+                    body.x,
+                    ly,
+                    left_w,
+                    body.bottom(),
+                    &[TextLine::new(message.clone())],
+                );
+            }
+            let right_x = body.x + left_w + paddock::COLUMN_GAP;
+            if right_x < body.right() && body.right() - right_x >= paddock::MIN_CARD_WIDTH {
+                let card = SideCard::new(
+                    "LOBBY",
+                    vec![
+                        TextLine::new(format!("Circuit: {}", setup.circuit.display_name())),
+                        TextLine::new(format!(
+                            "Race distance: {} ({laps} laps)",
+                            setup.distance.label()
+                        )),
+                        TextLine::new(format!("Weather preset: {}", setup.weather.label())),
+                        TextLine::dim(""),
+                        TextLine::accent("TICKET").bold(),
+                        TextLine::new(state.ticket.clone()),
+                        TextLine::dim(""),
+                        TextLine::new(status.clone()),
+                        TextLine::dim(""),
+                        TextLine::new("Up/Down selects a client; K removes the waiting client."),
+                    ],
+                );
+                paddock::draw_side_card(
+                    grid,
+                    paddock::Rect::new(right_x, body.y, body.right() - right_x, body.h),
+                    &card,
+                );
+            }
+        } else {
+            paddock::put_clipped(
+                grid,
+                body.x,
+                y,
+                body.w,
+                &format!(
+                    "{} · {} ({} laps) · {}",
+                    setup.circuit.display_name(),
+                    setup.distance.label(),
+                    laps,
+                    setup.weather.label()
+                ),
+                INK_VALUE,
+                false,
+            );
+            y += 1;
+            for line in ticket_lines(&state.ticket, body.w, "TICKET") {
+                if y >= body.bottom() {
+                    break;
+                }
+                paddock::put_clipped(grid, body.x, y, body.w, &line, INK_LABEL, false);
+                y += 1;
+            }
+            let panel_h = (lobby.players.len() + 3).min(body.bottom().saturating_sub(y));
+            if panel_h >= 3 {
+                let inner = paddock::panel(
+                    grid,
+                    paddock::Rect::new(body.x, y, body.w, panel_h),
+                    &players_title,
+                );
+                draw_lobby_players(grid, inner, &lobby, state.paths.as_ref(), selected);
+                y += panel_h;
+            }
+            if y < body.bottom() {
+                paddock::put_clipped(
+                    grid,
+                    body.x,
+                    y,
+                    body.w,
+                    &status,
+                    if can_start { INK_GOOD } else { INK_LABEL },
+                    can_start,
+                );
+                y += 1;
+            }
+            if let Some(message) = &state.message
+                && y < body.bottom()
+            {
+                paddock::draw_wrapped(
+                    grid,
+                    body.x,
+                    y,
+                    body.w,
+                    body.bottom(),
+                    &[TextLine::new(message.clone())],
+                );
+            }
+        }
+    }
+
+    fn draw_joining_panel(
+        &self,
+        grid: &mut Grid,
+        body: paddock::Rect,
+        y: usize,
+        state: &ClientLobbyState,
+    ) {
+        let panel_h = 8.min(body.bottom().saturating_sub(y));
+        if panel_h < 3 {
+            return;
+        }
+        let inner = paddock::panel(
+            grid,
+            paddock::Rect::new(body.x, y, body.w, panel_h),
+            "JOINING",
+        );
+        if inner.is_empty() {
+            return;
+        }
+        let mut py = inner.y;
+        paddock::put_clipped(
+            grid,
+            inner.x,
+            py,
+            inner.w,
+            "Connecting to host...",
+            INK_ACCENT,
+            true,
+        );
+        py += 1;
+        for line in ticket_lines(&state.ticket, inner.w, "TICKET") {
+            if py >= inner.bottom() {
+                break;
+            }
+            paddock::put_clipped(grid, inner.x, py, inner.w, &line, INK_LABEL, false);
+            py += 1;
+        }
+        if let Some(message) = &state.message
+            && py < inner.bottom()
+        {
+            paddock::put_clipped(grid, inner.x, py, inner.w, message, INK_BAD, true);
+        }
+    }
+
+    fn draw_client_lobby(&self, grid: &mut Grid, cols: usize, rows: usize) {
+        let header = self.header();
+        let hints = "Up/Down move  Left/Right change  R ready  Esc leave";
+        let shell = paddock::begin(grid, cols, rows, header.as_ref(), hints);
+        let body = shell.body;
+        if body.is_empty() {
+            return;
+        }
+        let mut y = body.y;
+        paddock::title_row(grid, body.x, y, body.w, "130R - Multiplayer - Join lobby");
+        y += 1;
+        let Some(MpSession::Client(state)) = &self.mp else {
+            return;
+        };
+        let joined = state.session.phase() == ClientPhase::Lobby;
+        let Some(lobby) = state.session.lobby() else {
+            self.draw_joining_panel(grid, body, y, state);
+            return;
+        };
+        if !joined {
+            self.draw_joining_panel(grid, body, y, state);
+            return;
+        }
+        let setup = lobby.config;
+        let laps = setup
+            .distance
+            .laps(official_lap_count(setup.circuit.label()));
+        let own_seat = state.session.seat().unwrap_or(0);
+        let link = link_text(state.paths.path_for(None), state.session.rtt_ms());
+        let choice = client_choice(state);
+        let options = client_option_rows(&choice);
+        let players_title = format!(
+            "PLAYERS {}/{}",
+            lobby.players.len(),
+            engine::race::MAX_LIVE_SEATS
+        );
+        let status = if choice.ready {
+            "Ready. Waiting for the host to start."
+        } else {
+            "Choose your car, then toggle Ready."
+        };
+        if shell.wide {
+            let left_w = 59.min(body.w);
+            let panel_h = (lobby.players.len() + 3).min(
+                body.bottom()
+                    .saturating_sub(y)
+                    .saturating_sub(CLIENT_SETUP_ROW_COUNT),
+            );
+            let mut ly = y;
+            if panel_h >= 3 {
+                let inner = paddock::panel(
+                    grid,
+                    paddock::Rect::new(body.x, ly, left_w, panel_h),
+                    &players_title,
+                );
+                draw_lobby_players(grid, inner, lobby, state.paths.as_ref(), Some(own_seat));
+                ly += panel_h;
+            }
+            draw_client_options(
+                grid,
+                body.x,
+                &mut ly,
+                left_w,
+                body.bottom(),
+                &options,
+                state.selected,
+            );
+            if ly < body.bottom() {
+                paddock::put_clipped(
+                    grid,
+                    body.x,
+                    ly,
+                    left_w,
+                    &format!("  {status}"),
+                    if choice.ready { INK_GOOD } else { INK_LABEL },
+                    choice.ready,
+                );
+                ly += 1;
+            }
+            if let Some(message) = &state.message
+                && ly < body.bottom()
+            {
+                paddock::draw_wrapped(
+                    grid,
+                    body.x,
+                    ly,
+                    left_w,
+                    body.bottom(),
+                    &[TextLine::with_ink(message.clone(), INK_ACCENT)],
+                );
+            }
+            let right_x = body.x + left_w + paddock::COLUMN_GAP;
+            if right_x < body.right() && body.right() - right_x >= paddock::MIN_CARD_WIDTH {
+                let host_name = lobby
+                    .players
+                    .first()
+                    .map_or("Host", |player| player.name.as_str());
+                let mut lines = vec![
+                    TextLine::new(format!("Host: {host_name}")),
+                    TextLine::new(format!("Circuit: {}", setup.circuit.display_name())),
+                    TextLine::new(format!(
+                        "Race distance: {} ({laps} laps)",
+                        setup.distance.label()
+                    )),
+                    TextLine::new(format!("Weather preset: {}", setup.weather.label())),
+                    TextLine::dim(""),
+                    TextLine::accent("TICKET").bold(),
+                    TextLine::new(state.ticket.clone()),
+                    TextLine::dim(""),
+                    TextLine::new(format!("Link: {link}")),
+                    TextLine::new(format!(
+                        "Ready: {}",
+                        if choice.ready { "Yes" } else { "No" }
+                    )),
+                    TextLine::dim(""),
+                    TextLine::new(
+                        "Your car and Ready are sent to the host; the host starts when every client is ready.",
+                    ),
+                ];
+                if let Some(message) = &state.message {
+                    lines.push(TextLine::dim(""));
+                    lines.push(TextLine::with_ink(message.clone(), INK_ACCENT));
+                }
+                let card = SideCard::new("LIVE LOBBY", lines);
+                paddock::draw_side_card(
+                    grid,
+                    paddock::Rect::new(right_x, body.y, body.right() - right_x, body.h),
+                    &card,
+                );
+            }
+        } else {
+            let config_line = format!(
+                "{} · {} ({} laps) · {} · {link}",
+                setup.circuit.display_name(),
+                setup.distance.label(),
+                laps,
+                setup.weather.label()
+            );
+            paddock::put_clipped(grid, body.x, y, body.w, &config_line, INK_VALUE, false);
+            y += 1;
+            for line in ticket_lines(&state.ticket, body.w, "TICKET") {
+                if y >= body.bottom() {
+                    break;
+                }
+                paddock::put_clipped(grid, body.x, y, body.w, &line, INK_LABEL, false);
+                y += 1;
+            }
+            let panel_h = (lobby.players.len() + 3).min(body.bottom().saturating_sub(y));
+            if panel_h >= 3 {
+                let inner = paddock::panel(
+                    grid,
+                    paddock::Rect::new(body.x, y, body.w, panel_h),
+                    &players_title,
+                );
+                draw_lobby_players(grid, inner, lobby, state.paths.as_ref(), Some(own_seat));
+                y += panel_h;
+            }
+            draw_client_options(
+                grid,
+                body.x,
+                &mut y,
+                body.w,
+                body.bottom(),
+                &options,
+                state.selected,
+            );
+            if y < body.bottom() {
+                paddock::put_clipped(
+                    grid,
+                    body.x,
+                    y,
+                    body.w,
+                    status,
+                    if choice.ready { INK_GOOD } else { INK_LABEL },
+                    choice.ready,
+                );
+                y += 1;
+            }
+            if let Some(message) = &state.message
+                && y < body.bottom()
+            {
+                paddock::draw_wrapped(
+                    grid,
+                    body.x,
+                    y,
+                    body.w,
+                    body.bottom(),
+                    &[TextLine::with_ink(message.clone(), INK_ACCENT)],
+                );
+            }
+        }
+    }
+
+    fn draw_join_race(
+        &self,
+        grid: &mut Grid,
+        cols: usize,
+        rows: usize,
+        input: &str,
+        error: Option<&str>,
+    ) {
+        let header = self.header();
+        let hints = "Type or paste ticket   Enter join   Esc back";
+        let shell = paddock::begin(grid, cols, rows, header.as_ref(), hints);
+        let body = shell.body;
+        if body.is_empty() {
+            return;
+        }
+        let mut y = body.y;
+        paddock::title_row(grid, body.x, y, body.w, "130R - Multiplayer - Join race");
+        y += 1;
+        let panel_w = if shell.wide { 62.min(body.w) } else { body.w };
+        let panel_h = 11.min(body.bottom().saturating_sub(y));
+        let inner = paddock::panel(
+            grid,
+            paddock::Rect::new(body.x, y, panel_w, panel_h),
+            "JOIN A LIVE RACE",
+        );
+        if !inner.is_empty() {
+            let mut py = inner.y;
+            paddock::put_clipped(
+                grid,
+                inner.x,
+                py,
+                inner.w,
+                "Paste the host's ticket or Direct address, then press Enter.",
+                INK_VALUE,
+                false,
+            );
+            py += 2;
+            paddock::input_field_tail(grid, inner.x, py, inner.w, input);
+            py += 1;
+            if let Some(error) = error {
+                py += 1;
+                if py < inner.bottom() {
+                    paddock::put_clipped(grid, inner.x, py, inner.w, error, INK_BAD, true);
+                }
+            }
+            py += 2;
+            if py < inner.bottom() {
+                paddock::put_clipped(
+                    grid,
+                    inner.x,
+                    py,
+                    inner.w,
+                    "Long tickets scroll to the latest characters while you type or paste.",
+                    INK_DIM,
+                    false,
+                );
+            }
+        }
+        let card = SideCard::new(
+            "HOW TO JOIN",
+            vec![
+                TextLine::accent("1. Ticket").bold(),
+                TextLine::new(
+                    "Ask the host for the lobby ticket or Direct address and paste it here.",
+                ),
+                TextLine::dim(""),
+                TextLine::accent("2. Lobby").bold(),
+                TextLine::new(
+                    "Pick team, scheme, steering calibration and starting Compound, then toggle Ready.",
+                ),
+                TextLine::dim(""),
+                TextLine::accent("3. Race").bold(),
+                TextLine::new(
+                    "The host starts when every client is ready. 2 to 8 human drivers, no AI cars.",
+                ),
+            ],
+        );
+        if shell.wide {
+            let card_x = body.x + panel_w + paddock::COLUMN_GAP;
+            if card_x < body.right() && body.right() - card_x >= paddock::MIN_CARD_WIDTH {
+                let card_h = panel_h.max(10).min(body.bottom().saturating_sub(y));
+                paddock::draw_side_card(
+                    grid,
+                    paddock::Rect::new(card_x, y, body.right() - card_x, card_h),
+                    &card,
+                );
+            }
+        } else {
+            let card_top = y + panel_h + 1;
+            let remaining = body.bottom().saturating_sub(card_top);
+            if remaining >= 4 {
+                paddock::draw_side_card(
+                    grid,
+                    paddock::Rect::new(body.x, card_top, body.w, remaining),
+                    &card,
+                );
+            }
         }
     }
 
@@ -4102,4 +5661,65 @@ fn usage_error(message: &str) -> ExitCode {
     eprintln!("130r: {message}");
     eprint!("{USAGE}");
     ExitCode::from(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        HostSetupChoices, MAIN_DESCRIPTIONS, MAIN_ITEMS, MENU_MULTIPLAYER, MENU_RECORDS,
+        main_menu_items, ticket_lines,
+    };
+    use engine::car::WeatherPreset;
+    use engine::log::TrackId;
+    use engine::race::RaceDistance;
+
+    #[test]
+    fn main_menu_sections_cover_every_item_once_in_order() {
+        let items = main_menu_items();
+        assert_eq!(items.len(), MAIN_ITEMS.len());
+        assert_eq!(MAIN_DESCRIPTIONS.len(), MAIN_ITEMS.len());
+        for (index, item) in items.iter().enumerate() {
+            assert_eq!(item.text, MAIN_ITEMS[index], "item {index} keeps its order");
+        }
+        let sections: Vec<&str> = items.iter().filter_map(|item| item.section).collect();
+        assert_eq!(sections, vec!["DRIVE", "GARAGE"]);
+        assert_eq!(items[0].section, Some("DRIVE"));
+        assert_eq!(items[MENU_MULTIPLAYER].text, "Multiplayer");
+        assert_eq!(items[MENU_MULTIPLAYER].section, None);
+        assert_eq!(items[2].section, None);
+        assert_eq!(items[MENU_RECORDS].section, Some("GARAGE"));
+    }
+
+    #[test]
+    fn ticket_lines_wrap_long_tickets_without_losing_characters() {
+        let ticket = format!("endpoint{}TAIL", "a".repeat(200));
+        let lines = ticket_lines(&ticket, 40, "TICKET");
+        assert!(lines.len() >= 6, "long ticket wraps onto several lines");
+        assert!(lines.iter().all(|line| line.chars().count() <= 40));
+        let joined = lines.join("");
+        assert!(joined.starts_with("TICKET "));
+        assert_eq!(joined.trim_start_matches("TICKET "), ticket);
+        assert_eq!(
+            ticket_lines("inmem:1", 78, "TICKET"),
+            vec!["TICKET inmem:1"]
+        );
+    }
+
+    #[test]
+    fn host_setup_choices_cycle_circuit_distance_and_weather() {
+        let mut choices = HostSetupChoices::default();
+        assert_eq!(choices.track_id(), TrackId::SHIPPED[0]);
+        assert_eq!(choices.distance(), RaceDistance::Short);
+        assert_eq!(choices.weather(), WeatherPreset::Dry);
+        choices.adjust(1, 1);
+        assert_eq!(choices.distance(), RaceDistance::Standard);
+        choices.adjust(1, 1);
+        assert_eq!(choices.distance(), RaceDistance::Full);
+        choices.adjust(1, 1);
+        assert_eq!(choices.distance(), RaceDistance::Short);
+        choices.adjust(2, -1);
+        assert_eq!(choices.weather(), WeatherPreset::HeavyRain);
+        choices.adjust(0, 1);
+        assert_eq!(choices.track_id(), TrackId::SHIPPED[1]);
+    }
 }

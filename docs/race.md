@@ -541,6 +541,17 @@ finishes before the player; three track-limit strikes add +5 s to T. Okafor,
 so its final time moves behind the player and the player is classified ahead
 of it. The results order equals the order of `final_time_ms`.
 
+## Live multiplayer races
+
+Live multiplayer races use the same race engine (`RaceSession::new_live`: 2 to
+8 human seats, zero AI cars, lights, penalties, contacts, pits and
+classification) and the same Textmode/3D race screens and results screen. The
+UI flow, lobby rules, live HUD tag, leave confirmation and results mode
+`Multiplayer` are described in [ui.md](ui.md#multiplayer-screens); the shared
+frame source and transport seam are in `crates/cli/src/race_source.rs` and
+`crates/cli/src/multiplayer.rs`. Live play never writes Records, Ghosts or
+Career progress.
+
 ## Results screen
 
 When the player crosses the line on the final lap the 3D view image is deleted

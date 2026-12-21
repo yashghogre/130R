@@ -28,6 +28,7 @@ use engine::track::{TrackGeometry, TrackPack};
 use crate::audio_out::AudioSession;
 use crate::caps::{self, DisplayPath, EnvHints};
 use crate::keyboard::{HeldKeys, HoldMode, KeyboardEnhancement};
+use crate::paddock;
 use crate::textmode::{
     ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DEFAULT, INK_DIM, INK_GHOST, INK_GOOD, INK_LABEL,
     INK_PURPLE, INK_SECTOR, INK_VALUE, INK_WARN, Ink, TrackMap,
@@ -534,6 +535,69 @@ fn run_loop(
     Ok((outcome, log))
 }
 
+/// What a key press in a live race asks the loop to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveKey {
+    None,
+    /// The player confirmed leaving in the `Leave race? Y/N` dialog.
+    Leave,
+}
+
+/// Handles one key in a live race. There is no pause: Esc (or the Pause
+/// action) opens `Leave race? Y/N`; while the dialog is open the loop keeps
+/// ticking and sampling inputs, and only Y leaves (N or Esc closes it). Other
+/// keys update held keys and one-shot actions like a solo race.
+pub(crate) fn handle_live_key(
+    key: &KeyEvent,
+    leave_dialog: &mut bool,
+    bindings: &Bindings,
+    layout: Layout,
+    held: &mut HeldKeys,
+    pending: &mut ActionState,
+    camera_cycle: &mut dyn FnMut(),
+) -> LiveKey {
+    let pressed = key.kind == KeyEventKind::Press;
+    if *leave_dialog {
+        if pressed && matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+            return LiveKey::Leave;
+        }
+        if pressed
+            && (matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N'))
+                || key.code == KeyCode::Esc)
+        {
+            *leave_dialog = false;
+        }
+        return LiveKey::None;
+    }
+    let core_key = crate::key_from_event(key);
+    let action = core_key.and_then(|key| action_for_key(bindings, layout, key));
+    if pressed && (key.code == KeyCode::Esc || action == Some(Action::Pause)) {
+        *leave_dialog = true;
+        held.clear();
+        *pending = ActionState::default();
+        return LiveKey::None;
+    }
+    if action == Some(Action::CameraCycle) && pressed {
+        camera_cycle();
+        return LiveKey::None;
+    }
+    let Some(action) = action else {
+        return LiveKey::None;
+    };
+    if let Some(bit) = hold_bit(action) {
+        if key.kind == KeyEventKind::Release {
+            held.release(bit);
+        } else {
+            held.press(bit, Instant::now());
+        }
+    } else if let Some(bit) = edge_bit(action)
+        && pressed
+    {
+        *pending = pending.with(bit, true);
+    }
+    LiveKey::None
+}
+
 /// Updates held keys, edge pulses and pause state; returns an outcome when the
 /// player confirmed quitting the session.
 pub(crate) fn handle_key(
@@ -606,9 +670,49 @@ pub(crate) struct View {
     preset: Preset,
     weather: WeatherPreset,
     title: String,
+    link_tag: Option<String>,
     start_guidance: String,
     pause_lines: [String; 4],
     confirm_lines: [String; 4],
+}
+
+/// Key hint row for a live multiplayer race: no pause (Esc opens the leave
+/// confirmation), same driving keys as the scheme.
+pub(crate) fn live_hints(preset: Preset, layout: Layout, bindings: &Bindings) -> String {
+    let mut hints = String::new();
+    match preset {
+        Preset::Beginner => {
+            let _ = write!(
+                hints,
+                " {} throttle  {} brake  {}/{} steer  {} Boost  Esc leave race  {} camera",
+                key_label(bindings, layout, Action::Throttle),
+                key_label(bindings, layout, Action::Brake),
+                key_label(bindings, layout, Action::SteerLeft),
+                key_label(bindings, layout, Action::SteerRight),
+                key_label(bindings, layout, Action::Boost),
+                key_label(bindings, layout, Action::CameraCycle),
+            );
+        }
+        Preset::Advanced => {
+            let _ = write!(
+                hints,
+                " Esc leave race  {} reset to track  {}/{} half pedals  {}/{} shift  {} aero  {} overtake  {} Boost  {}/{} brake bias  {} MFD  {} limiter",
+                key_label(bindings, layout, Action::ResetToTrack),
+                key_label(bindings, layout, Action::HalfThrottle),
+                key_label(bindings, layout, Action::HalfBrake),
+                key_label(bindings, layout, Action::GearDown),
+                key_label(bindings, layout, Action::GearUp),
+                key_label(bindings, layout, Action::ActiveAero),
+                key_label(bindings, layout, Action::OvertakeMode),
+                key_label(bindings, layout, Action::Boost),
+                key_label(bindings, layout, Action::BrakeBiasRearward),
+                key_label(bindings, layout, Action::BrakeBiasForward),
+                key_label(bindings, layout, Action::MfdOpen),
+                key_label(bindings, layout, Action::PitLimiter),
+            );
+        }
+    }
+    hints
 }
 
 /// Key hint row for the scheme: Beginner lists only its WASD plus Boost keys,
@@ -703,6 +807,7 @@ impl View {
                 circuit_title(track),
                 preset.name()
             ),
+            link_tag: None,
             start_guidance,
             pause_lines: [
                 "Session clock frozen.".to_string(),
@@ -722,6 +827,12 @@ impl View {
     /// Replaces the HUD title row (Quick Race uses a race title).
     pub(crate) fn set_title(&mut self, title: String) {
         self.title = title;
+    }
+
+    /// Sets the right-aligned live connection tag on the HUD title row
+    /// (`DIRECT 8 ms` / `RELAY 41 ms`); `None` hides it.
+    pub(crate) fn set_link_tag(&mut self, tag: Option<String>) {
+        self.link_tag = tag;
     }
 
     /// Draws the Quick Race HUD: the shared telemetry rows with race position,
@@ -1585,7 +1696,24 @@ impl View {
         let grid = &mut self.grid;
         let scratch = &mut self.scratch;
 
-        grid.put_str(1, 0, &self.title, INK_ACCENT, true);
+        // Row 0: title, with the live link tag right-aligned when present.
+        let tag_w = self
+            .link_tag
+            .as_ref()
+            .map_or(0, |tag| tag.chars().count() + 1);
+        let title_w = grid.cols().saturating_sub(1);
+        let max_title = if tag_w > 0 && tag_w < title_w {
+            title_w - tag_w
+        } else {
+            title_w
+        };
+        paddock::put_clipped(grid, 1, 0, max_title, &self.title, INK_ACCENT, true);
+        if let Some(tag) = &self.link_tag {
+            let width = tag.chars().count();
+            if width < grid.cols() {
+                paddock::put_clipped(grid, grid.cols() - width, 0, width, tag, INK_VALUE, true);
+            }
+        }
 
         // Row 1: speed, gear, RPM, pedals, aero and Boost.
         let mut col = put_fmt(grid, scratch, 1, 1, INK_LABEL, false, format_args!("SPEED"));

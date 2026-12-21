@@ -10,8 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use engine::car::WeatherPreset;
 use engine::career::{CAREER_ROUND_COUNT, points_for_position};
-use engine::input::{Action, ActionState, Bindings, Layout};
+use engine::input::{Action, ActionState, Bindings, Layout, Preset};
 use engine::log::TrackId;
 use engine::profile::Settings;
 use engine::qualifying::{
@@ -22,14 +23,17 @@ use engine::roster::selected_team;
 use engine::session::{Pose, interpolate_pose};
 use engine::sim::TickAccumulator;
 use engine::track::TrackGeometry;
+use net::{ClientSession, HostSession};
 
 use crate::audio_out::AudioSession;
 use crate::caps::{self, Capability, DisplayPath, EnvHints};
 use crate::keyboard::{HeldKeys, HoldMode, KeyboardEnhancement};
+use crate::multiplayer::PathReporter;
 use crate::paddock::{self, HeaderProfile, Rect};
+use crate::race_source::RaceSource;
 use crate::session_ui::{
-    self, PauseState, SessionOutcome, View, circuit_title, draw_panel, key_label, layout_for,
-    load_track,
+    self, LiveKey, PauseState, SessionOutcome, View, circuit_title, draw_panel, key_label,
+    layout_for, load_track,
 };
 use crate::textmode::{
     ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DIM, INK_LABEL, INK_VALUE, Ink, team_ink,
@@ -619,7 +623,7 @@ fn run_race_textmode(
     config: RaceConfig,
     bindings: &Bindings,
     settings: &Settings,
-    layout: Layout,
+    _layout: Layout,
     player_name: &str,
     mode_title: &str,
     hold_mode: HoldMode,
@@ -629,58 +633,300 @@ fn run_race_textmode(
         None => RaceSession::new(track.clone(), config),
     };
     apply_test_start(&mut race);
+    let mut source = RaceSource::local(race);
+    let title = race_title(track, &config, player_name, mode_title);
     match run_text_loop(
         track,
-        &config,
         bindings,
         settings,
-        layout,
-        player_name,
-        &mut race,
+        config.preset,
+        config.weather,
+        &title,
+        &mut source,
         hold_mode,
-        mode_title,
+        Instant::now(),
     )? {
         TextmodeEnd::Quit(outcome) => Ok(PhaseEnd::Quit(outcome)),
         TextmodeEnd::Finished(snapshot) => Ok(PhaseEnd::Finished(*snapshot)),
     }
 }
 
+/// Viewer details of a live race: the HUD title, own seat name and team from
+/// the live seat config (not the host's `RaceConfig`).
+struct LiveViewer {
+    player_name: String,
+    team: u8,
+    preset: Preset,
+    weather: WeatherPreset,
+    title: String,
+}
+
+impl LiveViewer {
+    fn new(
+        track: &TrackGeometry,
+        name: &str,
+        team: u8,
+        preset: Preset,
+        weather: WeatherPreset,
+    ) -> Self {
+        let title = format!(
+            "130R | {} | Multiplayer | {} | {} ({})",
+            circuit_title(track),
+            preset.name(),
+            name,
+            selected_team(team).name
+        );
+        Self {
+            player_name: name.to_string(),
+            team,
+            preset,
+            weather,
+            title,
+        }
+    }
+}
+
+/// How a live race screen ended before the results screen.
+enum LiveEnd {
+    Quit(SessionOutcome),
+    Finished(Box<RaceSnapshot>),
+}
+
+/// Result of a live race flow: back to the menu with an optional message, or
+/// quit the whole app.
+pub(crate) struct LiveExit {
+    pub outcome: SessionOutcome,
+    pub message: Option<String>,
+}
+
+/// Runs a live race for the host from an already started `HostSession` (the
+/// race was started from the host lobby) through Textmode or the 3D view to
+/// the authoritative results screen. Host and client enter the same race
+/// screens; only the frame source differs.
+pub(crate) fn run_live_host(
+    host: HostSession,
+    epoch: Instant,
+    paths: Box<dyn PathReporter>,
+    bindings: &Bindings,
+    settings: &Settings,
+) -> Result<LiveExit, String> {
+    let lobby = host.lobby();
+    let setup = lobby.config;
+    let seat = lobby
+        .players
+        .first()
+        .cloned()
+        .ok_or("the live lobby has no host seat")?;
+    let track = load_track(setup.circuit)?;
+    let viewer = LiveViewer::new(&track, &seat.name, seat.team, seat.preset, setup.weather);
+    let mut source = RaceSource::host(host, paths);
+    let exit = run_live(&track, &mut source, &viewer, epoch, bindings, settings)?;
+    source.leave(epoch.elapsed());
+    Ok(exit)
+}
+
+/// Runs a live race for a client from its `ClientSession` (phase Racing after
+/// `Started`) through Textmode or the 3D view to the authoritative results
+/// screen.
+pub(crate) fn run_live_client(
+    client: ClientSession,
+    epoch: Instant,
+    paths: Box<dyn PathReporter>,
+    bindings: &Bindings,
+    settings: &Settings,
+) -> Result<LiveExit, String> {
+    let lobby = client.lobby().ok_or("the client has no lobby state")?;
+    let setup = lobby.config;
+    let seat_index = usize::from(client.seat().ok_or("the client has no seat")?);
+    let seat = lobby
+        .players
+        .get(seat_index)
+        .cloned()
+        .ok_or("the client seat is missing from the lobby")?;
+    let track = load_track(setup.circuit)?;
+    let viewer = LiveViewer::new(&track, &seat.name, seat.team, seat.preset, setup.weather);
+    let mut source = RaceSource::client(client, paths);
+    let exit = run_live(&track, &mut source, &viewer, epoch, bindings, settings)?;
+    source.leave(epoch.elapsed());
+    Ok(exit)
+}
+
+fn run_live(
+    track: &TrackGeometry,
+    source: &mut RaceSource,
+    viewer: &LiveViewer,
+    epoch: Instant,
+    bindings: &Bindings,
+    settings: &Settings,
+) -> Result<LiveExit, String> {
+    let hints = EnvHints::from_env();
+    let active_probe = settings.display_override != engine::profile::DisplayOverride::Textmode;
+    let capability = caps::detect(&hints, active_probe);
+    let hold_mode = HoldMode::from_release_reporting(capability.reports_key_release());
+    let path = caps::chosen_display(&capability, settings.display_override);
+    let keyboard = KeyboardEnhancement::enable();
+    let outcome = live_phase(
+        track,
+        source,
+        viewer,
+        epoch,
+        bindings,
+        settings,
+        path,
+        &capability,
+        hold_mode,
+    );
+    drop(keyboard);
+    let end = outcome?;
+    match end {
+        LiveEnd::Finished(snapshot) => {
+            let profile = results_profile(settings, &viewer.player_name, viewer.team);
+            let view = RaceResultsView {
+                snapshot: &snapshot,
+                track,
+                player_name: &viewer.player_name,
+                mode: ResultsMode::Multiplayer,
+                next_action: "Press Enter to return to the main menu.",
+            };
+            let exit = show_results(&ResultsScreen::Race(view), Some(&profile))?;
+            Ok(LiveExit {
+                outcome: match exit {
+                    ScreenExit::QuitApp => SessionOutcome::QuitApp,
+                    ScreenExit::Next | ScreenExit::QuitToMenu => SessionOutcome::QuitToMenu,
+                },
+                message: None,
+            })
+        }
+        LiveEnd::Quit(outcome) => {
+            if let Some(disconnect) = source.disconnect() {
+                Ok(LiveExit {
+                    outcome: SessionOutcome::QuitToMenu,
+                    message: Some(disconnect.message()),
+                })
+            } else if outcome == SessionOutcome::QuitApp {
+                Ok(LiveExit {
+                    outcome,
+                    message: None,
+                })
+            } else {
+                Ok(LiveExit {
+                    outcome,
+                    message: Some("You left the live race.".to_string()),
+                })
+            }
+        }
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "the Textmode race loop needs the track, race config, input, settings, layout, player name, race state, hold mode and mode title"
+    reason = "the live race phase dispatch needs the track, source, viewer, clock, controls, settings, display path, capability and hold mode"
+)]
+fn live_phase(
+    track: &TrackGeometry,
+    source: &mut RaceSource,
+    viewer: &LiveViewer,
+    epoch: Instant,
+    bindings: &Bindings,
+    settings: &Settings,
+    path: DisplayPath,
+    capability: &Capability,
+    hold_mode: HoldMode,
+) -> Result<LiveEnd, String> {
+    match path {
+        DisplayPath::ThreeDView => {
+            let info = view3d::LiveRaceInfo {
+                mode_title: "Multiplayer",
+                player_name: &viewer.player_name,
+                team: viewer.team,
+                preset: viewer.preset,
+                weather: viewer.weather,
+            };
+            match view3d::run_race_live(track, source, epoch, info, bindings, capability, settings)
+            {
+                View3dOutcome::RaceFinished(_, Some(snapshot)) => Ok(LiveEnd::Finished(snapshot)),
+                View3dOutcome::RaceFinished(outcome, None) => Ok(LiveEnd::Quit(outcome)),
+                // Setup failure or a mid-race 3D failure: continue the same
+                // live race in Textmode from the source's latest state.
+                View3dOutcome::FallbackToTextmode => {
+                    run_live_textmode(track, source, viewer, epoch, bindings, settings, hold_mode)
+                }
+                _ => Err("the 3D view returned an unexpected outcome for a live race".to_string()),
+            }
+        }
+        DisplayPath::Textmode { .. } => {
+            run_live_textmode(track, source, viewer, epoch, bindings, settings, hold_mode)
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the live Textmode runner needs the track, source, viewer, clock, controls, settings and hold mode"
+)]
+fn run_live_textmode(
+    track: &TrackGeometry,
+    source: &mut RaceSource,
+    viewer: &LiveViewer,
+    epoch: Instant,
+    bindings: &Bindings,
+    settings: &Settings,
+    hold_mode: HoldMode,
+) -> Result<LiveEnd, String> {
+    match run_text_loop(
+        track,
+        bindings,
+        settings,
+        viewer.preset,
+        viewer.weather,
+        &viewer.title,
+        source,
+        hold_mode,
+        epoch,
+    )? {
+        TextmodeEnd::Quit(outcome) => Ok(LiveEnd::Quit(outcome)),
+        TextmodeEnd::Finished(snapshot) => Ok(LiveEnd::Finished(snapshot)),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the Textmode race loop needs the track, controls, settings, view setup, frame source, hold mode and clock epoch"
 )]
 fn run_text_loop(
     track: &TrackGeometry,
-    config: &RaceConfig,
     bindings: &Bindings,
     settings: &Settings,
-    layout: Layout,
-    player_name: &str,
-    race: &mut RaceSession,
+    preset: Preset,
+    weather: WeatherPreset,
+    title: &str,
+    source: &mut RaceSource,
     hold_mode: HoldMode,
-    mode_title: &str,
+    epoch: Instant,
 ) -> Result<TextmodeEnd, String> {
+    let live = source.is_live();
     let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 30));
     let mut view = View::new(
         track,
         cols as usize,
         rows as usize,
         bindings,
-        config.preset,
-        config.weather,
+        preset,
+        weather,
     );
-    view.set_title(race_title(track, config, player_name, mode_title));
+    view.set_title(title.to_string());
+    if live {
+        view.hints = session_ui::live_hints(preset, layout_for(preset), bindings);
+    }
+    let layout = layout_for(preset);
     let mut state = PauseState::Running;
+    let mut leave_dialog = false;
     let mut held = HeldKeys::new(hold_mode);
     let mut pending = ActionState::default();
-    let mut accumulator = TickAccumulator::new();
     let frame_budget = Duration::from_nanos(1_000_000_000 / RENDER_FPS);
     let max_gap_ns = MAX_FRAME_GAP_MS * 1_000_000;
     let mut last_frame = Instant::now();
-    let mut prev = race.snapshot();
-    let mut current = prev.clone();
     let audio = AudioSession::start(settings);
-    audio.publish(current.player);
 
     let end = loop {
         let frame_start = Instant::now();
@@ -694,7 +940,22 @@ fn run_text_loop(
                         quit = Some(SessionOutcome::QuitApp);
                         break;
                     }
-                    if let Some(result) = session_ui::handle_key(
+                    if live {
+                        if session_ui::handle_live_key(
+                            &key,
+                            &mut leave_dialog,
+                            bindings,
+                            layout,
+                            &mut held,
+                            &mut pending,
+                            &mut || {},
+                        ) == LiveKey::Leave
+                        {
+                            source.leave(epoch.elapsed());
+                            quit = Some(SessionOutcome::QuitToMenu);
+                            break;
+                        }
+                    } else if let Some(result) = session_ui::handle_key(
                         &key,
                         &mut state,
                         bindings,
@@ -715,42 +976,75 @@ fn run_text_loop(
             }
         }
         if let Some(outcome) = quit {
+            if live && outcome == SessionOutcome::QuitApp {
+                source.leave(epoch.elapsed());
+            }
             break TextmodeEnd::Quit(outcome);
         }
 
-        if state == PauseState::Running {
-            let now = Instant::now();
-            let elapsed_ns = now
+        let now = if live {
+            epoch.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        if live {
+            let mut sampler = || {
+                let actions = held.apply(Instant::now(), pending);
+                pending = ActionState::default();
+                actions
+            };
+            source.step(now, 0, &mut sampler);
+        } else if state == PauseState::Running {
+            let frame_now = Instant::now();
+            let elapsed_ns = frame_now
                 .saturating_duration_since(last_frame)
                 .as_nanos()
                 .min(u128::from(max_gap_ns)) as u64;
-            last_frame = now;
-            let due = accumulator.frame(elapsed_ns);
-            for _ in 0..due {
+            last_frame = frame_now;
+            let mut sampler = || {
                 let actions = held.apply(Instant::now(), pending);
                 pending = ActionState::default();
-                race.tick(actions);
-            }
-            if due > 0 {
-                prev = current;
-                current = race.snapshot();
-            }
-            audio.publish(current.player);
+                actions
+            };
+            source.step(now, elapsed_ns, &mut sampler);
         } else {
             last_frame = Instant::now();
-            audio.publish(current.player);
         }
 
-        if current.phase.is_finished() {
-            break TextmodeEnd::Finished(Box::new(current));
+        let frame_view = source.frame(now, state != PauseState::Running);
+        if let Some(frame) = &frame_view {
+            audio.publish(frame.current.player);
         }
-        let alpha = if state == PauseState::Running {
-            accumulator.alpha()
-        } else {
-            0.0
-        };
-        draw_textmode(&mut view, &prev, &current, alpha, state, bindings, layout)
+        if live {
+            if source.is_finished()
+                && let Some(snapshot) = source.final_snapshot()
+            {
+                break TextmodeEnd::Finished(Box::new(snapshot.clone()));
+            }
+            if source.disconnect().is_some() {
+                break TextmodeEnd::Quit(SessionOutcome::QuitToMenu);
+            }
+        } else if let Some(frame) = &frame_view
+            && frame.current.phase.is_finished()
+        {
+            break TextmodeEnd::Finished(Box::new(frame.current.clone()));
+        }
+        if let Some(frame) = &frame_view {
+            if live {
+                view.set_link_tag(source.link_tag());
+            }
+            draw_textmode(
+                &mut view,
+                frame.prev,
+                frame.current,
+                frame.alpha,
+                state,
+                leave_dialog,
+                bindings,
+                layout,
+            )
             .map_err(|err| format!("terminal error: {err}"))?;
+        }
 
         let spent = frame_start.elapsed();
         if spent < frame_budget {
@@ -958,14 +1252,21 @@ pub(crate) fn interpolate_car_pose(
     }
 }
 
-/// Draws one Textmode race frame: the circuit map with all 20 cars, the race
-/// HUD, the start-lights banner before lights out, and pause panels.
+/// Draws one Textmode race frame: the circuit map with every car in the
+/// snapshot (20 in a solo race, N live seats), the race HUD, the start-lights
+/// banner before lights out, pause panels for a solo race and the live leave
+/// confirmation.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a Textmode frame carries the view, two snapshots, blend factor, pause state, leave dialog, bindings and layout"
+)]
 fn draw_textmode(
     view: &mut View,
     prev: &RaceSnapshot,
     current: &RaceSnapshot,
     alpha: f64,
     state: PauseState,
+    leave_dialog: bool,
     bindings: &Bindings,
     layout: Layout,
 ) -> io::Result<()> {
@@ -975,7 +1276,10 @@ fn draw_textmode(
         if car.is_player {
             continue;
         }
-        let pose = interpolate_car_pose(&prev.cars[index], car, alpha);
+        let Some(prev_car) = prev.cars.get(index) else {
+            continue;
+        };
+        let pose = interpolate_car_pose(prev_car, car, alpha);
         view.map
             .draw_car_with_ink(&mut view.grid, &pose, team_ink(car.team));
     }
@@ -991,25 +1295,35 @@ fn draw_textmode(
     let footer = view.grid.rows().saturating_sub(1);
     let hints = view.hints.clone();
     view.grid.put_str(1, footer, &hints, INK_DIM, false);
-    match state {
-        PauseState::Running => {}
-        PauseState::Paused => {
-            let lines = [
-                "Race clock frozen.".to_string(),
-                String::new(),
-                format!("{}  Resume", key_label(bindings, layout, Action::Pause)),
-                "Q    Quit session".to_string(),
-            ];
-            draw_panel(&mut view.grid, " PAUSED ", &lines);
-        }
-        PauseState::ConfirmQuit => {
-            let lines = [
-                "The race result will be lost.".to_string(),
-                String::new(),
-                "Y    Quit to main menu".to_string(),
-                "N    Keep racing".to_string(),
-            ];
-            draw_panel(&mut view.grid, " Quit session? ", &lines);
+    if leave_dialog {
+        let lines = [
+            "No pause in a live race.".to_string(),
+            String::new(),
+            "Y    Leave race".to_string(),
+            "N    Keep racing".to_string(),
+        ];
+        draw_panel(&mut view.grid, " Leave race? Y/N ", &lines);
+    } else {
+        match state {
+            PauseState::Running => {}
+            PauseState::Paused => {
+                let lines = [
+                    "Race clock frozen.".to_string(),
+                    String::new(),
+                    format!("{}  Resume", key_label(bindings, layout, Action::Pause)),
+                    "Q    Quit session".to_string(),
+                ];
+                draw_panel(&mut view.grid, " PAUSED ", &lines);
+            }
+            PauseState::ConfirmQuit => {
+                let lines = [
+                    "The race result will be lost.".to_string(),
+                    String::new(),
+                    "Y    Quit to main menu".to_string(),
+                    "N    Keep racing".to_string(),
+                ];
+                draw_panel(&mut view.grid, " Quit session? ", &lines);
+            }
         }
     }
     view.grid.render(view.colour, &mut view.output);
@@ -1028,6 +1342,7 @@ enum ResultsMode {
     QuickRace,
     GrandPrix,
     Career { round: usize },
+    Multiplayer,
 }
 
 impl ResultsMode {
@@ -1038,6 +1353,7 @@ impl ResultsMode {
             ResultsMode::Career { round } => {
                 format!("Career Round {}/{}", round + 1, CAREER_ROUND_COUNT)
             }
+            ResultsMode::Multiplayer => "Multiplayer".to_string(),
         }
     }
 }
@@ -1221,17 +1537,25 @@ fn fastest_lap(snapshot: &RaceSnapshot, player_name: &str) -> Option<(String, u8
     Some((name, car.team, format_race_time(ms)))
 }
 
-fn race_context_lines(snapshot: &RaceSnapshot, track: &TrackGeometry) -> [String; 4] {
-    [
+fn race_context_lines(
+    snapshot: &RaceSnapshot,
+    track: &TrackGeometry,
+    mode: ResultsMode,
+) -> Vec<String> {
+    let mut lines = vec![
         format!("Circuit: {}", circuit_title(track)),
         format!(
             "Race distance: {} ({} laps)",
             snapshot.distance.label(),
             snapshot.total_laps
         ),
-        format!("AI difficulty: {}", snapshot.difficulty.label()),
-        format!("Weather preset: {}", snapshot.weather.label()),
-    ]
+    ];
+    // Live races have no AI cars, so the AI difficulty line is hidden.
+    if mode != ResultsMode::Multiplayer {
+        lines.push(format!("AI difficulty: {}", snapshot.difficulty.label()));
+    }
+    lines.push(format!("Weather preset: {}", snapshot.weather.label()));
+    lines
 }
 
 fn qualifying_context_lines(config: &RaceConfig, track: &TrackGeometry) -> [String; 4] {
@@ -1486,7 +1810,7 @@ fn draw_race_summary_card(
         return;
     }
     let mut y = inner.y;
-    for line in race_context_lines(view.snapshot, view.track) {
+    for line in race_context_lines(view.snapshot, view.track, view.mode) {
         draw_summary_text(
             grid,
             inner.x,
@@ -1663,26 +1987,28 @@ fn draw_race_rail(
         INK_VALUE,
         false,
     );
-    draw_summary_text(
-        grid,
-        x,
-        &mut y,
-        width,
-        bottom,
-        "AI difficulty:",
-        INK_LABEL,
-        false,
-    );
-    draw_summary_text(
-        grid,
-        x,
-        &mut y,
-        width,
-        bottom,
-        view.snapshot.difficulty.label(),
-        INK_VALUE,
-        false,
-    );
+    if view.mode != ResultsMode::Multiplayer {
+        draw_summary_text(
+            grid,
+            x,
+            &mut y,
+            width,
+            bottom,
+            "AI difficulty:",
+            INK_LABEL,
+            false,
+        );
+        draw_summary_text(
+            grid,
+            x,
+            &mut y,
+            width,
+            bottom,
+            view.snapshot.difficulty.label(),
+            INK_VALUE,
+            false,
+        );
+    }
     draw_summary_text(
         grid,
         x,
@@ -3390,5 +3716,78 @@ mod tests {
         assert!(hints.contains("Ctrl-C quit"));
         assert!(hints.chars().count() <= 78, "narrow footer fits 80 columns");
         let _ = ResultsScreen::Race;
+    }
+
+    #[test]
+    fn live_multiplayer_results_show_dnf_hide_ai_difficulty_and_have_no_points() {
+        let track = load_track(TrackId::Monza).expect("Monza pack loads");
+        let seats = [
+            engine::SeatConfig {
+                team: 0,
+                preset: Preset::Beginner,
+                calibration: SteeringCalibration::X,
+                compound: Compound::Medium,
+            },
+            engine::SeatConfig {
+                team: 4,
+                preset: Preset::Beginner,
+                calibration: SteeringCalibration::X,
+                compound: Compound::Medium,
+            },
+        ];
+        let mut race = RaceSession::new_live(track.clone(), RaceConfig::default(), &seats);
+        race.start_on_final_lap();
+        race.skip_start_sequence();
+        let line = track.length_m() - 20.0;
+        race.place_human(0, line, 0.0, 0.0, 30.0, 4);
+        assert!(race.withdraw(1), "seat 1 withdraws as DNF");
+        let throttle = ActionState::default().with(ActionState::THROTTLE, true);
+        for _ in 0..20_000 {
+            if race.snapshot().phase.is_finished() {
+                break;
+            }
+            race.tick_many(&[throttle, throttle]);
+        }
+        let snapshot = race.snapshot_for(0);
+        assert!(snapshot.phase.is_finished(), "the live race finished");
+        assert!(snapshot.cars[1].dnf, "withdrawn seat is DNF");
+        let settings = Settings::default();
+        let profile = results_profile(&settings, "Yash", 0);
+        let view = RaceResultsView {
+            snapshot: &snapshot,
+            track: &track,
+            player_name: "Yash",
+            mode: ResultsMode::Multiplayer,
+            next_action: "Press Enter to return to the main menu.",
+        };
+        let (ansi, _) = render_race(&view, Some(&profile), 120, 24, ColourMode::TrueColor);
+        let text = plain(&ansi);
+        assert!(
+            text.contains("Multiplayer · Results · Monza"),
+            "live mode title:\n{text}"
+        );
+        assert!(text.contains("DNF"), "DNF car shown:\n{text}");
+        assert!(
+            !text.contains("AI difficulty"),
+            "live results hide the AI difficulty line:\n{text}"
+        );
+        assert!(
+            !text.contains("Points:"),
+            "live results have no Career points:\n{text}"
+        );
+        assert!(
+            text.contains("Position: P1 of 2"),
+            "two-seat denominator:\n{text}"
+        );
+        let (_, narrow_lines) = render_race(&view, Some(&profile), 80, 24, ColourMode::TrueColor);
+        let narrow = narrow_lines.join("\n");
+        assert!(
+            narrow.contains("Multiplayer · Results · Monza") && narrow.contains("DNF"),
+            "narrow live results show the title and DNF:\n{narrow}"
+        );
+        assert!(
+            !narrow.contains("AI difficulty") && !narrow.contains("Points:"),
+            "narrow live results hide AI difficulty and points:\n{narrow}"
+        );
     }
 }
