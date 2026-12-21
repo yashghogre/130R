@@ -624,6 +624,46 @@ pub struct HumanCheckpoint {
     penalty: CarPenaltyState,
 }
 
+/// Player's launch state during the pre-start window and lights sequence, in
+/// a plain exported form for prediction checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaunchCheckpoint {
+    pub rev_rpm: f64,
+    pub clutch_out: bool,
+    pub brake_was_held: bool,
+    pub moved_before_start: bool,
+}
+
+/// Race-control penalty and detector state of one car, in a plain exported
+/// form for prediction checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PenaltyState {
+    pub penalty_ms: u64,
+    pub track_limit_strikes: u32,
+    pub off_track: bool,
+    pub pit_speeding: bool,
+}
+
+/// One human car's complete authoritative state at a race tick, exportable
+/// for wire checkpoints and exact prediction replay. It carries the
+/// trace-free [`SessionCheckpoint`] plus the human launch and race-control
+/// fields; the track pack, fixed car parameters and seat configuration are
+/// rebuilt locally from the lobby/Start data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HumanCarState {
+    pub session: crate::session::SessionCheckpoint,
+    pub launch: LaunchCheckpoint,
+    pub roll_off_done: bool,
+    pub finish_time_ms: Option<u64>,
+    pub pit_stops: u8,
+    pub was_stopped: bool,
+    pub off_track_ticks: u64,
+    pub jump_start_tick: Option<u64>,
+    pub dnf: bool,
+    pub contacts: u32,
+    pub penalty: PenaltyState,
+}
+
 impl HumanCheckpoint {
     /// The checkpointed production `Session`. Read its `snapshot()` for the
     /// predicted car view.
@@ -636,6 +676,34 @@ impl HumanCheckpoint {
     /// contacts are not stepped by the bare `Session`.
     pub fn session_mut(&mut self) -> &mut Session {
         &mut self.session
+    }
+
+    /// Exports this checkpoint in the plain wire-friendly form. Returns `None`
+    /// when the session has a Ghost replay attached.
+    pub fn export(&self) -> Option<HumanCarState> {
+        Some(HumanCarState {
+            session: self.session.export_checkpoint()?,
+            launch: LaunchCheckpoint {
+                rev_rpm: self.launch.rev_rpm,
+                clutch_out: self.launch.clutch_out,
+                brake_was_held: self.launch.brake_was_held,
+                moved_before_start: self.launch.moved_before_start,
+            },
+            roll_off_done: self.roll_off_done,
+            finish_time_ms: self.finish_time_ms,
+            pit_stops: self.pit_stops,
+            was_stopped: self.was_stopped,
+            off_track_ticks: self.off_track_ticks,
+            jump_start_tick: self.jump_start_tick,
+            dnf: self.dnf,
+            contacts: self.contacts,
+            penalty: PenaltyState {
+                penalty_ms: self.penalty.penalty_ms,
+                track_limit_strikes: self.penalty.track_limit_strikes,
+                off_track: self.penalty.off_track,
+                pit_speeding: self.penalty.pit_speeding,
+            },
+        })
     }
 }
 
@@ -1373,6 +1441,135 @@ impl RaceSession {
                 d_m: snap.d_m,
                 speed_ms: snap.speed_kmh / 3.6,
                 on_track: !car.dnf && snap.pit_phase == PitPhase::OnTrack,
+            }
+        };
+        self.locs[index] = loc;
+        true
+    }
+
+    /// Exports one human car's complete authoritative state at the current
+    /// race tick in the compact plain form used by prediction checkpoints.
+    /// Returns `None` when `seat` has no human car or its session carries a
+    /// Ghost replay (live races never attach one). Reads the session without
+    /// cloning its track geometry or lap trace.
+    pub fn export_human(&self, seat: u8) -> Option<HumanCarState> {
+        let index = self.human_index(seat)?;
+        let car = &self.cars[index];
+        let RaceCar {
+            index: _,
+            name: _,
+            team: _,
+            driver,
+            grid: _,
+            roll_off_done,
+            finish_time_ms,
+            pit_stops,
+            was_stopped,
+            off_track_ticks,
+            jump_start_tick,
+            dnf,
+            contacts,
+            penalty,
+        } = car;
+        let Driver::Human {
+            seat: _,
+            session,
+            launch,
+        } = driver
+        else {
+            return None;
+        };
+        let launch = LaunchCheckpoint {
+            rev_rpm: launch.rev_rpm,
+            clutch_out: launch.clutch_out,
+            brake_was_held: launch.brake_was_held,
+            moved_before_start: launch.moved_before_start,
+        };
+        let penalty = PenaltyState {
+            penalty_ms: penalty.penalty_ms,
+            track_limit_strikes: penalty.track_limit_strikes,
+            off_track: penalty.off_track,
+            pit_speeding: penalty.pit_speeding,
+        };
+        Some(HumanCarState {
+            session: session.export_checkpoint()?,
+            launch,
+            roll_off_done: *roll_off_done,
+            finish_time_ms: *finish_time_ms,
+            pit_stops: *pit_stops,
+            was_stopped: *was_stopped,
+            off_track_ticks: *off_track_ticks,
+            jump_start_tick: *jump_start_tick,
+            dnf: *dnf,
+            contacts: *contacts,
+            penalty,
+        })
+    }
+
+    /// Restores an exported human car state into this race's human car at
+    /// `seat` (which must have been built on the same track and config).
+    /// Restores the car's session, launch and race-control fields and its
+    /// cached location; the rest of the race (clock, other cars, notices) is
+    /// untouched. Returns `false` when `seat` has no human car or the seat's
+    /// session carries a Ghost replay.
+    pub fn restore_human_state(&mut self, seat: u8, state: &HumanCarState) -> bool {
+        let Some(index) = self.human_index(seat) else {
+            return false;
+        };
+        let loc = {
+            let car = &mut self.cars[index];
+            let RaceCar {
+                index: _,
+                name: _,
+                team: _,
+                driver,
+                grid: _,
+                roll_off_done,
+                finish_time_ms,
+                pit_stops,
+                was_stopped,
+                off_track_ticks,
+                jump_start_tick,
+                dnf,
+                contacts,
+                penalty,
+            } = car;
+            let Driver::Human {
+                seat: driver_seat,
+                session,
+                launch,
+            } = driver
+            else {
+                return false;
+            };
+            if !session.restore_checkpoint(&state.session) {
+                return false;
+            }
+            *driver_seat = seat;
+            launch.rev_rpm = state.launch.rev_rpm;
+            launch.clutch_out = state.launch.clutch_out;
+            launch.brake_was_held = state.launch.brake_was_held;
+            launch.moved_before_start = state.launch.moved_before_start;
+            *roll_off_done = state.roll_off_done;
+            *finish_time_ms = state.finish_time_ms;
+            *pit_stops = state.pit_stops;
+            *was_stopped = state.was_stopped;
+            *off_track_ticks = state.off_track_ticks;
+            *jump_start_tick = state.jump_start_tick;
+            *dnf = state.dnf;
+            *contacts = state.contacts;
+            *penalty = CarPenaltyState {
+                penalty_ms: state.penalty.penalty_ms,
+                track_limit_strikes: state.penalty.track_limit_strikes,
+                off_track: state.penalty.off_track,
+                pit_speeding: state.penalty.pit_speeding,
+            };
+            let snap = session.snapshot();
+            CarLoc {
+                s_m: snap.s_m,
+                d_m: snap.d_m,
+                speed_ms: snap.speed_kmh / 3.6,
+                on_track: !*dnf && snap.pit_phase == PitPhase::OnTrack,
             }
         };
         self.locs[index] = loc;

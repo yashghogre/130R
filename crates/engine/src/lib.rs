@@ -27,8 +27,9 @@ pub mod wall;
 
 pub use ai::{AI_CAR_COUNT, AiDifficulty, RACE_CAR_COUNT, RaceRng};
 pub use car::{
-    AeroDamage, AeroMode, Assists, Car, CarControls, CarParams, CarState, Compound, DiffPhase,
-    EngineMap, HIGH_WEAR_THRESHOLD, ImpactSeverity, WeatherPreset, wear_grip_factor,
+    AeroDamage, AeroMode, Assists, Car, CarCheckpoint, CarControls, CarParams, CarState,
+    CarStateCheckpoint, Compound, DiffPhase, EngineMap, HIGH_WEAR_THRESHOLD, ImpactSeverity,
+    WeatherPreset, wear_grip_factor,
 };
 pub use career::{
     CAREER_CALENDAR, CAREER_POINTS, CAREER_ROUND_COUNT, CAREER_SCHEMA_VERSION, Career, CareerError,
@@ -36,16 +37,16 @@ pub use career::{
     LIGHT_RAIN_WEATHER_SHARE, RoundEntry, RoundResult, Standings, TeamStanding, draw_round_weather,
     points_for_position, round_seed,
 };
-pub use input::{ActionState, Preset, SteeringCalibration};
+pub use input::{ActionState, DriverInputCheckpoint, Preset, SteeringCalibration};
 pub use log::{InputLog, TrackId};
 pub use mfd::{MfdPage, MfdState};
 pub use qualifying::{
     QualifyingEntry, QualifyingPhase, QualifyingResult, QualifyingSession, QualifyingSnapshot,
 };
 pub use race::{
-    HumanCheckpoint, LIVE_FINISH_GRACE_MS, LIVE_PIT_BOX_SLOTS, MAX_LIVE_SEATS, MIN_LIVE_SEATS,
-    PenaltyKind, PenaltyNotice, RaceCarSnapshot, RaceConfig, RaceDistance, RacePhase, RaceSession,
-    RaceSnapshot, SeatConfig, official_lap_count,
+    HumanCarState, HumanCheckpoint, LIVE_FINISH_GRACE_MS, LIVE_PIT_BOX_SLOTS, LaunchCheckpoint,
+    MAX_LIVE_SEATS, MIN_LIVE_SEATS, PenaltyKind, PenaltyNotice, PenaltyState, RaceCarSnapshot,
+    RaceConfig, RaceDistance, RacePhase, RaceSession, RaceSnapshot, SeatConfig, official_lap_count,
 };
 pub use records::{Ghost, LapRecord, RECORDS_SCHEMA_VERSION, RecordKey, Records};
 pub use roster::{
@@ -54,11 +55,12 @@ pub use roster::{
 };
 pub use session::{
     DEFAULT_PIT_BOX_SLOT, GhostSnapshot, LaunchOutcome, PIT_BOX_HALF_LENGTH_M, PIT_STOP_TIME_S,
-    PitPhase, Pose, Session, SessionConfig, SessionSnapshot, interpolate_ghost_pose,
-    interpolate_pose, replay_log as replay_session,
+    PitPhase, Pose, Session, SessionCheckpoint, SessionConfig, SessionSnapshot,
+    interpolate_ghost_pose, interpolate_pose, replay_log as replay_session,
 };
 pub use sim::{
-    DEFAULT_SUBSTEPS, DriveSim, DriveSnapshot, ReplayResult, SimConfig, TickAccumulator, replay_log,
+    DEFAULT_SUBSTEPS, DriveSim, DriveSimCheckpoint, DriveSnapshot, ReplayResult, SimConfig,
+    TickAccumulator, replay_log,
 };
 pub use test_track::{TestTrack, TrackPoint};
 pub use track::{TrackGeometry, TrackModel, TrackPack};

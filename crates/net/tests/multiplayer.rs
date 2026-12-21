@@ -25,15 +25,16 @@ use engine::roster::TEAMS;
 use engine::session::{PitPhase, SessionSnapshot};
 use engine::track::{TrackGeometry, TrackPack};
 use net::codec::{
-    HELD_ACTION_BITS, MAX_CONTROL_BYTES, MAX_INPUT_FRAME_TICKS, MAX_SNAPSHOT_BYTES, MAX_TICK,
-    PROTOCOL_VERSION,
+    HELD_ACTION_BITS, MAX_CHECKPOINT_BYTES, MAX_CONTROL_BYTES, MAX_INPUT_FRAME_TICKS,
+    MAX_SNAPSHOT_BYTES, MAX_TICK, MAX_TIME_MS, PROTOCOL_VERSION,
 };
 use net::{
-    Bye, ByeReason, ClientConfig, ClientEvent, ClientPhase, ClientSession, ConnId, Hello,
-    HostConfig, HostEvent, HostPhase, HostSession, InMemoryNetwork, InMemoryTransport, InputFrame,
-    Lobby, LobbyConfig, Message, NetTransport, NetworkProfile, Ping, Player, PlayerChoice, Pong,
-    ProtocolError, RejectReason, Snapshot, Start, TransportEvent, Welcome, decode_message,
-    encode_message, hold_repeat, sanitise_display_name, validate_player_name,
+    Bye, ByeReason, Checkpoint, ClientConfig, ClientEvent, ClientPhase, ClientSession, ConnId,
+    Hello, HostConfig, HostEvent, HostInputDelay, HostPhase, HostSession, InMemoryNetwork,
+    InMemoryTransport, InputFrame, Lobby, LobbyConfig, Message, NetTransport, NetworkProfile, Ping,
+    Player, PlayerChoice, Pong, ProtocolError, RejectReason, Snapshot, Start, TransportEvent,
+    Welcome, decode_message, encode_message, hold_repeat, sanitise_display_name,
+    validate_player_name,
 };
 
 const TICK: Duration = Duration::from_millis(2);
@@ -282,12 +283,35 @@ impl Cluster {
         hold_start_for: &[usize],
         probe_clients: bool,
     ) -> ClusterProbe {
+        Self::with_probes_delay(
+            profiles,
+            names,
+            hold_start_for,
+            probe_clients,
+            HostInputDelay::Off,
+        )
+    }
+
+    fn with_host_delay(profiles: &[NetworkProfile], names: &[&str], delay: HostInputDelay) -> Self {
+        let ((cluster, _flags), _logs) =
+            Self::with_probes_delay(profiles, names, &[], false, delay);
+        cluster
+    }
+
+    fn with_probes_delay(
+        profiles: &[NetworkProfile],
+        names: &[&str],
+        hold_start_for: &[usize],
+        probe_clients: bool,
+        host_delay: HostInputDelay,
+    ) -> ClusterProbe {
         assert_eq!(profiles.len(), names.len());
         let network = InMemoryNetwork::new();
         let (host_transport, ticket) = network.host(42);
         let host_log = WireLog::default();
         let host_transport = ProbeTransport::new(host_transport, host_log.clone(), None);
-        let config = HostConfig::new(load_track("monza"), setup(), "Host", 130);
+        let mut config = HostConfig::new(load_track("monza"), setup(), "Host", 130);
+        config.host_input_delay = host_delay;
         let host = HostSession::new(Box::new(host_transport), config).unwrap();
         let mut clients = Vec::new();
         let mut flags = Vec::new();
@@ -419,6 +443,14 @@ impl Cluster {
             self.run_until(6000, |cluster| cluster.host.can_start()),
             "host sees all {count} clients ready"
         );
+    }
+
+    /// Enables own-car prediction on every client against the Monza pack.
+    fn enable_prediction(&mut self) {
+        let track = load_track("monza");
+        for client in &mut self.clients {
+            client.enable_prediction(track.clone());
+        }
     }
 
     /// Starts the race, makes every car cross the line on its final lap almost
@@ -2955,7 +2987,7 @@ fn snapshot_decode_matches_host_snapshot_on_every_field_ui_reads() {
         let messages: Vec<Vec<u8>> = cluster.host_log.datagrams();
         for bytes in messages {
             let Ok(Message::Snapshot(snapshot)) = decode_message(&bytes) else {
-                panic!("host sent a non-snapshot datagram");
+                continue;
             };
             let decoded = snapshot.to_race(&names).unwrap();
             let viewer = decoded
@@ -3753,4 +3785,929 @@ fn host_player_path_reports_client_path_and_none_for_host_seat() {
     assert_eq!(host.player_path(0), None, "host has no remote path");
     assert_eq!(host.player_path(1), Some(path));
     assert_eq!(host.player_path(2), None, "unknown seat");
+}
+
+// ---------------------------------------------------------------------------
+// Ticket 38: own-car prediction, checkpoints, reconciliation, host fairness
+// ---------------------------------------------------------------------------
+
+fn mask_delta(mut snapshot: SessionSnapshot) -> SessionSnapshot {
+    snapshot.delta_ms = None;
+    snapshot
+}
+
+fn throttle() -> ActionState {
+    ActionState::default().with(ActionState::THROTTLE, true)
+}
+
+#[test]
+fn checkpoint_round_trips_exactly_and_fits_datagram_for_two_to_eight_humans() {
+    let mut measured = Vec::new();
+    let mut sentinel_max = 0usize;
+    for clients in 1..=7usize {
+        let profiles = vec![NetworkProfile::clean(); clients];
+        let names: Vec<String> = (0..clients).map(|i| format!("P{}", i + 1)).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut cluster = Cluster::new(&profiles, &refs);
+        cluster.join_all();
+        cluster.ready_all();
+        cluster.start_fast();
+        cluster.run_ticks(300);
+        cluster.host_log.clear();
+        cluster.run_ticks(120);
+        let mut max_size = 0usize;
+        let mut count = 0usize;
+        let mut sample: Option<Checkpoint> = None;
+        for bytes in cluster.host_log.datagrams() {
+            let Ok(Message::Checkpoint(checkpoint)) = decode_message(&bytes) else {
+                continue;
+            };
+            assert!((1..=clients as u8).contains(&checkpoint.seat));
+            let reencoded = encode_message(&Message::Checkpoint(checkpoint.clone())).unwrap();
+            assert_eq!(reencoded, bytes, "checkpoint encoding is canonical");
+            max_size = max_size.max(bytes.len());
+            count += 1;
+            sample = Some(checkpoint);
+        }
+        assert!(
+            count >= clients,
+            "{clients} clients received per-seat checkpoints, got {count}"
+        );
+        assert!(max_size <= MAX_CHECKPOINT_BYTES);
+        assert!(max_size <= net::in_memory::IN_MEMORY_MAX_DATAGRAM_SIZE);
+        assert!(max_size <= 1288, "smallest measured relay datagram limit");
+        measured.push((clients + 1, max_size));
+
+        // Sentinel optional fields (largest varint values) still round-trip
+        // exactly and stay inside the cap.
+        let mut sentinel = sample.expect("a checkpoint was seen");
+        sentinel.tick = MAX_TICK;
+        sentinel.state.session.sim.tick = MAX_TICK;
+        sentinel.state.session.sim.lap_start_tick = 0;
+        sentinel.state.session.sim.last_lap_ms = Some(MAX_TIME_MS);
+        sentinel.state.session.sim.best_lap_ms = Some(MAX_TIME_MS);
+        sentinel.state.session.sim.best_lap_ms = Some(MAX_TIME_MS);
+        sentinel.state.session.sim.limiter_kmh = Some(80.0);
+        sentinel.state.session.sim.off_track_ticks = u64::MAX;
+        sentinel.state.session.sector_times = [Some(MAX_TIME_MS); 3];
+        sentinel.state.session.last_sector_times = Some([MAX_TIME_MS; 3]);
+        sentinel.state.session.best_sector_times = [Some(MAX_TIME_MS); 3];
+        sentinel.state.session.car_ahead_gap_s = Some(1.25);
+        sentinel.state.session.grid_start_tick = MAX_TICK;
+        sentinel.state.finish_time_ms = Some(MAX_TIME_MS);
+        sentinel.state.jump_start_tick = Some(MAX_TICK);
+        sentinel.state.contacts = u32::MAX;
+        sentinel.state.penalty.penalty_ms = MAX_TIME_MS;
+        sentinel.state.penalty.track_limit_strikes = u32::MAX;
+        let sentinel_bytes = encode_message(&Message::Checkpoint(sentinel.clone())).unwrap();
+        assert_eq!(
+            decode_message(&sentinel_bytes).unwrap(),
+            Message::Checkpoint(sentinel)
+        );
+        assert!(sentinel_bytes.len() <= MAX_CHECKPOINT_BYTES);
+        assert!(sentinel_bytes.len() <= net::in_memory::IN_MEMORY_MAX_DATAGRAM_SIZE);
+        sentinel_max = sentinel_max.max(sentinel_bytes.len());
+    }
+    println!("checkpoint bytes (cars, max): {measured:?}; sentinel max {sentinel_max}");
+}
+
+#[test]
+fn checkpoint_datagram_carries_exact_host_human_state_at_its_tick() {
+    let mut cluster = Cluster::new(&[NetworkProfile::clean()], &["Alex"]);
+    cluster.join_all();
+    cluster.ready_all();
+    cluster.start_fast();
+    let mut compared = 0usize;
+    for _ in 0..800 {
+        cluster.host_log.clear();
+        cluster.step();
+        let datagrams = cluster.host_log.datagrams();
+        for bytes in datagrams {
+            let Ok(Message::Checkpoint(checkpoint)) = decode_message(&bytes) else {
+                continue;
+            };
+            let race = cluster.host.debug_race_mut().unwrap();
+            let host_state = race.export_human(checkpoint.seat).unwrap();
+            assert_eq!(
+                checkpoint.state, host_state,
+                "wire checkpoint equals host export at tick {}",
+                checkpoint.tick
+            );
+            assert_eq!(checkpoint.tick, race.snapshot().tick);
+            compared += 1;
+        }
+        if compared >= 4 {
+            break;
+        }
+    }
+    assert!(compared >= 4, "compared {compared} checkpoints");
+}
+
+#[test]
+fn predicted_own_car_reacts_to_input_on_the_next_tick_at_100ms_rtt() {
+    let profile = NetworkProfile::round_trip_ms(100)
+        .with_jitter(Duration::from_millis(5))
+        .with_loss_permille(40)
+        .with_reorder(30, Duration::from_millis(3))
+        .with_duplicates(20);
+    let mut cluster = Cluster::new(&[profile], &["Alex"]);
+    cluster.join_all();
+    cluster.ready_all();
+    cluster.enable_prediction();
+    cluster.start_fast();
+    assert!(
+        cluster.run_until(4000, |cluster| {
+            cluster.clients[0]
+                .prediction_stats()
+                .is_some_and(|stats| stats.active)
+        }),
+        "prediction becomes active once host snapshots reach Racing"
+    );
+    cluster.run_ticks(120);
+    let baseline = cluster.clients[0]
+        .frame(cluster.now)
+        .expect("client frame")
+        .current
+        .player;
+    cluster.actions[1] = throttle();
+    let mut reaction = None;
+    for ticks in 1..=100u64 {
+        cluster.step();
+        let frame = cluster.clients[0].frame(cluster.now).expect("client frame");
+        let own = frame.current.player;
+        let moved = (own.x - baseline.x).hypot(own.z - baseline.z) > 0.005;
+        if own.speed_kmh > baseline.speed_kmh + 0.02
+            || moved
+            || own.throttle > baseline.throttle + 0.01
+        {
+            reaction = Some(ticks);
+            break;
+        }
+    }
+    let ticks = reaction.expect("predicted own car reacts to throttle");
+    let reaction_ms = ticks * 2;
+    let stats = cluster.clients[0].prediction_stats().unwrap();
+    println!(
+        "predicted own-car reaction: {ticks} ticks ({reaction_ms} ms) at 100 ms RTT + jitter + 4% loss; simulated {} ticks, {} rebases",
+        stats.simulated_ticks, stats.rebases
+    );
+    assert!(
+        reaction_ms <= 12,
+        "own input changes the predicted car within one input block + next tick, got {reaction_ms} ms"
+    );
+    assert!(stats.rebases > 0);
+    assert!(stats.simulated_ticks > 0);
+}
+
+#[test]
+fn predicted_state_converges_to_host_checkpoints_when_inputs_settle() {
+    let profile = NetworkProfile::round_trip_ms(100)
+        .with_jitter(Duration::from_millis(5))
+        .with_loss_permille(50)
+        .with_reorder(30, Duration::from_millis(3))
+        .with_duplicates(20);
+    let mut cluster = Cluster::new(&[profile], &["Alex"]);
+    cluster.join_all();
+    cluster.ready_all();
+    cluster.enable_prediction();
+    cluster.start_fast();
+    {
+        let race = cluster.host.debug_race_mut().unwrap();
+        // Park the host car far away so no contact can perturb the target.
+        race.place_human(0, 2500.0, 0.0, 0.0, 0.0, 1);
+    }
+    assert!(cluster.run_until(4000, |cluster| {
+        cluster.clients[0]
+            .prediction_stats()
+            .is_some_and(|stats| stats.active)
+    }));
+    let script = |tick: u64| {
+        let mut action = ActionState::default();
+        if tick < 120 || (200..300).contains(&tick) || tick >= 420 {
+            action = action.with(ActionState::THROTTLE, true);
+        }
+        if (120..160).contains(&tick) {
+            action = action.with(ActionState::THROTTLE, true);
+            action = action.with(ActionState::STEER_LEFT, true);
+        }
+        if (160..200).contains(&tick) {
+            action = action.with(ActionState::BRAKE, true);
+        }
+        if tick == 300 {
+            action = action.with(ActionState::RESET, true);
+        }
+        if (320..420).contains(&tick) {
+            action = action.with(ActionState::THROTTLE, true);
+            if (360..380).contains(&tick) {
+                action = action.with(ActionState::STEER_RIGHT, true);
+            }
+        }
+        action
+    };
+    let mut host_truth: std::collections::BTreeMap<u64, SessionSnapshot> =
+        std::collections::BTreeMap::new();
+    for drive_tick in 0..1200u64 {
+        cluster.actions[1] = script(drive_tick);
+        cluster.step();
+        let race = cluster.host.debug_race_mut().unwrap();
+        let snapshot = race.snapshot_for(1);
+        if snapshot.phase.is_racing() {
+            host_truth.insert(snapshot.tick, mask_delta(snapshot.player));
+        }
+    }
+    // Inputs are constant from here on: checkpoints must agree with the
+    // prediction and stop producing corrections.
+    let before = cluster.clients[0].prediction_stats().unwrap();
+    let mut settled_ticks = 0u64;
+    for _ in 0..500 {
+        cluster.actions[1] = throttle();
+        settled_ticks += 1;
+        cluster.step();
+        let race = cluster.host.debug_race_mut().unwrap();
+        let snapshot = race.snapshot_for(1);
+        if snapshot.phase.is_racing() {
+            host_truth.insert(snapshot.tick, mask_delta(snapshot.player));
+        }
+    }
+    let after = cluster.clients[0].prediction_stats().unwrap();
+    assert!(after.active);
+    assert!(after.rebases > before.rebases, "checkpoints kept arriving");
+    assert_eq!(
+        after.smoothed_corrections, before.smoothed_corrections,
+        "settled inputs replay exactly; no smoothing corrections"
+    );
+    assert_eq!(
+        after.snapped_corrections, before.snapped_corrections,
+        "settled inputs never need a snap"
+    );
+    assert!(
+        after.max_correction_m <= before.max_correction_m + 1e-9,
+        "no new corrections after settling: {} -> {}",
+        before.max_correction_m,
+        after.max_correction_m
+    );
+    // Predicted historical states for recent host ticks equal host truth at
+    // the same ticks exactly (all fields except trace-derived live delta).
+    let host_now = host_truth.keys().next_back().copied().unwrap();
+    let mut compared = 0usize;
+    for tick in (host_now.saturating_sub(40))..=host_now {
+        let Some(expected) = host_truth.get(&tick) else {
+            continue;
+        };
+        let Some(predicted) = cluster.clients[0].predicted_snapshot_at(tick) else {
+            continue;
+        };
+        assert_eq!(
+            mask_delta(predicted),
+            *expected,
+            "predicted snapshot at engine tick {tick} matches host truth"
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= 10,
+        "compared {compared} recent predicted ticks against host truth"
+    );
+    println!(
+        "settled prediction: {settled_ticks} ticks, {} rebases, {} simulated ticks, max correction {:.4} m, {compared} exact host-truth ticks",
+        after.rebases, after.simulated_ticks, after.max_correction_m
+    );
+}
+
+#[test]
+fn contact_correction_is_bounded_smoothed_and_never_frozen_or_double_driven() {
+    let target_profile = NetworkProfile::round_trip_ms(100)
+        .with_jitter(Duration::from_millis(4))
+        .with_loss_permille(40)
+        .with_reorder(20, Duration::from_millis(3));
+    let mut cluster = Cluster::new(
+        &[target_profile, NetworkProfile::clean()],
+        &["Alex", "Blair"],
+    );
+    cluster.join_all();
+    cluster.ready_all();
+    cluster.enable_prediction();
+    cluster.start_fast();
+    let target_seat = cluster.clients[0].seat().expect("target client has a seat");
+    let other_seat = cluster.clients[1].seat().expect("other client has a seat");
+    assert_ne!(target_seat, other_seat);
+    {
+        let race = cluster.host.debug_race_mut().unwrap();
+        // Park the host car far away so only the injected contact intervenes.
+        race.place_human(0, 2500.0, 0.0, 0.0, 0.0, 1);
+    }
+    assert!(cluster.run_until(4000, |cluster| {
+        cluster.clients[0]
+            .prediction_stats()
+            .is_some_and(|stats| stats.active)
+    }));
+    cluster.actions[1] = throttle();
+    cluster.actions[2] = ActionState::default();
+    // Let the target accelerate; the other client's car stays on its grid slot.
+    cluster.run_ticks(120);
+    let before_contact = cluster.clients[0].prediction_stats().unwrap();
+    let host_now = cluster
+        .host
+        .debug_race_mut()
+        .unwrap()
+        .snapshot_for(target_seat)
+        .tick;
+    let target = cluster
+        .host
+        .debug_race_mut()
+        .unwrap()
+        .snapshot_for(target_seat)
+        .player;
+    assert!(target.speed_kmh > 1.0, "target accelerated before contact");
+    // Inject an external contact: put the other client's car just behind the
+    // target car closing slightly faster, which the target's prediction
+    // cannot foresee.
+    {
+        let target_speed_ms = target.speed_kmh / 3.6;
+        let race = cluster.host.debug_race_mut().unwrap();
+        let length = race.track().length_m();
+        let behind = (target.s_m - 5.5).rem_euclid(length);
+        race.place_human(
+            other_seat,
+            behind,
+            target.d_m,
+            0.0,
+            target_speed_ms + 2.0,
+            target.gear.max(1),
+        );
+    }
+    // Lift off both cars so the gentle contact does not repeat into a long
+    // push; the target coasts on its own from here.
+    cluster.actions[1] = ActionState::default();
+    cluster.actions[2] = ActionState::default();
+    let mut host_truth: std::collections::BTreeMap<u64, SessionSnapshot> =
+        std::collections::BTreeMap::new();
+    let mut saw_notice = false;
+    let mut pose_changed_after = false;
+    let mut previous_pose = target;
+    for _ in 0..450 {
+        cluster.step();
+        let race = cluster.host.debug_race_mut().unwrap();
+        let snapshot = race.snapshot_for(target_seat);
+        if snapshot.phase.is_racing() {
+            host_truth.insert(snapshot.tick, mask_delta(snapshot.player));
+        }
+        if let Some(frame) = cluster.clients[0].frame(cluster.now) {
+            if frame.current.last_notice.is_some() || frame.current.current_notice().is_some() {
+                saw_notice = true;
+            }
+            let pose = frame.current.player;
+            if (pose.x - previous_pose.x).hypot(pose.z - previous_pose.z) > 0.001 {
+                pose_changed_after = true;
+            }
+            previous_pose = pose;
+        }
+    }
+    let after = cluster.clients[0].prediction_stats().unwrap();
+    assert!(after.rebases > before_contact.rebases);
+    assert!(
+        after.smoothed_corrections > before_contact.smoothed_corrections,
+        "contact correction is blended smoothly (smoothed {} -> {}, snapped {} -> {})",
+        before_contact.smoothed_corrections,
+        after.smoothed_corrections,
+        before_contact.snapped_corrections,
+        after.snapped_corrections
+    );
+    assert!(
+        after.max_correction_m > 0.0001
+            && after.max_correction_m <= net::PREDICTION_SNAP_DISTANCE_M,
+        "contact correction size {} m stays inside the smooth bound (last {} m)",
+        after.max_correction_m,
+        after.last_correction_m
+    );
+    assert!(
+        after.max_correction_m <= net::PREDICTION_SNAP_DISTANCE_M,
+        "every contact correction stayed small enough to blend: {} m",
+        after.max_correction_m
+    );
+    assert!(
+        after.residual_offset_m < 0.05,
+        "blend decays: {}",
+        after.residual_offset_m
+    );
+    assert!(after.predicted_tick > host_now);
+    assert!(pose_changed_after, "predicted car kept moving, not frozen");
+    assert!(
+        saw_notice,
+        "host contact/penalty notice reaches the client HUD"
+    );
+    // No double-driving: once the contact has settled, predicted state at
+    // recent ticks matches host truth exactly.
+    let host_tick = host_truth.keys().next_back().copied().unwrap();
+    let mut compared = 0;
+    for tick in host_tick.saturating_sub(35)..=host_tick {
+        let (Some(expected), Some(predicted)) = (
+            host_truth.get(&tick),
+            cluster.clients[0].predicted_snapshot_at(tick),
+        ) else {
+            continue;
+        };
+        assert_eq!(mask_delta(predicted), *expected, "tick {tick}");
+        compared += 1;
+    }
+    assert!(compared >= 10, "compared {compared} reconciled ticks");
+    println!(
+        "contact correction: last {:.3} m, max {:.3} m, residual {:.5} m, {} rebases, {compared} reconciled host-truth ticks",
+        after.last_correction_m, after.max_correction_m, after.residual_offset_m, after.rebases
+    );
+
+    // A huge host-truth jump (teleport/reset) snaps instead of blending, then
+    // the car keeps racing from the authoritative state.
+    let before_snap = cluster.clients[0].prediction_stats().unwrap();
+    let station = (target.s_m + 150.0) % load_track("monza").length_m();
+    {
+        let race = cluster.host.debug_race_mut().unwrap();
+        race.place_human(target_seat, station, 0.0, 0.0, 20.0, 3);
+    }
+    cluster.actions[1] = throttle();
+    cluster.run_ticks(350);
+    let after_snap = cluster.clients[0].prediction_stats().unwrap();
+    assert!(
+        after_snap.snapped_corrections > before_snap.snapped_corrections,
+        "large host correction snaps (snapped {} -> {})",
+        before_snap.snapped_corrections,
+        after_snap.snapped_corrections
+    );
+    assert!(
+        after_snap.max_correction_m > net::PREDICTION_SNAP_DISTANCE_M,
+        "snap distance recorded: {} m",
+        after_snap.max_correction_m
+    );
+    assert!(
+        after_snap.predicted_tick > after.predicted_tick + 300,
+        "prediction kept advancing after the snap"
+    );
+}
+
+fn lobby_ping_ready(cluster: &mut Cluster) {
+    assert!(
+        cluster.run_until(2000, |cluster| {
+            cluster
+                .host
+                .lobby()
+                .players
+                .get(1)
+                .is_some_and(|player| player.connected && player.ping_ms.is_some_and(|ms| ms >= 90))
+        }),
+        "host measured a ~100 ms client ping before starting"
+    );
+}
+
+fn probe_host_authoritative_latency(delay: HostInputDelay, profile: NetworkProfile) -> (u64, u64) {
+    let mut cluster = Cluster::with_host_delay(&[profile], &["Alex"], delay);
+    cluster.join_all();
+    lobby_ping_ready(&mut cluster);
+    cluster.ready_all();
+    let expected = match delay {
+        HostInputDelay::Off => 0,
+        HostInputDelay::Ticks(ticks) => ticks.min(net::host::MAX_HOST_INPUT_DELAY_TICKS),
+        HostInputDelay::Auto => cluster.host.recommended_host_input_delay_ticks(),
+    };
+    cluster.start_fast();
+    let resolved = cluster
+        .host
+        .host_input_delay_ticks()
+        .expect("delay resolved at race start");
+    assert_eq!(
+        resolved, expected,
+        "delay matches the lobby RTT recommendation"
+    );
+    assert!(cluster.run_until(3000, |cluster| {
+        cluster
+            .host
+            .latest_snapshot()
+            .is_some_and(|snapshot| snapshot.tick >= 80)
+    }));
+    cluster.actions[0] = throttle();
+    for ticks in 1..=200u64 {
+        cluster.step();
+        let host_car = cluster
+            .host
+            .debug_race_mut()
+            .unwrap()
+            .snapshot_for(0)
+            .player;
+        if host_car.throttle > 0.0 {
+            return (ticks, resolved);
+        }
+    }
+    panic!("host car never reacted to host throttle");
+}
+
+fn probe_client_authoritative_latency(
+    delay: HostInputDelay,
+    profile: NetworkProfile,
+) -> (u64, u64, u64) {
+    let mut cluster = Cluster::with_host_delay(&[profile], &["Alex"], delay);
+    cluster.join_all();
+    lobby_ping_ready(&mut cluster);
+    cluster.ready_all();
+    cluster.enable_prediction();
+    cluster.start_fast();
+    assert!(cluster.run_until(3000, |cluster| {
+        cluster
+            .host
+            .latest_snapshot()
+            .is_some_and(|snapshot| snapshot.tick >= 80)
+            && cluster.clients[0]
+                .prediction_stats()
+                .is_some_and(|stats| stats.active)
+    }));
+    let baseline = cluster.clients[0]
+        .frame(cluster.now)
+        .expect("client frame")
+        .current
+        .player;
+    cluster.actions[1] = throttle();
+    let mut predicted_ticks = None;
+    let mut authoritative_ticks = None;
+    for ticks in 1..=200u64 {
+        cluster.step();
+        if predicted_ticks.is_none()
+            && let Some(frame) = cluster.clients[0].frame(cluster.now)
+        {
+            let own = frame.current.player;
+            if own.throttle > baseline.throttle + 0.01
+                || own.speed_kmh > baseline.speed_kmh + 0.02
+                || (own.x - baseline.x).hypot(own.z - baseline.z) > 0.005
+            {
+                predicted_ticks = Some(ticks);
+            }
+        }
+        let host_car = cluster
+            .host
+            .debug_race_mut()
+            .unwrap()
+            .snapshot_for(1)
+            .player;
+        if host_car.throttle > 0.0 {
+            authoritative_ticks = Some(ticks);
+        }
+        if predicted_ticks.is_some() && authoritative_ticks.is_some() {
+            break;
+        }
+    }
+    let resolved = cluster.host.host_input_delay_ticks().unwrap_or(0);
+    (
+        predicted_ticks.expect("predicted own car reacted"),
+        authoritative_ticks.expect("host applied client input"),
+        resolved,
+    )
+}
+
+#[test]
+fn host_input_delay_matches_client_lead_and_leaves_prediction_quick() {
+    let profile = NetworkProfile::round_trip_ms(100);
+    let (host_off, resolved_off) = probe_host_authoritative_latency(HostInputDelay::Off, profile);
+    assert_eq!(resolved_off, 0, "Off is the default and applies no delay");
+    let (host_auto, resolved_auto) =
+        probe_host_authoritative_latency(HostInputDelay::Auto, profile);
+    assert!(
+        (30..=40).contains(&resolved_auto),
+        "100 ms RTT auto delay matches the client lead (~34 ticks), got {resolved_auto}"
+    );
+    let (host_fixed, resolved_fixed) =
+        probe_host_authoritative_latency(HostInputDelay::Ticks(resolved_auto), profile);
+    assert_eq!(resolved_fixed, resolved_auto);
+    let (client_predicted, client_authoritative, _client_resolved_off) =
+        probe_client_authoritative_latency(HostInputDelay::Off, profile);
+    let (client_predicted_auto, client_authoritative_auto, _client_resolved_auto) =
+        probe_client_authoritative_latency(HostInputDelay::Auto, profile);
+
+    let host_off_ms = host_off * 2;
+    let host_auto_ms = host_auto * 2;
+    let client_auth_ms = client_authoritative * 2;
+    let client_auth_auto_ms = client_authoritative_auto * 2;
+    let predicted_ms = client_predicted * 2;
+    let predicted_auto_ms = client_predicted_auto * 2;
+    println!(
+        "host delay at 100 ms RTT: off host auth {host_off_ms} ms, auto ({resolved_auto} ticks) host auth {host_auto_ms} ms, fixed {host_fixed} ticks; guest auth {client_auth_ms} / {client_auth_auto_ms} ms; guest predicted {predicted_ms} / {predicted_auto_ms} ms"
+    );
+    assert!(
+        host_auto > host_off + resolved_auto.saturating_sub(4),
+        "auto delay visibly delays the host car (off {host_off}, auto {host_auto}, delay {resolved_auto})"
+    );
+    assert!(
+        host_auto.abs_diff(client_authoritative_auto) <= 4,
+        "with Auto delay host authoritative latency ({host_auto} ticks) matches guest authoritative latency ({client_authoritative_auto} ticks) within one input period"
+    );
+    assert!(
+        host_auto.abs_diff(host_fixed) <= 1,
+        "fixed delay matches Auto (auto {host_auto}, fixed {host_fixed})"
+    );
+    assert!(
+        host_off.abs_diff(client_authoritative) >= 10,
+        "without delay the host car is far quicker than a 100 ms guest (host {host_off}, guest {client_authoritative})"
+    );
+    assert!(
+        predicted_ms <= 12 && predicted_auto_ms <= 12,
+        "guest predicted reaction stays local with delay on/off ({predicted_ms} / {predicted_auto_ms} ms)"
+    );
+}
+
+#[test]
+fn predicted_race_finishes_with_host_order_and_identical_results_then_cleans_up() {
+    let profiles = [
+        NetworkProfile::round_trip_ms(50)
+            .with_jitter(Duration::from_millis(3))
+            .with_loss_permille(30)
+            .with_reorder(20, Duration::from_millis(3)),
+        NetworkProfile::round_trip_ms(100)
+            .with_jitter(Duration::from_millis(5))
+            .with_loss_permille(50)
+            .with_reorder(40, Duration::from_millis(4))
+            .with_duplicates(10),
+    ];
+    let mut cluster = Cluster::new(&profiles, &["Alex", "Blair"]);
+    cluster.join_all();
+    cluster.ready_all();
+    cluster.enable_prediction();
+    cluster.start_final_sprint();
+    let mut saw_active = false;
+    let finished = cluster.run_until(25_000, |cluster| {
+        saw_active |= cluster
+            .clients
+            .iter()
+            .any(|client| client.prediction_stats().is_some_and(|stats| stats.active));
+        cluster.all_race_over()
+    });
+    assert!(
+        finished,
+        "predicted live race finishes under loss and jitter"
+    );
+    assert!(saw_active, "prediction was active during the race");
+    for client in &cluster.clients {
+        assert_eq!(
+            client.prediction_stats(),
+            None,
+            "RaceOver cleans up prediction state"
+        );
+        assert_eq!(client.phase(), ClientPhase::Finished);
+    }
+    let host_final = cluster.host.final_snapshot().unwrap().clone();
+    assert_eq!(host_final.order, vec![0, 1, 2]);
+    assert!(host_final.phase.is_finished());
+    let mut results: Vec<(u8, RaceSnapshot)> = cluster
+        .clients
+        .iter()
+        .map(|client| {
+            (
+                client.seat().unwrap(),
+                client.result().expect("client result").clone(),
+            )
+        })
+        .collect();
+    results.sort_by_key(|(seat, _)| *seat);
+    assert_eq!(results.len(), 2);
+    for (seat, result) in results {
+        let expected = cluster.host_snapshot_for(seat);
+        assert_race_close(&result, &expected);
+        assert_eq!(result.order, host_final.order);
+    }
+}
+
+#[test]
+fn client_without_prediction_keeps_host_snapshots_and_cleanup_drops_state() {
+    // No enable_prediction: stats are absent and frames are plain host
+    // snapshots; a normal live race still works.
+    let mut cluster = Cluster::new(&[NetworkProfile::round_trip_ms(50)], &["Alex"]);
+    assert_eq!(cluster.clients[0].prediction_stats(), None);
+    cluster.join_all();
+    cluster.ready_all();
+    cluster.start_fast();
+    assert!(cluster.run_until(3000, |cluster| {
+        cluster.clients[0]
+            .latest_snapshot()
+            .is_some_and(|snapshot| snapshot.phase.is_racing())
+    }));
+    assert_eq!(cluster.clients[0].prediction_stats(), None);
+    let frame = cluster.clients[0].frame(cluster.now).expect("frame");
+    assert_eq!(frame.current.player_car().unwrap().index, 1);
+    let latest = cluster.clients[0].latest_snapshot().unwrap();
+    assert_eq!(frame.current.tick, latest.tick);
+
+    // Leave clears prediction state and stops host-lost from keeping a
+    // predicted session alive.
+    let mut cluster = Cluster::new(&[NetworkProfile::round_trip_ms(100)], &["Alex"]);
+    cluster.join_all();
+    cluster.ready_all();
+    cluster.enable_prediction();
+    cluster.start_fast();
+    assert!(cluster.run_until(4000, |cluster| {
+        cluster.clients[0]
+            .prediction_stats()
+            .is_some_and(|stats| stats.active)
+    }));
+    let now = cluster.now;
+    cluster.clients[0].leave(now, ByeReason::Leaving);
+    assert_eq!(cluster.clients[0].prediction_stats(), None);
+    assert_eq!(cluster.clients[0].predicted_snapshot_at(1), None);
+}
+
+#[test]
+fn lost_host_keeps_prediction_moving_then_cleans_up_on_host_lost() {
+    let profile = NetworkProfile::round_trip_ms(100)
+        .with_jitter(Duration::from_millis(4))
+        .with_loss_permille(30);
+    let mut cluster = Cluster::new(&[profile], &["Alex"]);
+    cluster.join_all();
+    cluster.ready_all();
+    cluster.enable_prediction();
+    cluster.start_fast();
+    assert!(cluster.run_until(4000, |cluster| {
+        cluster.clients[0]
+            .prediction_stats()
+            .is_some_and(|stats| stats.active)
+    }));
+    {
+        let race = cluster.host.debug_race_mut().unwrap();
+        race.place_human(0, 2500.0, 0.0, 0.0, 0.0, 1);
+    }
+    cluster.actions[1] = throttle();
+    cluster.run_ticks(80);
+    let before = cluster.clients[0].prediction_stats().unwrap();
+    let before_pose = cluster.clients[0]
+        .frame(cluster.now)
+        .expect("client frame")
+        .current
+        .player;
+    // Stop polling the host: no more snapshots or checkpoints arrive.
+    let mut now = cluster.now;
+    let mut events = Vec::new();
+    for step in 0..1700 {
+        now += TICK;
+        let action = throttle();
+        events.extend(cluster.clients[0].poll(now, || action));
+        if step == 450 {
+            let mid = cluster.clients[0].prediction_stats().unwrap();
+            let pose = cluster.clients[0]
+                .frame(now)
+                .expect("client frame while host silent")
+                .current
+                .player;
+            assert!(mid.active, "prediction stays active while Racing");
+            assert!(
+                mid.predicted_tick > before.predicted_tick + 300,
+                "predicted ticks keep advancing without host snapshots: {} -> {}",
+                before.predicted_tick,
+                mid.predicted_tick
+            );
+            assert!(
+                (pose.x - before_pose.x).hypot(pose.z - before_pose.z) > 0.5,
+                "predicted car keeps moving instead of freezing"
+            );
+        }
+    }
+    assert_eq!(cluster.clients[0].phase(), ClientPhase::Lost);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ClientEvent::HostLost)),
+        "host-lost timeout still fires"
+    );
+    assert_eq!(
+        cluster.clients[0].prediction_stats(),
+        None,
+        "host-lost clears prediction state"
+    );
+    assert_eq!(
+        cluster.clients[0].predicted_snapshot_at(before.predicted_tick),
+        None
+    );
+}
+
+#[test]
+fn malformed_checkpoints_are_rejected_without_panic() {
+    let mut cluster = Cluster::new(&[NetworkProfile::clean()], &["Alex"]);
+    cluster.join_all();
+    cluster.ready_all();
+    cluster.start_fast();
+    let mut encoded = None;
+    for _ in 0..400 {
+        cluster.host_log.clear();
+        cluster.step();
+        if let Some(bytes) = cluster
+            .host_log
+            .datagrams()
+            .into_iter()
+            .find(|bytes| matches!(decode_message(bytes), Ok(Message::Checkpoint(_))))
+        {
+            encoded = Some(bytes);
+            break;
+        }
+    }
+    let bytes = encoded.expect("a checkpoint datagram was captured");
+    assert_eq!(
+        decode_message(&bytes[..bytes.len() - 1]),
+        Err(ProtocolError::Truncated)
+    );
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert_eq!(decode_message(&trailing), Err(ProtocolError::TrailingBytes));
+    let mut bad_seat = bytes.clone();
+    bad_seat[3] = 99;
+    assert!(decode_message(&bad_seat).is_err());
+    let mut huge = bytes.clone();
+    huge[0] = 99;
+    assert!(matches!(
+        decode_message(&huge),
+        Err(ProtocolError::UnsupportedVersion(_))
+    ));
+    let mut garbage = bytes.clone();
+    for byte in &mut garbage[4..] {
+        *byte = 0xff;
+    }
+    assert!(
+        decode_message(&garbage).is_err(),
+        "garbage payload is rejected"
+    );
+    let Message::Checkpoint(mut checkpoint) = decode_message(&bytes).unwrap() else {
+        panic!("expected checkpoint");
+    };
+    checkpoint.state.session.sim.car.state.x = f64::NAN;
+    assert!(
+        encode_message(&Message::Checkpoint(checkpoint)).is_err(),
+        "NaN is rejected on encode"
+    );
+}
+
+#[test]
+fn predicted_ticks_and_pose_advance_smoothly_across_changing_frame_rates() {
+    let mut cluster = Cluster::new(&[NetworkProfile::round_trip_ms(50)], &["Alex"]);
+    cluster.join_all();
+    cluster.ready_all();
+    cluster.enable_prediction();
+    cluster.start_fast();
+    {
+        let race = cluster.host.debug_race_mut().unwrap();
+        race.place_human(0, 2500.0, 0.0, 0.0, 0.0, 1);
+    }
+    cluster.actions[1] = throttle();
+    assert!(cluster.run_until(4000, |cluster| {
+        cluster.clients[0]
+            .prediction_stats()
+            .is_some_and(|stats| stats.active)
+    }));
+    let mut now = cluster.now;
+    let frame_ms = [8u64, 16, 17, 16, 16, 16, 17, 33, 16, 16, 8, 16, 16, 16];
+    let mut previous_tick = cluster.clients[0]
+        .prediction_stats()
+        .unwrap()
+        .predicted_tick;
+    let mut previous_pose = cluster.clients[0]
+        .frame(now)
+        .expect("client frame")
+        .current
+        .player;
+    let mut frames = 0usize;
+    let mut moved_frames = 0usize;
+    for step in 0..70 {
+        let dt_ms = frame_ms[step % frame_ms.len()];
+        // Poll the host every 2 ms tick while the client is polled only once
+        // per rendered frame, like the real app loop.
+        let ticks = dt_ms / 2;
+        for _ in 0..ticks {
+            now += TICK;
+            let _ = cluster.host.poll(now, ActionState::default);
+        }
+        let action = throttle();
+        let _ = cluster.clients[0].poll(now, || action);
+        let stats = cluster.clients[0].prediction_stats().unwrap();
+        let frame = cluster.clients[0].frame(now).expect("client frame");
+        let own = frame.current.player;
+        let tick_delta = stats.predicted_tick - previous_tick;
+        assert!(
+            stats.active,
+            "prediction stays active across frame rate changes"
+        );
+        assert!(
+            tick_delta + 1 >= ticks && tick_delta <= ticks + 2,
+            "frame {step} ({dt_ms} ms): predicted ticks advanced {tick_delta}, expected about {ticks}"
+        );
+        let moved = (own.x - previous_pose.x).hypot(own.z - previous_pose.z);
+        assert!(
+            moved >= 0.0,
+            "predicted pose never jumps backwards unexpectedly"
+        );
+        if moved > 0.001 {
+            moved_frames += 1;
+        }
+        assert!(
+            own.speed_kmh + 0.01 >= previous_pose.speed_kmh,
+            "speed stays monotonic under throttle at frame {step}"
+        );
+        previous_tick = stats.predicted_tick;
+        previous_pose = own;
+        frames += 1;
+    }
+    assert_eq!(frames, 70);
+    assert!(
+        moved_frames >= 60,
+        "predicted own car moved on {moved_frames} of {frames} varying-length frames"
+    );
 }

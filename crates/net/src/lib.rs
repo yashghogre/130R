@@ -30,20 +30,26 @@ pub mod host;
 pub mod in_memory;
 mod iroh_transport;
 mod lobby;
+mod prediction;
 mod transport;
 
 pub use buffer::{SNAPSHOT_BUFFER_CAPACITY, SnapshotFrame};
 pub use client::{ClientConfig, ClientEvent, ClientPhase, ClientSession};
 pub use codec::{
-    Bye, ByeReason, HELD_ACTION_BITS, Hello, InputFrame, Lobby, LobbyConfig, MAX_APP_VERSION_CHARS,
-    MAX_CONTROL_BYTES, MAX_INPUT_FRAME_BYTES, MAX_INPUT_FRAME_TICKS, MAX_NAME_CHARS,
-    MAX_SNAPSHOT_BYTES, MAX_TICKET_BYTES, Message, PROTOCOL_VERSION, Ping, Player, PlayerChoice,
-    Pong, ProtocolError, RaceOver, Reject, RejectReason, Snapshot, Start, Welcome, decode_message,
-    encode_message, hold_repeat, sanitise_display_name, validate_app_version, validate_player_name,
+    Bye, ByeReason, Checkpoint, HELD_ACTION_BITS, Hello, InputFrame, Lobby, LobbyConfig,
+    MAX_APP_VERSION_CHARS, MAX_CHECKPOINT_BYTES, MAX_CONTROL_BYTES, MAX_INPUT_FRAME_BYTES,
+    MAX_INPUT_FRAME_TICKS, MAX_NAME_CHARS, MAX_SNAPSHOT_BYTES, MAX_TICKET_BYTES, Message,
+    PROTOCOL_VERSION, Ping, Player, PlayerChoice, Pong, ProtocolError, RaceOver, Reject,
+    RejectReason, Snapshot, Start, Welcome, decode_message, encode_message, hold_repeat,
+    sanitise_display_name, validate_app_version, validate_player_name,
 };
-pub use host::{HostConfig, HostError, HostEvent, HostPhase, HostSession};
+pub use host::{HostConfig, HostError, HostEvent, HostInputDelay, HostPhase, HostSession};
 pub use in_memory::{InMemoryNetwork, InMemoryTransport, NetworkProfile};
 pub use iroh_transport::IrohTransport;
+pub use prediction::{
+    PREDICTION_INPUT_HISTORY_TICKS, PREDICTION_POSE_BLEND_TAU_S, PREDICTION_SNAP_DISTANCE_M,
+    PREDICTION_SNAP_YAW_RAD, PredictionStats,
+};
 pub use transport::{ConnId, NetTransport, TransportEvent};
 
 use std::fmt;

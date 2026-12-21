@@ -649,11 +649,215 @@ for both; the ignored probes stay skipped there.
   same `HostSession` logic verified in-memory plus the real `Connected` /
   `Control` / `Closed` delivery shown by the probes.
 - Linux and Windows builds were not run here (see above).
-- The CLI transport wiring is verified on this machine by the three probes
-  above (Direct in-process and two-process PTY, Online N0 in-process). Still
+- CLI transport wiring and own-car prediction were verified on this machine by
+  the in-process/non-socket probes and the two-process PTY race (Direct). Still
   not run through the CLI: a relayed selected path (both local CLI runs chose
   Direct; the relayed path itself is covered by the net probes), `Bye`
   delivery from the CLI over a relayed path, `130R_MP_RELAY_URL` against a
   live self-hosted `iroh-relay`, more than two real CLI processes, and
-  own-car prediction (ticket 38). Ticket 39 still owns the final docs/scope
-  pass.
+  prediction over a real network transport (prediction tests use the in-memory
+  simulated network). Ticket 39 still owns the final docs/scope pass.
+
+## Own-car prediction, reconciliation and host fairness
+
+Added in ticket 38 on top of the transport, protocol and Multiplayer screens.
+The host stays the single referee: snapshots remain the only source for other
+cars, order, gaps, positions, penalties, notices, flags, DNF, finish times and
+race timing. A client with prediction enabled draws and drives **its own car**
+from a locally predicted production `Session` so a key press changes the
+predicted car within one input block and the next rendered frame regardless of
+round-trip time.
+
+### Exact checkpoint export and restore (engine)
+
+`engine::CarStateCheckpoint`, `CarCheckpoint`, `DriverInputCheckpoint`,
+`DriveSimCheckpoint`, `SessionCheckpoint` and `HumanCarState` are plain public
+field structs. Engine `export_*` / `restore_*` methods destructure and rebuild
+their source structs exhaustively, so a new mutable engine field fails to
+compile until it is carried. `net::codec` maps every checkpoint field
+exhaustively too.
+
+- Carried: all mutable `CarState` fields including the private reverse-hold
+  timer, `Car` fields (grip scale, Compound, Weather preset, Tyre wear, Aero
+  damage, launch bog/wheelspin timers), `DriverInput` ramps, `DriveSim` config
+  and state, `Session` pit/overtake/MFD/sector/timing/grid state, the human
+  launch state and race-control penalty/detector state.
+- Rebuilt locally, never sent: immutable `TrackGeometry` (loaded from the local
+  circuit pack), fixed `CarParams` (`spec_2026()`), and seat/lobby choices.
+- Deliberately not in the checkpoint: `lap_trace` / `best_trace` (derived
+  timing history for the live delta readout; they never steer physics or rules)
+  and a Time Trial Ghost replay (`export_checkpoint` returns `None` when a
+  Ghost is attached; live races never attach one). The traces are large
+  (preallocated up to 120,000 samples × 16 bytes = 1.92 MB each; about 0.64 MB
+  per 80 s lap per trace at 500 Hz), which would break the one-datagram
+  checkpoint budget while carrying no simulation state. The predicted HUD
+  takes lap/sector/delta timing from host snapshots, and
+  `restore_checkpoint` clears the local traces.
+- Restoring recomputes the cached state hash and keeps the local track pack.
+  A headless replay test (`crates/engine/tests/prediction_checkpoint.rs`)
+  checkpoints a live human car at tick 300, restores it on a fresh session and
+  replays 200 scripted ticks of throttle, steering, braking and reset: every
+  checkpoint field, `Session::state_hash()`, `history_hash()` and every
+  `SessionSnapshot` field except the trace-derived `delta_ms` match the host
+  car exactly. `RaceSession::restore_human_state` rebuilds the car in a fresh
+  race; the ticket 34 `HumanCheckpoint` / `restore_human` seam still works.
+
+### Checkpoint transport
+
+A new `Checkpoint { seat, tick, state }` message (kind 12) travels host-to-
+client on the unreliable datagram channel alongside each 20 Hz `Snapshot` (and
+at race tick 0 with `Start`). The protocol version stays 1: old clients ignore
+the unknown datagram kind, and new clients against old hosts simply receive no
+checkpoints and stay on host snapshots.
+
+| Item | Measured value |
+| --- | --- |
+| `Checkpoint` bytes, real host state, 2-8 humans (own car only) | 558 bytes (same for 2-8 cars) |
+| `Checkpoint` sentinel values (every optional field set to maximum) | 645 bytes |
+| Codec cap (`MAX_CHECKPOINT_BYTES`) | 1024 bytes |
+| Smallest measured datagram limits | 1162 B first send, 1288 B relay, 1351 B direct |
+| Rate | 20 Hz per connected client (every 25 engine ticks, one host snapshot event); 11.2 KB/s per client; ~78 KB/s checkpoints for 8 humans |
+| Loss handling | unreliable; a lost checkpoint is replaced 50 ms later, duplicates/stale/out-of-order ticks are ignored, and a checkpoint older than the 512-tick (1.024 s) input history is skipped instead of freezing |
+
+Decoding validates cap, protocol version, seat, tick, every enum/index, finite
+floats bounded to `±1e9`, gear `-1..=8`, differential/brake-migration limits,
+substeps `1..=64`, lap/sector/penalty times and trailing bytes; malformed,
+truncated or NaN checkpoints return `ProtocolError` and never panic.
+
+### Client prediction
+
+`ClientSession::enable_prediction(track)` supplies the local circuit pack
+(`cli` calls it in `race_ui::run_live_client`); without that call a client
+keeps drawing host snapshots exactly as before. When `Start` arrives the client
+builds a local production `Session` from the track pack, `Start.start_tick`
+seed/config/Weather preset and its own seat's scheme, calibration and starting
+Compound (fixed 4 substeps, matching the host).
+
+- The client keeps its own sampled input blocks for the last 512 ticks (1.024 s)
+  and the newest host checkpoint per seat. Checkpoints before the first Racing
+  snapshot tick are not used (pre-start/lights launch rules stay host truth).
+- Each poll it restores the latest checkpoint at host engine tick `C` and
+  replays its recorded own inputs for ticks `C+1..` through the same
+  `Session::tick` path (assists, pedals, auto gearbox, pit rules, energy,
+  tyres). The predicted present is `estimated host engine tick + input lead - 1
+  tick` (the 1-tick margin keeps the next tick known for interpolation);
+  predicted per-tick snapshots are kept in a bounded 128-tick ring and the
+  rendered pose is interpolated between adjacent predicted ticks. Predicted
+  ticks advance smoothly with the client's estimated host clock at any frame
+  rate.
+- `ClientSession::frame(now)` returns an overlay of the same host snapshot pair
+  used for remote cars: `RaceSnapshot::player` and the viewer's own
+  `RaceCarSnapshot` (pose, steering, speed, gear, Compound, Tyre wear, Aero
+  mode/damage, wheelspin/lock) carry the predicted state, while every other car
+  keeps host interpolation. Lap/last/best/sector/delta timing, race clock,
+  order, positions, gaps, penalties/notices, flags, DNF, finish times and pit
+  stop counts stay host truth. Both Textmode and the 3D view read the same
+  `RaceSource::frame`; HUD, pedal bars and engine audio read
+  `frame.current.player`, and 3D own-car pose/flaps read the predicted own
+  entry (the overlay sets identical predicted values in both `prev` and
+  `current` for the own car so the shared interpolator returns the predicted
+  pose).
+- Predicted reaction measured at 100 ms RTT + 5 ms jitter + reorder/duplicate
+  + 4% loss, polling every 2 ms: throttle visibly changes the predicted own car
+  after **5 ticks (10 ms)**; the input-sampling block is 8 ms, so this is one
+  input block plus the next tick, independent of RTT. In the CLI/CPU probe the
+  first own-car change appeared within 12 ms. Run without prediction, the same
+  input is only visible after the host applies it (74 ms at 100 ms RTT).
+- `ClientSession::prediction_stats()` exposes rebases, correction counts/sizes,
+  residual offset, base/predicted tick and simulated tick count;
+  `predicted_snapshot_at(tick)` returns a recent predicted snapshot for
+  diagnostics and tests.
+
+### Reconciliation and cleanup
+
+Every accepted host checkpoint rebases the predicted session to host truth and
+re-replays the remaining unacked inputs, so contacts, walls, penalties, pit
+events and drift converge to the host instead of accumulating. The predicted
+physics state snaps to the checkpoint immediately; only the rendered own-car
+pose is corrected:
+
+- Correction <= 4.0 m and <= 0.5 rad: the difference between the previously
+  rendered predicted pose and the new predicted pose is stored as a visual
+  offset `(x, z, yaw)` and decays exponentially with a 50 ms time constant
+  (about 3-5 frames at 60 Hz), so the car blends to the corrected line instead
+  of teleporting or flickering.
+- Larger corrections (teleport, reset, large wall/contact jump): the offset is
+  dropped and the pose snaps to the new authoritative predicted pose.
+- Measured at 100 ms RTT + jitter + 4% loss: an injected gentle car-to-car
+  contact produced smoothed corrections with a **maximum 0.168 m** offset and
+  a residual below 0.001 m within the run; the predicted car kept moving and,
+  once settled, matched host truth exactly for 36 compared recent ticks. A
+  150 m host-side teleport snapped once instead of blending and the car kept
+  racing. Host penalty notices still reach the client HUD from snapshots.
+- Bounds: one pending checkpoint (newest tick only), 512-tick input history,
+  128-tick predicted snapshot ring, 4 pose fields. Leave, `Bye`, `RaceOver` and
+  host-lost clear the predicted session, input history, ring, offsets and
+  stats. While the host is silent the predicted car keeps moving on recorded
+  inputs (no freeze); after the existing 3 s host-lost timeout the client emits
+  `HostLost` and drops prediction. Quick Race/local races and host local state
+  never run any prediction code (`HostSession` has no prediction path;
+  `ClientSession::prediction_stats()` stays `None` without
+  `enable_prediction`).
+
+### Optional host input delay
+
+`HostConfig::host_input_delay: HostInputDelay` is the host fairness control;
+set it where the host session is constructed (`Auto` for RTT-matched delay, or
+a fixed `Ticks(n)`); no environment variable is read by `net`:
+
+- `HostInputDelay::Off` (the **default**): no added delay; existing live-race
+  behaviour and Quick Race/local play are unchanged.
+- `HostInputDelay::Ticks(n)`: fixed delay of `n` 500 Hz ticks (2 ms each),
+  capped at 160 ticks (320 ms).
+- `HostInputDelay::Auto`: resolved when `start_race` is called to the largest
+  input lead among connected clients, using the same formula as the client's
+  input lead: `ceil(RTT/2 in ticks) + input period + default margin (4 ticks)`,
+  capped at 160 ticks. Each client's RTT comes from the lobby's measured
+  `ping_ms`; a client without a ping yet counts as the default 100 ms assumed
+  RTT. `HostSession::recommended_host_input_delay_ticks()` exposes this value
+  before the start and `host_input_delay_ticks()` returns the resolved delay
+  during the race.
+
+The host still samples its own input on the same fixed period timer; with a
+delay it schedules the sampled full action at the first tick `sample_tick +
+delay` and held-bit repeats for the rest of the block, exactly the timing a
+client's `InputFrame` block gets. One-shot bits are still only on the first
+tick and are never repeated.
+
+Measured at simulated 100 ms RTT (`crates/net/tests/multiplayer.rs`, virtual
+clock, 2 ms ticks):
+
+| Case | Host authoritative reaction | Guest authoritative reaction | Guest predicted reaction |
+| --- | --- | --- | --- |
+| Host delay `Off` | 2 ms | 74 ms | 12 ms |
+| Host delay `Auto` (resolved 33 ticks = 66 ms) | 68 ms | 74 ms | 12 ms |
+| Host delay `Ticks(33)` | 68 ms (same as Auto within 1 tick) | 74 ms | 12 ms |
+
+With `Auto`, host and guest authoritative input latency differ by less than one
+input sampling period (8 ms); with `Off` the host has a 72 ms head start at
+100 ms RTT.
+
+### CLI integration and measured CPU
+
+`race_ui::run_live_client` enables prediction on the remote `ClientSession`
+with the already loaded local track pack before entering the shared race loop;
+Textmode and the 3D view both read the predicted own-car state through the same
+`RaceSource` frame, and leave/host-lost paths clear it. Measured client
+`RaceSource::step` + `frame` CPU per 16 ms frame (in-memory transport, one
+client, release build): **0.9 µs** without prediction (plain host snapshots)
+and **481.9 µs** with prediction over 250 measured frames (3,339 predicted
+`Session::tick` calls including checkpoint rebase replays, about 3% of the
+16 ms 60 fps budget; debug-build test 13.7 µs vs 519.3 µs). The prediction
+cost includes the predicted physics replay and snapshot recording in the
+optimized engine; the full Textmode terminal redraw and 3D GPU/terminal frame
+time were not measured headlessly because they need a terminal/GPU session.
+
+Tests added for this work: engine checkpoint replay (`prediction_checkpoint.rs`)
+and in `crates/net/tests/multiplayer.rs`: checkpoint codec round-trip/size and
+exact host-state match, malformed checkpoint rejection, reaction at 100 ms RTT
++ jitter/loss, convergence to host checkpoints when inputs settle, bounded
+smoothed contact correction plus large-correction snap, host delay Off/Auto/
+Ticks comparison, predicted final-sprint classification with prediction
+cleanup, no-prediction fallback, and host-lost cleanup; CLI tests in
+`race_source.rs` cover predicted own-car/HUD overlay, leave/host-lost cleanup
+and the measured frame CPU.

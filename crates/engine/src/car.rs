@@ -1095,6 +1095,187 @@ impl CarState {
     }
 }
 
+/// Every mutable [`CarState`] field, including the private reverse-hold timer,
+/// in a plain exported form for prediction checkpoints.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarStateCheckpoint {
+    pub x: f64,
+    pub y: f64,
+    pub yaw: f64,
+    pub u: f64,
+    pub v: f64,
+    pub yaw_rate: f64,
+    pub wheels: [f64; 4],
+    pub gear: i8,
+    pub shift_timer: f64,
+    pub reverse_hold: f64,
+    pub battery_j: f64,
+    pub battery_extra_j: f64,
+    pub aero_mode: AeroMode,
+    pub brake_bias: f64,
+    pub brake_migration: u8,
+    pub diff_entry: u8,
+    pub diff_mid: u8,
+    pub diff_exit: u8,
+    pub diff_phase: DiffPhase,
+    pub engine_map: EngineMap,
+    pub overtake_active: bool,
+    pub fuel_used_kg: f64,
+    pub deploy_power_w: f64,
+    pub harvest_power_w: f64,
+    pub ax_filt: f64,
+    pub ay_filt: f64,
+    pub slip_ratio: [f64; 4],
+    pub slip_angle: [f64; 4],
+    pub wheel_load: [f64; 4],
+    pub tyre_fx: [f64; 4],
+    pub tyre_fy: [f64; 4],
+    pub locked: [bool; 4],
+    pub engine_rpm: f64,
+    pub drive_power_w: f64,
+    pub help_throttle: f64,
+    pub help_brake: f64,
+}
+
+impl CarState {
+    /// Exports every mutable field; exhaustive so a new field fails to compile.
+    pub(crate) fn export_checkpoint(&self) -> CarStateCheckpoint {
+        let CarState {
+            x,
+            y,
+            yaw,
+            u,
+            v,
+            yaw_rate,
+            wheels,
+            gear,
+            shift_timer,
+            reverse_hold,
+            battery_j,
+            battery_extra_j,
+            aero_mode,
+            brake_bias,
+            brake_migration,
+            diff_entry,
+            diff_mid,
+            diff_exit,
+            diff_phase,
+            engine_map,
+            overtake_active,
+            fuel_used_kg,
+            deploy_power_w,
+            harvest_power_w,
+            ax_filt,
+            ay_filt,
+            slip_ratio,
+            slip_angle,
+            wheel_load,
+            tyre_fx,
+            tyre_fy,
+            locked,
+            engine_rpm,
+            drive_power_w,
+            help_throttle,
+            help_brake,
+        } = self;
+        CarStateCheckpoint {
+            x: *x,
+            y: *y,
+            yaw: *yaw,
+            u: *u,
+            v: *v,
+            yaw_rate: *yaw_rate,
+            wheels: *wheels,
+            gear: *gear,
+            shift_timer: *shift_timer,
+            reverse_hold: *reverse_hold,
+            battery_j: *battery_j,
+            battery_extra_j: *battery_extra_j,
+            aero_mode: *aero_mode,
+            brake_bias: *brake_bias,
+            brake_migration: *brake_migration,
+            diff_entry: *diff_entry,
+            diff_mid: *diff_mid,
+            diff_exit: *diff_exit,
+            diff_phase: *diff_phase,
+            engine_map: *engine_map,
+            overtake_active: *overtake_active,
+            fuel_used_kg: *fuel_used_kg,
+            deploy_power_w: *deploy_power_w,
+            harvest_power_w: *harvest_power_w,
+            ax_filt: *ax_filt,
+            ay_filt: *ay_filt,
+            slip_ratio: *slip_ratio,
+            slip_angle: *slip_angle,
+            wheel_load: *wheel_load,
+            tyre_fx: *tyre_fx,
+            tyre_fy: *tyre_fy,
+            locked: *locked,
+            engine_rpm: *engine_rpm,
+            drive_power_w: *drive_power_w,
+            help_throttle: *help_throttle,
+            help_brake: *help_brake,
+        }
+    }
+
+    /// Replaces every mutable field from a checkpoint; exhaustive so a new
+    /// field fails to compile.
+    pub(crate) fn apply_checkpoint(&mut self, checkpoint: &CarStateCheckpoint) {
+        *self = Self {
+            x: checkpoint.x,
+            y: checkpoint.y,
+            yaw: checkpoint.yaw,
+            u: checkpoint.u,
+            v: checkpoint.v,
+            yaw_rate: checkpoint.yaw_rate,
+            wheels: checkpoint.wheels,
+            gear: checkpoint.gear,
+            shift_timer: checkpoint.shift_timer,
+            reverse_hold: checkpoint.reverse_hold,
+            battery_j: checkpoint.battery_j,
+            battery_extra_j: checkpoint.battery_extra_j,
+            aero_mode: checkpoint.aero_mode,
+            brake_bias: checkpoint.brake_bias,
+            brake_migration: checkpoint.brake_migration,
+            diff_entry: checkpoint.diff_entry,
+            diff_mid: checkpoint.diff_mid,
+            diff_exit: checkpoint.diff_exit,
+            diff_phase: checkpoint.diff_phase,
+            engine_map: checkpoint.engine_map,
+            overtake_active: checkpoint.overtake_active,
+            fuel_used_kg: checkpoint.fuel_used_kg,
+            deploy_power_w: checkpoint.deploy_power_w,
+            harvest_power_w: checkpoint.harvest_power_w,
+            ax_filt: checkpoint.ax_filt,
+            ay_filt: checkpoint.ay_filt,
+            slip_ratio: checkpoint.slip_ratio,
+            slip_angle: checkpoint.slip_angle,
+            wheel_load: checkpoint.wheel_load,
+            tyre_fx: checkpoint.tyre_fx,
+            tyre_fy: checkpoint.tyre_fy,
+            locked: checkpoint.locked,
+            engine_rpm: checkpoint.engine_rpm,
+            drive_power_w: checkpoint.drive_power_w,
+            help_throttle: checkpoint.help_throttle,
+            help_brake: checkpoint.help_brake,
+        };
+    }
+}
+
+/// Mutable [`Car`] fields exported for a prediction checkpoint (the fixed car
+/// parameters and track geometry are rebuilt locally, never sent).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarCheckpoint {
+    pub state: CarStateCheckpoint,
+    pub grip_scale: f64,
+    pub compound: Compound,
+    pub weather: WeatherPreset,
+    pub tyre_wear: f64,
+    pub aero_damage: AeroDamage,
+    pub launch_bog_s: f64,
+    pub launch_wheelspin_s: f64,
+}
+
 /// A car: fixed parameters plus mutable state.
 #[derive(Debug, Clone)]
 pub struct Car {
@@ -1130,6 +1311,57 @@ impl Car {
             launch_bog_s: 0.0,
             launch_wheelspin_s: 0.0,
         }
+    }
+
+    /// Exports every mutable field of the car; exhaustive so a new field fails
+    /// to compile. `params` and `state.reverse_hold` are covered by the
+    /// exhaustive `Car` and `CarState` destructures.
+    pub(crate) fn export_checkpoint(&self) -> CarCheckpoint {
+        let Car {
+            params: _,
+            state,
+            grip_scale,
+            compound,
+            weather,
+            tyre_wear,
+            aero_damage,
+            launch_bog_s,
+            launch_wheelspin_s,
+        } = self;
+        CarCheckpoint {
+            state: state.export_checkpoint(),
+            grip_scale: *grip_scale,
+            compound: *compound,
+            weather: *weather,
+            tyre_wear: *tyre_wear,
+            aero_damage: *aero_damage,
+            launch_bog_s: *launch_bog_s,
+            launch_wheelspin_s: *launch_wheelspin_s,
+        }
+    }
+
+    /// Replaces every mutable field from a checkpoint, keeping the fixed car
+    /// parameters. Exhaustive so a new field fails to compile.
+    pub(crate) fn apply_checkpoint(&mut self, checkpoint: &CarCheckpoint) {
+        let Car {
+            params: _,
+            state,
+            grip_scale,
+            compound,
+            weather,
+            tyre_wear,
+            aero_damage,
+            launch_bog_s,
+            launch_wheelspin_s,
+        } = self;
+        state.apply_checkpoint(&checkpoint.state);
+        *grip_scale = checkpoint.grip_scale;
+        *compound = checkpoint.compound;
+        *weather = checkpoint.weather;
+        *tyre_wear = checkpoint.tyre_wear;
+        *aero_damage = checkpoint.aero_damage;
+        *launch_bog_s = checkpoint.launch_bog_s;
+        *launch_wheelspin_s = checkpoint.launch_wheelspin_s;
     }
 
     /// Feeds every mutable field of this car into the shared FNV hasher for
