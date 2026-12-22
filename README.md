@@ -14,7 +14,7 @@ More screenshots: [the full 54-image 3D view gallery](docs/screenshots/3d-view/)
 
 ## Install
 
-130R v0.1.0 ships an official prebuilt binary for **macOS on Apple Silicon** only. Linux and Windows are not officially supported in v1, and CI tests the game on macOS only.
+130R v0.1.1 ships an official prebuilt binary for **macOS on Apple Silicon** only. Linux and Windows are not officially supported in v1, and CI tests the game on macOS only.
 
 ### Install with npm
 
@@ -31,7 +31,7 @@ npm install -g 130r
 130r
 ```
 
-The npm package is named `130r`. It carries the same macOS Apple Silicon binary as the release archive, with the circuit data embedded, so it needs no separate download. You do not need an npm account to run it. In v0.1.0 the npm package supports macOS on Apple Silicon only; npm refuses it on other systems with `EBADPLATFORM`. Use Ghostty 1.4+ or kitty for the 3D view.
+The npm package is named `130r`. It carries the same macOS Apple Silicon binary as the release archive, with the circuit data embedded, so it needs no separate download. You do not need an npm account to run it. In v0.1.1 the npm package supports macOS on Apple Silicon only; npm refuses it on other systems with `EBADPLATFORM`. Use Ghostty 1.4+ or kitty for the 3D view.
 
 ### One-line installer (macOS, Apple Silicon)
 
@@ -53,7 +53,7 @@ Overrides for the installer:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `130R_VERSION` | latest GitHub Release | Install a specific release, for example `0.1.0` or `v0.1.0`. |
+| `130R_VERSION` | latest GitHub Release | Install a specific release, for example `0.1.1` or `v0.1.1`. |
 | `130R_REPO` | `yashghogre/130R` | GitHub repository (`owner/name`) to download from. Forks can set this. |
 | `130R_BIN_DIR` | `$HOME/.local/bin` | Directory where `130r` is installed. |
 | `130R_RELEASE_BASE_URL` | GitHub Releases URL | Directory holding the release assets; used for mirrors or local tests. |
@@ -61,10 +61,10 @@ Overrides for the installer:
 Example with a pinned version (prefix overrides with `env`, because the variable names start with a digit and a shell cannot parse `130R_VERSION=… sh` on its own):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/yashghogre/130R/main/install.sh | env 130R_VERSION=0.1.0 sh
+curl -fsSL https://raw.githubusercontent.com/yashghogre/130R/main/install.sh | env 130R_VERSION=0.1.1 sh
 ```
 
-The same works for the other overrides, for example `env 130R_BIN_DIR="$HOME/bin" sh`. If you downloaded `install.sh` to a file, run `env 130R_VERSION=0.1.0 sh install.sh`.
+The same works for the other overrides, for example `env 130R_BIN_DIR="$HOME/bin" sh`. If you downloaded `install.sh` to a file, run `env 130R_VERSION=0.1.1 sh install.sh`.
 
 ### Install with Cargo
 
@@ -90,7 +90,7 @@ The binary is `target/release/130r`. `cargo build --workspace --release` also bu
 ### Check the install
 
 ```sh
-130r --version   # prints: 130r 0.1.0
+130r --version   # prints: 130r 0.1.1
 130r doctor      # reports what your terminal supports and how to get the 3D view
 ```
 
@@ -101,7 +101,7 @@ With `npx`, run `npx 130r --version` and `npx 130r doctor`.
 | Item | What you need |
 | --- | --- |
 | System | macOS on Apple Silicon (M-series) for the prebuilt binary; a Metal-capable GPU for the 3D view. Checked on macOS 27.2.1 on an Apple M5. |
-| npm install | Node.js and npm (for `npx 130r` or `npm install -g 130r`). The npm package carries the macOS Apple Silicon binary only in v0.1.0; other systems get `EBADPLATFORM`. |
+| npm install | Node.js and npm (for `npx 130r` or `npm install -g 130r`). The npm package carries the macOS Apple Silicon binary only in v0.1.1; other systems get `EBADPLATFORM`. |
 | 3D view | Ghostty 1.4.0 or newer, or kitty, on the same machine. At least 60×16 cells; 130×42 cells shows the image and HUD comfortably. |
 | Held keys | Ghostty 1.4+ or kitty report key releases, so several keys can be held at once (for example throttle while steering). Other terminals fall back to auto-repeat with a 250 ms timeout. |
 | Textmode | Any truecolour (24-bit) terminal. Terminals without truecolour, such as Terminal.app, get the readable 256-colour Textmode. 80×24 or larger is recommended; the two-column Paddock layout starts at 108×22. |
