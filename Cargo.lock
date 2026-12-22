@@ -147,7 +147,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audio"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "autocfg"
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "audio",
  "base64 0.22.1",
@@ -827,7 +827,7 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2211,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "engine",
  "iroh",
@@ -4002,7 +4002,7 @@ dependencies = [
 
 [[package]]
 name = "track-author"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "engine",
  "serde",
@@ -4011,7 +4011,7 @@ dependencies = [
 
 [[package]]
 name = "track-import"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "try-lock"
