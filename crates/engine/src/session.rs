@@ -927,14 +927,15 @@ impl Session {
     /// Stopped → Released after `PIT_STOP_TIME_S` (fitting the chosen Compound
     /// and repairing Aero damage). Released → OnTrack when it rejoins the track.
     fn update_pit_state(&mut self) {
-        let x = self.sim.car.state.x;
-        let z = self.sim.car.state.y;
         let on_track = self
             .sim
             .track
             .is_on_track(self.sim.track_point.s, self.sim.track_point.d);
-        let in_lane = self.sim.track.in_pit_corridor(x, z)
-            && (!on_track || self.sim.track.in_pit_entry(x, z));
+        let in_lane = self
+            .sim
+            .track
+            .in_pit_corridor(self.sim.car.state.x, self.sim.car.state.y)
+            && !on_track;
         let in_box = in_lane && self.in_pit_box();
         let stopped = self.sim.car.speed_kmh() <= PIT_STOP_MAX_SPEED_KMH;
         match self.pit_phase {

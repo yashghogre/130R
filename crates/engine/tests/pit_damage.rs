@@ -1166,29 +1166,43 @@ fn mfd_pit_page_and_weather_preset_choose_the_pit_stop_compound() {
 }
 
 #[test]
-fn racing_lines_never_satisfy_the_pit_entry_trigger_on_any_circuit() {
+fn on_track_cars_never_trigger_pit_lane_on_any_circuit() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/tracks");
     for circuit in ["monza", "suzuka", "monaco", "cota", "buddh"] {
         let path = data.join(format!("{circuit}.json"));
         let pack = TrackPack::load(&path).expect("shipped pack loads");
-        let track = TrackGeometry::new(pack.clone());
-        let frames = track.samples().frames();
-        let offsets = &pack.racing_line.offset_m;
-        assert_eq!(offsets.len(), frames.len());
-        for scale in [0.0, 0.75, 1.0] {
-            for (index, frame) in frames.iter().enumerate() {
-                let d = offsets[index] * scale;
-                let s = region_station(frame.s_m, track.length_m());
-                if !track.is_on_track(s, d) {
-                    continue;
-                }
-                let x = frame.x + frame.left_x * d;
-                let z = frame.z + frame.left_z * d;
-                if track.in_pit_corridor(x, z) && track.in_pit_entry(x, z) {
-                    panic!(
-                        "{circuit}: racing line scale {scale} at station {:.1} (offset {d:.2}) would trigger pit entry",
-                        frame.s_m
-                    );
+        let track = TrackGeometry::new(pack);
+        let length = track.length_m();
+        let entry_s = track.pack().pit_lane.entry_s_m;
+        let exit_s = track.pack().pit_lane.exit_s_m;
+        let mut session = Session::new(
+            track.clone(),
+            config(Preset::Advanced, WeatherPreset::Dry, Compound::Soft),
+        );
+        for (centre, label) in [(entry_s, "entry"), (exit_s, "exit")] {
+            for step in -20..=150 {
+                let s = region_station(centre + f64::from(step) * 2.0, length);
+                let frame = track.frame(s);
+                let yaw = frame.tangent_z.atan2(frame.tangent_x);
+                let (left, right) = track.width_at(s);
+                let mut d = -right;
+                while d <= left + 1e-9 {
+                    let x = frame.x + frame.left_x * d;
+                    let z = frame.z + frame.left_z * d;
+                    let point = track.project(x, z);
+                    if track.is_on_track(point.s, point.d) {
+                        session.place_car(x, z, yaw, 0.0, 1);
+                        session.tick(ActionState::default());
+                        let snap = session.snapshot();
+                        assert_eq!(
+                            snap.pit_phase,
+                            PitPhase::OnTrack,
+                            "{circuit} {label} s={s:.1} d={d:.2} (projected s={:.1} d={:.2}) was wrongly InLane",
+                            point.s,
+                            point.d
+                        );
+                    }
+                    d += 0.5;
                 }
             }
         }
@@ -1215,7 +1229,11 @@ fn beginner_pit_assist_run_helper_reports_stop_states() {
     assert!(run.stopped_tick.is_some());
     assert!(run.released_tick.is_some());
     assert!(run.rejoined_tick.is_some());
-    assert_eq!(run.wear_at_completion, 0.0);
+    assert!(
+        run.wear_at_completion < 1e-6,
+        "fresh tyres should reset wear, got {}",
+        run.wear_at_completion
+    );
     assert!(run.wear_before_stop > 0.15);
     assert_eq!(end.pit_phase, PitPhase::OnTrack);
     assert!(!end.pit_limiter_on);

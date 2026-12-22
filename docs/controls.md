@@ -626,7 +626,7 @@ In **Grand Prix Qualifying** the same five HUD rows show:
   and `crates/engine/tests/pit_damage.rs` (11 tests covering Pit Assist and the
   manual pit stop, the manual limiter toggle, the 20–25 s pit loss, wall and car
   impacts, Aero damage loads and repair, the MFD Pit page, log replay through a
-  stop, and the pit entry trigger on every circuit; see
+  stop, the on-track pit-lane safety sweep on every circuit; see
   [pit-damage.md](pit-damage.md)). Quick Race, launch, jump start and AI
   behaviour are covered by 18 tests in `crates/engine/tests/race.rs` (including
   the ten-team/20-driver roster, 20-car team selection, the full 20-car Pro

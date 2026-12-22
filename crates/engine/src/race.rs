@@ -103,8 +103,6 @@ pub const AI_PIT_BOX_SLOTS: [u8; AI_CAR_COUNT] = [
 ];
 /// How far before the pit entry an AI starts steering for the pit lane, m.
 pub const AI_PIT_APPROACH_M: f64 = 140.0;
-/// Deceleration an AI plans to reach the pit speed limit by the entry, m/s^2.
-pub const AI_PIT_APPROACH_DECEL_MS2: f64 = 9.0;
 /// Deceleration an AI plans to stop in its pit box, m/s^2.
 pub const AI_PIT_BOX_DECEL_MS2: f64 = 8.0;
 /// Brake pedal an AI holds while stationary in its box: below the 0.5 reverse
@@ -2553,11 +2551,13 @@ impl AiCar {
                 self.pit_box_slot = slot;
             }
         }
-        // Abort an approach that missed the entry: try again next lap.
+        // Abort an approach that missed the entry: try again next lap. Keep
+        // going while still in the lane corridor, because the lane path
+        // overlaps the track ribbon near the entry before it leaves the track.
         if self.pit_stage == AiPitStage::Approaching {
             let entry_s = track.pack().pit_lane.entry_s_m;
             let delta = wrap_delta(entry_s - self.track_point.s, length);
-            if delta < -5.0 {
+            if delta < -5.0 && !track.in_pit_corridor(self.car.state.x, self.car.state.y) {
                 self.pit_stage = AiPitStage::OnTrack;
                 self.pit_box_slot = 0;
                 self.pit_requested = false;
@@ -2634,29 +2634,22 @@ impl AiCar {
         let limit_ms = track.pit_lane_speed_limit_kmh() / 3.6;
         let lane = track.project_pit_lane(self.car.state.x, self.car.state.y);
         let lane_len = track.pit_lane_samples().length_m();
-        let length = track.length_m();
         let on_ribbon = track.is_on_track(self.track_point.s, self.track_point.d);
         let in_corridor = track.in_pit_corridor(self.car.state.x, self.car.state.y);
-        let x = self.car.state.x;
-        let z = self.car.state.y;
-        let entry_s = track.pack().pit_lane.entry_s_m;
-        let delta = wrap_delta(entry_s - self.track_point.s, length);
 
         match self.pit_stage {
             AiPitStage::OnTrack => (CarControls::default(), assists),
             AiPitStage::Approaching => {
-                if in_corridor && (!on_ribbon || track.in_pit_entry(x, z)) {
+                if in_corridor && !on_ribbon {
                     self.pit_stage = AiPitStage::InLane;
                     self.pit_stop_ticks = 0;
                 }
-                let lane_s = (delta + 16.0).clamp(0.0, lane_len);
+                let lookahead =
+                    (AI_LOOKAHEAD_S * speed).clamp(AI_LOOKAHEAD_MIN_M, AI_LOOKAHEAD_MAX_M);
+                let lane_s = (lane.lane_s_m + lookahead).min(lane_len);
                 let frame = track.pit_lane_frame(lane_s);
                 let steer = steer_to_point(&self.car, frame.x, frame.z);
-                let target_ms = if delta < 0.0 {
-                    (limit_ms * limit_ms + 2.0 * AI_PIT_APPROACH_DECEL_MS2 * (-delta)).sqrt()
-                } else {
-                    limit_ms
-                };
+                let target_ms = limit_ms;
                 let (throttle, brake) = ai_pedals(speed, target_ms);
                 self.car.state.aero_mode =
                     aero_mode_for(track, self.track_point.s, throttle, brake);

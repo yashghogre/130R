@@ -28,19 +28,18 @@ and is defined beside its constant in `crates/engine/src/car.rs`,
   Beginner's off-track recovery.
 - **Entry and exit overlap:** the path starts and ends *on* the track ribbon
   (validated pack rule), so near entry/exit the lane and track share tarmac.
-  A car is "on the pit lane" when it is off the track ribbon and inside the
-  corridor, or when it is still on the ribbon but steering onto the entry path:
-  inside the entry zone (`PIT_ENTRY_ZONE_M = 100` m of lane station) at or past
-  the circuit's separation station (`PIT_ENTRY_CLEAR_M = 4.0` m lateral
-  clearance from the pack racing line) and within
-  `PIT_ENTRY_TOLERANCE_M = 1.5` m of the lane path. That commitment rule keeps
-  cars following the racing line from triggering a pit visit where a racing
-  line passes close to the lane path (for example Buddh). The separation lane
-  station is precomputed per circuit: Monza 0.0 m, Suzuka 78.0 m, Monaco 0.0 m,
-  COTA 20.1 m, Buddh 39.7 m (of lane lengths 588.7, 832.0, 318.0, 400.6 and
-  554.2 m). The headless test `racing_lines_never_satisfy_the_pit_entry_trigger_on_any_circuit`
-  checks the centreline, the 0.75-scaled racing line and the full racing line
-  of all five shipped packs.
+  A car is "on the pit lane" only when it is **off the track ribbon** and
+  within `PIT_LANE_HALF_WIDTH_M = 4.0` m of the lane path. The track ribbon
+  always wins: while the car remains inside the track width it is never treated
+  as in the pit lane, even where the lane path overlaps the racing surface near
+  entry. Once the car crosses the track edge on the pit side into the lane
+  corridor, the lane keeps full grip and Beginner Pit Assist or the AI takes
+  over. `Session::update_pit_state` and the AI pit approach use this same rule.
+  The regression test
+  `on_track_cars_never_trigger_pit_lane_on_any_circuit` sweeps every on-track
+  lateral offset across the entry and exit zones of all five shipped packs;
+  the scripted pit-entry tests verify that leaving the track into the lane
+  still triggers the stop.
 - **Pit boxes:** every pack carries 20 boxes on the lane centre, 7.5–11.5 m
   apart. The player's default box is slot 10 (`DEFAULT_PIT_BOX_SLOT`, mid pit
   lane) so there is braking room from racing speed; `Session::set_pit_box`
@@ -310,7 +309,7 @@ laps and last lap time.
   `mfd_pit_page_and_weather_preset_choose_the_pit_stop_compound`,
   `pit_stop_run_replays_deterministically_from_the_canonical_action_log`,
   `beginner_pit_assist_run_helper_reports_stop_states`,
-  `racing_lines_never_satisfy_the_pit_entry_trigger_on_any_circuit`, plus the
+  `on_track_cars_never_trigger_pit_lane_on_any_circuit`, plus the
   existing `crates/engine/tests/controls.rs` MFD page test updated for the Pit
   page.
 - Terminal boundary (`crates/cli/tests/terminal.rs`):
