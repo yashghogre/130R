@@ -447,8 +447,14 @@ fn harbour_local(frame: &Mat4, x: f32, z: f32) -> (f32, f32) {
     )
 }
 
-/// Basin half length along the quay, in metres.
-const HARBOUR_HALF_LENGTH_M: f32 = 60.0;
+/// Basin half length along the quay, in metres. Monaco's start straight
+/// curves, so a 60 m half-length made the straight quay walls cut across the
+/// road at both ends; 24 m keeps every wall clear of the tarmac.
+const HARBOUR_HALF_LENGTH_M: f32 = 24.0;
+/// Quay wall thickness, metres.
+const HARBOUR_WALL_THICKNESS_M: f32 = 1.2;
+/// How far each quay cap overhangs its wall, metres.
+const HARBOUR_CAP_OVERHANG_M: f32 = 0.3;
 /// Near edge of the basin relative to the anchor (toward the track), metres.
 const HARBOUR_NEAR_Z_M: f32 = -17.0;
 /// Far edge of the basin relative to the anchor (away from the track), metres.
@@ -500,7 +506,7 @@ fn push_harbours(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
         let wall_bottom = HARBOUR_BED_Y;
         let wall_height = wall_top - wall_bottom;
         let wall_centre_y = 0.5 * (wall_top + wall_bottom);
-        let thickness = 1.2f32;
+        let thickness = HARBOUR_WALL_THICKNESS_M;
         let length = HARBOUR_HALF_LENGTH_M * 2.0 + thickness;
         for z in [HARBOUR_NEAR_Z_M, HARBOUR_FAR_Z_M] {
             let model = basis
@@ -510,9 +516,9 @@ fn push_harbours(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
             let cap = basis
                 .mul(&Mat4::translation(Vec3::new(0.0, wall_top + 0.06, z)))
                 .mul(&Mat4::scaling(Vec3::new(
-                    length + 0.3,
+                    length + HARBOUR_CAP_OVERHANG_M,
                     0.12,
-                    thickness + 0.3,
+                    thickness + HARBOUR_CAP_OVERHANG_M,
                 )));
             mesh.push_box_transformed(&cap, stone_dark, S);
         }
@@ -532,9 +538,9 @@ fn push_harbours(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
         // with coloured stripes, two-deck superstructures and tall masts so
         // they read above the quay wall from the cockpit and chase cameras.
         let yachts = [
-            (-46.0f32, -4.5f32, 20.0f32, 14.0f32, 0.72f32),
-            (-22.0f32, 3.0f32, 16.0f32, 12.0f32, 0.16f32),
-            (2.0f32, -6.0f32, 22.0f32, 16.0f32, 0.10f32),
+            (-10.0f32, -11.0f32, 20.0f32, 14.0f32, 0.72f32),
+            (9.0f32, 4.0f32, 16.0f32, 12.0f32, 0.16f32),
+            (0.0f32, -3.5f32, 22.0f32, 16.0f32, 0.10f32),
         ];
         let hull = rgb(0.96, 0.96, 0.94);
         let teak = rgb(0.60, 0.43, 0.25);
@@ -2356,12 +2362,14 @@ fn terrain_clearance_m(track: &TrackGeometry, harbours: &[Mat4]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        BARRIER_MAX_STEP_M, HARBOUR_WATER_Y, LANDMARK_DEPTH_M, LANDMARK_PLAZA_DEPTH_M,
-        LANDMARK_PLAZA_WIDTH_M, LANDMARK_PLAZA_Z_M, LANDMARK_PORTICO_DEPTH_M, LANDMARK_PORTICO_Z_M,
-        LANDMARK_WIDTH_M, LANDMARK_Z_CENTRE_M, ROAD_SURFACE_LIFT_M, TREE_BASE_SINK_M, anchor_frame,
-        bank_rise, barrier_plan_point, barrier_stations, build_scenery, car_ground_pose,
-        elevation_at, harbour_frames, hash01, inside_harbour, station_list, subtract_span_openings,
-        terrain_clearance_m, terrain_height, tree_clearance_m, tree_placements,
+        BARRIER_MAX_STEP_M, HARBOUR_CAP_OVERHANG_M, HARBOUR_FAR_Z_M, HARBOUR_HALF_LENGTH_M,
+        HARBOUR_NEAR_Z_M, HARBOUR_WALL_THICKNESS_M, HARBOUR_WATER_Y, LANDMARK_DEPTH_M,
+        LANDMARK_PLAZA_DEPTH_M, LANDMARK_PLAZA_WIDTH_M, LANDMARK_PLAZA_Z_M,
+        LANDMARK_PORTICO_DEPTH_M, LANDMARK_PORTICO_Z_M, LANDMARK_WIDTH_M, LANDMARK_Z_CENTRE_M,
+        ROAD_SURFACE_LIFT_M, TREE_BASE_SINK_M, anchor_frame, bank_rise, barrier_plan_point,
+        barrier_stations, build_scenery, car_ground_pose, elevation_at, harbour_frames, hash01,
+        inside_harbour, station_list, subtract_span_openings, terrain_clearance_m, terrain_height,
+        tree_clearance_m, tree_placements,
     };
     use crate::render::car::{CarVisual, WHEEL_POSITIONS, team_palette};
     use crate::render::math::Vec3;
@@ -3145,5 +3153,83 @@ mod tests {
             }
         }
         assert_eq!(landmarks, 1, "expected the Monaco Casino Square landmark");
+    }
+
+    #[test]
+    fn harbour_quay_walls_stay_clear_of_the_track() {
+        let thickness = HARBOUR_WALL_THICKNESS_M;
+        let overhang = HARBOUR_CAP_OVERHANG_M;
+        let wall_length = HARBOUR_HALF_LENGTH_M * 2.0 + thickness;
+        let cap_half_x = 0.5 * (wall_length + overhang);
+        let cap_half_z = 0.5 * (thickness + overhang);
+        let depth = HARBOUR_FAR_Z_M - HARBOUR_NEAR_Z_M;
+        let mid_z = 0.5 * (HARBOUR_NEAR_Z_M + HARBOUR_FAR_Z_M);
+        let side_half_z = 0.5 * (depth + thickness);
+        let side_half_x = 0.5 * thickness;
+        let footprints: [(&str, [f32; 4]); 4] = [
+            (
+                "near quay",
+                [
+                    -cap_half_x,
+                    cap_half_x,
+                    HARBOUR_NEAR_Z_M - cap_half_z,
+                    HARBOUR_NEAR_Z_M + cap_half_z,
+                ],
+            ),
+            (
+                "far quay",
+                [
+                    -cap_half_x,
+                    cap_half_x,
+                    HARBOUR_FAR_Z_M - cap_half_z,
+                    HARBOUR_FAR_Z_M + cap_half_z,
+                ],
+            ),
+            (
+                "west end wall",
+                [
+                    -HARBOUR_HALF_LENGTH_M - side_half_x,
+                    -HARBOUR_HALF_LENGTH_M + side_half_x,
+                    mid_z - side_half_z,
+                    mid_z + side_half_z,
+                ],
+            ),
+            (
+                "east end wall",
+                [
+                    HARBOUR_HALF_LENGTH_M - side_half_x,
+                    HARBOUR_HALF_LENGTH_M + side_half_x,
+                    mid_z - side_half_z,
+                    mid_z + side_half_z,
+                ],
+            ),
+        ];
+        let mut harbours = 0usize;
+        for circuit in ["monza", "suzuka", "buddh", "cota", "monaco"] {
+            let track = shipped(circuit);
+            for anchor in &track.pack().scenery_anchors {
+                if anchor.kind != SceneryKind::Harbour {
+                    continue;
+                }
+                harbours += 1;
+                let frame = anchor_frame(&track, anchor.s_m, anchor.lateral_m);
+                for (part, [x0, x1, z0, z1]) in footprints {
+                    let local = [(x0, z0), (x1, z0), (x1, z1), (x0, z1)];
+                    let mut corners = [[0.0_f64; 2]; 4];
+                    for (corner, (x, z)) in corners.iter_mut().zip(local) {
+                        let world = frame.transform_point(Vec3::new(x, 0.0, z));
+                        corner[0] = f64::from(world.x);
+                        corner[1] = f64::from(world.z);
+                    }
+                    let clearance = tarmac_clearance_m(&track, &corners);
+                    assert!(
+                        clearance >= 2.0,
+                        "{circuit} harbour `{}` {part} clears the tarmac by only {clearance:.2} m",
+                        anchor.label
+                    );
+                }
+            }
+        }
+        assert_eq!(harbours, 1, "expected the Monaco harbour basin");
     }
 }

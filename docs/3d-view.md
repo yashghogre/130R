@@ -286,6 +286,14 @@ exactly like Quick Race.
   `landmark_footprints_stay_clear_of_the_track` checks both the plaza and the
   building footprint (roof, cornice and portico included) against the road
   ribbon for every shipped landmark.
+- **Harbour quay clearance**: Monaco's harbour basin used to be 120 m long in
+  the straight anchor frame, so its near quay wall and end walls cut across
+  the curved start straight near s = 62–77 m and 167–188 m. The basin is now
+  48 m long (`HARBOUR_HALF_LENGTH_M` = 24 m) with the three yachts placed
+  inside it, which keeps the near and far quay caps and both end walls at
+  least 2.35 m from the tarmac edge. The scenery test
+  `harbour_quay_walls_stay_clear_of_the_track` checks the four wall
+  footprints on every shipped harbour.
 - **Walls follow the true barrier curve**: `push_barriers` starts from the
   3 m base station step and recursively subdivides a span whenever the chord
   between stations cuts more than the 1.2 cm target inside the true barrier
