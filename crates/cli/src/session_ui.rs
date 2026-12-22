@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use engine::car::{AeroDamage, BRAKE_MIGRATION_MAX, Compound, DIFF_MAX_LEVEL, WeatherPreset};
-use engine::input::{Action, ActionState, Bindings, Key, Preset, SteeringCalibration};
+use engine::input::{Action, ActionState, Bindings, Key, Preset};
 use engine::log::{InputLog, TrackId};
 use engine::mfd::MfdPage;
 use engine::profile::{Camera, DrivingKeys, Profile, Settings};
@@ -305,7 +305,7 @@ pub fn run(
     let track = load_track(track_id)?;
     let config = SessionConfig {
         preset,
-        calibration: SteeringCalibration::X,
+        calibration: settings.steering_response.calibration(),
         substeps: DEFAULT_SUBSTEPS,
         seed: SEED,
         weather,

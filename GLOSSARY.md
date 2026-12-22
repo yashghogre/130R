@@ -56,6 +56,10 @@ _Avoid_: Account, user, login
 
 ## Car and tyres
 
+**Steering response**:
+The solo steering setting: Normal uses calibration X and Calm uses the slower, lower-lock calibration Y. New profiles default to Calm; multiplayer lobbies still call them X and Y.
+_Avoid_: Steering sensitivity, steering mode
+
 **Spec car**:
 A car with the same performance as every other car. Teams differ only in name and colour.
 _Avoid_: Team car, constructor car, upgraded car

@@ -10,11 +10,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use engine::input::{Action, BindingConflict, Bindings, Key, Layout, Preset};
+use engine::input::{Action, BindingConflict, Bindings, Key, Layout, Preset, SteeringCalibration};
 use engine::profile::{
     Camera, DEFAULT_VOLUME, DisplayOverride, DrivingKeys, PROFILE_FILE_NAME,
-    PROFILE_SCHEMA_VERSION, Profile, ProfileError, ResolutionTier, Settings, profile_path,
-    validate_name,
+    PROFILE_SCHEMA_VERSION, Profile, ProfileError, ResolutionTier, Settings, SteeringResponse,
+    profile_path, validate_name,
 };
 
 struct TempDir(PathBuf);
@@ -231,6 +231,58 @@ fn an_older_profile_without_driving_keys_loads_with_wasd() {
     assert_eq!(loaded.settings.camera, Camera::Tcam);
     assert_eq!(loaded.settings.volume, 70);
     assert_eq!(loaded.settings.driving_keys, DrivingKeys::Wasd);
+}
+
+#[test]
+fn steering_response_defaults_to_calm_and_round_trips_at_schema_three() {
+    let temp = TempDir::new("steering-response");
+    let dir = temp.path();
+    assert_eq!(
+        SteeringResponse::ALL.map(SteeringResponse::label),
+        ["Normal", "Calm"]
+    );
+    assert_eq!(SteeringResponse::default(), SteeringResponse::Calm);
+    assert_eq!(SteeringResponse::Calm.next(), SteeringResponse::Normal);
+    assert_eq!(SteeringResponse::Normal.next(), SteeringResponse::Calm);
+    assert_eq!(
+        SteeringResponse::Normal.calibration(),
+        SteeringCalibration::X
+    );
+    assert_eq!(SteeringResponse::Calm.calibration(), SteeringCalibration::Y);
+
+    let mut profile = Profile::new("Yash").unwrap();
+    assert_eq!(profile.settings.steering_response, SteeringResponse::Calm);
+    profile.settings.steering_response = SteeringResponse::Normal;
+    profile.save_to_dir(dir).unwrap();
+
+    let raw = fs::read_to_string(profile_path(dir)).unwrap();
+    assert!(
+        raw.contains("\"schema_version\": 3"),
+        "profile schema stays 3: {raw}"
+    );
+    assert!(
+        raw.contains("\"steering_response\": \"normal\""),
+        "profile file: {raw}"
+    );
+    let loaded = Profile::load_from_dir(dir).unwrap().expect("profile loads");
+    assert_eq!(loaded.settings.steering_response, SteeringResponse::Normal);
+    assert_eq!(loaded, profile);
+}
+
+#[test]
+fn an_older_profile_without_steering_response_loads_with_calm() {
+    let temp = TempDir::new("older-steering-response");
+    let dir = temp.path();
+    let legacy = "{\n  \"schema_version\": 3,\n  \"name\": \"Yash\",\n  \"settings\": {\"driving_keys\": \"arrows\", \"volume\": 70}\n}\n";
+    fs::write(profile_path(dir), legacy).unwrap();
+
+    let loaded = Profile::load_from_dir(dir)
+        .unwrap()
+        .expect("profile without steering_response loads");
+    assert_eq!(loaded.schema_version, 3);
+    assert_eq!(loaded.settings.driving_keys, DrivingKeys::Arrows);
+    assert_eq!(loaded.settings.volume, 70);
+    assert_eq!(loaded.settings.steering_response, SteeringResponse::Calm);
 }
 
 #[test]

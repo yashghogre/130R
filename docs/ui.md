@@ -570,7 +570,7 @@ flag saves nothing.
 | Career calendar / standings / season end | Tabs and table | Tab strip, colour-coded rows, full standings; compact title on narrow season end |
 | Career new-Career confirm | Y/N choices | Active Career summary with team swatch |
 | Records | 15-row circuit × Weather preset table | Wide card with records count, best lap and Ghost note; narrow summary lines |
-| Settings | 9 rows | Per-row explanation (rename rules, key bindings, Driving keys, camera, display, resolution, sound status, Volume) |
+| Settings | 10 rows | Per-row explanation (rename rules, key bindings, Driving keys, Steering, camera, display, resolution, sound status, Volume) |
 | Key bindings | 26 actions, 3 layouts | Header title carries column and visible range; capture prompt and messages stay on the last inner row; the Arrow layout column drives when Driving keys is Arrows and supplies Beginner's arrow driving keys |
 | Multiplayer hub | Host race, Join race | Live race summary (2–8 human drivers, no AI cars) and key steps |
 | Host setup | Circuit, Race distance, Weather preset | Circuit stats/map, lap rule for the distance, weather effect/map |
@@ -590,8 +590,13 @@ session — Time Trial, Quick Race, Grand Prix, Career and live Multiplayer — 
 Textmode and the 3D view, and HUD hints, start guidance, pause/quit prompts and
 the 3D status line show `↑ ↓ ← →` for arrow keys. The key binding screen still
 edits all three layouts (Beginner, Advanced and Arrow layout), and its Arrow
-layout column supplies the driving keys when Driving keys is Arrows. All nine
-rows, the description and the change messages fit 80×24.
+layout column supplies the driving keys when Driving keys is Arrows.
+**Steering** sits right after Driving keys and shows `Steering: Calm` (default)
+or `Steering: Normal`. Enter or Left/Right cycles Normal (calibration X) and
+Calm (calibration Y), saves the Player profile at once and shows `Steering set
+to Normal.` or `Steering set to Calm.` The setting applies to Time Trial,
+Quick Race, Grand Prix and Career; multiplayer keeps its X/Y calibration
+picker. All ten rows, the description and the change messages fit 80×24.
 
 All keys and flows are unchanged: Up/Down moves, Left/Right changes values or
 tabs, Enter confirms or starts, Esc goes back (and cancels rebinding/rename),

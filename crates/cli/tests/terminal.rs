@@ -24,7 +24,7 @@ use engine::career::{CAREER_CALENDAR, Career};
 use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
 use engine::log::{InputLog, TrackId};
 use engine::profile::{
-    Camera, DisplayOverride, DrivingKeys, Profile, ResolutionTier, profile_path,
+    Camera, DisplayOverride, DrivingKeys, Profile, ResolutionTier, SteeringResponse, profile_path,
 };
 use engine::race::{AiDifficulty, RaceDistance};
 use engine::roster::{TEAMS, selected_team};
@@ -670,9 +670,9 @@ fn settings_camera_display_and_resolution_cycle_and_persist() {
     session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
     open_settings(&mut session);
 
-    // Rows: Rename, Key bindings, Driving keys, Camera, Display, Resolution,
-    // Sound, Volume, Back.
-    for _ in 0..3 {
+    // Rows: Rename, Key bindings, Driving keys, Steering, Camera, Display,
+    // Resolution, Sound, Volume, Back.
+    for _ in 0..4 {
         session.send(DOWN);
     }
     session.send(b"\r");
@@ -2322,11 +2322,11 @@ fn settings_sound_and_volume_persist_in_the_player_profile() {
     session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
     open_settings(&mut session);
 
-    // Rows: Rename, Key bindings, Driving keys, Camera, Display, Resolution,
-    // Sound, Volume, Back. Audio is disabled in tests, so Settings says it is
-    // unavailable.
+    // Rows: Rename, Key bindings, Driving keys, Steering, Camera, Display,
+    // Resolution, Sound, Volume, Back. Audio is disabled in tests, so Settings
+    // says it is unavailable.
     session.wait_for_screen(&["Sound: On (audio unavailable)", "Volume: 50%"]);
-    for _ in 0..6 {
+    for _ in 0..7 {
         session.send(DOWN);
     }
     session.wait_for_screen(&["> Sound: On (audio unavailable)"]);
@@ -2374,8 +2374,8 @@ fn settings_driving_keys_toggle_persists_and_arrow_keys_drive_in_textmode() {
     session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
     open_settings(&mut session);
 
-    // Rows: Rename, Key bindings, Driving keys, Camera, Display, Resolution,
-    // Sound, Volume, Back.
+    // Rows: Rename, Key bindings, Driving keys, Steering, Camera, Display,
+    // Resolution, Sound, Volume, Back.
     session.wait_for_screen(&["Driving keys: WASD"]);
     session.send(DOWN);
     session.send(DOWN);
@@ -2535,6 +2535,168 @@ fn settings_driving_keys_toggle_persists_and_arrow_keys_drive_in_textmode() {
             && bit_blocks(&saved.actions, engine::ActionState::SHIFT_DOWN).is_empty(),
         "E/Q must not shift in Beginner Arrows mode"
     );
+}
+
+#[test]
+fn settings_steering_response_toggle_persists_and_sets_solo_calibration() {
+    let dir = TempDir::new("steering-response");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+
+    // New profiles default to Calm (calibration Y), and Time Trial records it.
+    let calm_log = dir.path().join("calm-session.bin");
+    let calm_log_text = calm_log.to_str().expect("utf-8 log path").to_string();
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_SESSION_LOG", &calm_log_text),
+    ]);
+    session.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    open_settings(&mut session);
+    session.wait_for_screen(&["Driving keys: WASD", "Steering: Calm"]);
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    for _ in 0..MENU_SETTINGS {
+        session.send(UP);
+    }
+    session.wait_until("Time Trial highlighted", |screen| {
+        screen
+            .lines()
+            .any(|line| row_text(line).starts_with("> Time Trial"))
+    });
+    enter_monza_session(&mut session);
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    let log = InputLog::load(&calm_log).expect("load calm Time Trial log");
+    assert_eq!(log.calibration, SteeringCalibration::Y);
+
+    // Switch to Normal in Settings; it persists and toggles with Left/Right.
+    let mut second = TerminalSession::spawn_in(dir.path());
+    second.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    open_settings(&mut second);
+    second.wait_for_screen(&["Driving keys: WASD", "Steering: Calm"]);
+    for _ in 0..3 {
+        second.send(DOWN);
+    }
+    second.wait_for_screen(&[
+        "> Steering: Calm",
+        "Choose Normal or Calm steering response.",
+        "STEERING · CALM",
+    ]);
+    second.send(b"\r");
+    second.wait_for_screen(&[
+        "Steering: Normal",
+        "Steering set to Normal.",
+        "STEERING · NORMAL",
+    ]);
+    let saved = Profile::load_from_dir(dir.path())
+        .expect("load saved profile")
+        .expect("profile exists");
+    assert_eq!(saved.settings.steering_response, SteeringResponse::Normal);
+
+    second.send(LEFT);
+    second.wait_for_screen(&["Steering: Calm", "Steering set to Calm."]);
+    let saved = Profile::load_from_dir(dir.path())
+        .expect("load saved profile")
+        .expect("profile exists");
+    assert_eq!(saved.settings.steering_response, SteeringResponse::Calm);
+
+    second.send(RIGHT);
+    second.wait_for_screen(&["Steering: Normal", "Steering set to Normal."]);
+    let saved = Profile::load_from_dir(dir.path())
+        .expect("load saved profile")
+        .expect("profile exists");
+    assert_eq!(saved.settings.steering_response, SteeringResponse::Normal);
+
+    second.send(ESC);
+    second.wait_for_screen(&["Press q to quit"]);
+    second.send(b"q");
+    assert_eq!(second.wait_for_exit().exit_code(), 0);
+    second.drain_output();
+    second.assert_terminal_restored();
+
+    // Relaunch shows Normal and Time Trial records calibration X.
+    let normal_log = dir.path().join("normal-session.bin");
+    let normal_log_text = normal_log.to_str().expect("utf-8 log path").to_string();
+    let mut third = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", config),
+        ("130R_SESSION_LOG", &normal_log_text),
+    ]);
+    third.wait_for_screen(&["Player profile: Yash", "Press q to quit"]);
+    open_settings(&mut third);
+    third.wait_for_screen(&["Steering: Normal"]);
+    third.send(ESC);
+    third.wait_for_screen(&["Press q to quit"]);
+    for _ in 0..MENU_SETTINGS {
+        third.send(UP);
+    }
+    third.wait_until("Time Trial highlighted", |screen| {
+        screen
+            .lines()
+            .any(|line| row_text(line).starts_with("> Time Trial"))
+    });
+    enter_monza_session(&mut third);
+    third.send(&[0x03]);
+    let status = third.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    third.drain_output();
+    let log = InputLog::load(&normal_log).expect("load normal Time Trial log");
+    assert_eq!(log.calibration, SteeringCalibration::X);
+}
+
+#[test]
+fn settings_steering_response_fits_narrow_80x24_terminal() {
+    let dir = TempDir::new("steering-narrow");
+    seed_profile(dir.path(), "Yash");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = TerminalSession::spawn_sized(&[("130R_CONFIG_DIR", config)], 24, 80);
+    session.wait_for_screen(&["Time Trial", "Press q to quit"]);
+    open_settings(&mut session);
+    session.wait_for_screen(&[
+        "Rename",
+        "Key bindings",
+        "Driving keys: WASD",
+        "Steering: Calm",
+        "Camera: Chase camera",
+        "Display: Auto",
+        "Resolution: 960×540",
+        "Sound: On (audio unavailable)",
+        "Volume: 50%",
+        "Back",
+    ]);
+    for _ in 0..3 {
+        session.send(DOWN);
+    }
+    session.wait_for_screen(&[
+        "> Steering: Calm",
+        "Choose Normal or Calm steering response.",
+    ]);
+    assert!(
+        session
+            .screen()
+            .lines()
+            .all(|line| line.chars().count() <= 80),
+        "Settings must fit 80 columns:\n{}",
+        session.screen()
+    );
+    session.send(b"\r");
+    session.wait_for_screen(&["Steering: Normal", "Steering set to Normal."]);
+    assert!(
+        session
+            .screen()
+            .lines()
+            .all(|line| line.chars().count() <= 80),
+        "Settings message must fit 80 columns:\n{}",
+        session.screen()
+    );
+    session.send(ESC);
+    session.wait_for_screen(&["Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
 }
 
 #[test]
@@ -5764,6 +5926,7 @@ fn narrow_80x24_menus_keep_every_essential_line_and_use_the_colour_fallback() {
         "Rename",
         "Key bindings",
         "Driving keys: WASD",
+        "Steering: Calm",
         "Camera: Chase camera",
         "Display: Auto",
         "Resolution: 960×540",
@@ -5775,7 +5938,7 @@ fn narrow_80x24_menus_keep_every_essential_line_and_use_the_colour_fallback() {
         session.send(DOWN);
     }
     session.wait_for_screen(&["> Driving keys: WASD", "Drive with WASD or the arrow keys."]);
-    for _ in 0..4 {
+    for _ in 0..5 {
         session.send(DOWN);
     }
     session.wait_for_screen(&["> Sound: On (audio unavailable)"]);
