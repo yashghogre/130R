@@ -1,6 +1,6 @@
 {
   "name": "130r",
-  "version": "0.2.0",
+  "version": "0.1.2",
   "description": "130R — Terminal Formula Racing",
   "license": "MIT OR Apache-2.0",
   "bin": {
