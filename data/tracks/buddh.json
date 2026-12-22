@@ -19457,10 +19457,10 @@
     {
       "kind": "grandstand",
       "label": "t8_grandstand",
-      "s_m": 2950.0,
+      "s_m": 2900.0,
       "lateral_m": -24.0,
-      "x": -209.285,
-      "z": -735.491
+      "x": -158.839,
+      "z": -697.093
     },
     {
       "kind": "grandstand",

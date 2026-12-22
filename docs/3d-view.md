@@ -214,6 +214,17 @@ exactly like Quick Race.
   compact street circuits (packs with a harbour) get a tighter, finer 480 m,
   192×192-cell skirt with gentler ground undulation and muted
   stone-and-garden colour so hillsides do not bury quays or landmarks.
+- **Trees stay off the track and on the ground** (`tree_placements` in
+  `render/scenery.rs`): park-cluster offsets and scattered park trees are
+  projected onto the whole circuit before planting, so a folded layout cannot
+  put a tree on another section (notably Buddh's `t16_park` cluster reaching
+  Turn 5). Every tree must clear the local track edge, barrier and run-off on
+  its projected side (minimum 24 m from the centreline), stay out of harbour
+  basins, and takes its base height from the rendered terrain (`terrain_height`
+  minus a 0.15 m sink) instead of the track elevation profile. The regression
+  test `trees_stay_clear_of_every_track_and_sit_on_the_terrain` checks every
+  placement on all five circuits; the Buddh scene keeps the broad T5 runoff
+  and floating T16 trees out of the road.
 - **Start gantry lamps** (`render/mesh.rs`, `render/scenery.rs`,
   `render/mod.rs`, `view3d.rs`): each of the five lamps' lens faces uses its
   own fixed shader slot, `SLOT_START_LAMP_BASE + i` = 11..=15
@@ -256,10 +267,14 @@ exactly like Quick Race.
   `t3_grandstand` used to sit at s = 700 m, lateral −28 m on the inside of
   Turn 3, where the straight building cut back through the road over
   s = 639.95–667.95 m; it now sits at lateral +28 m on the outside of Turn 3
-  (20.13 m from the tarmac with the roof included), and `t8_grandstand` moved
-  from lateral −28 m to −24 m (9.20 m from the T13 tarmac edge, up from
-  5.20 m). The new gallery frame
-  `docs/screenshots/3d-view/34-buddh-turn-3-chase.png` shows the moved stand
+  (20.13 m from the tarmac with the roof included). Buddh's `t8_grandstand`
+  moved from s = 2950 m to s = 2900 m at lateral −24 m: at 2950 its back wall
+  was only 16.8 m from the T13 approach straight while its front was 23.2 m
+  from its own section, so it read as inverted from T13. At 2900 it fronts
+  the T8 section and its back faces the same straight; the scenery test
+  `grandstand_fronts_face_their_own_track_section` checks this for every
+  shipped stand. The gallery frame
+  `docs/screenshots/3d-view/34-buddh-turn-3-chase.png` shows the moved T3 stand
   clear of the road from the Turn 3 entry.
 - **Walls follow the true barrier curve**: `push_barriers` starts from the
   3 m base station step and recursively subdivides a span whenever the chord

@@ -208,7 +208,7 @@ pub fn build_scenery(track: &TrackGeometry) -> Mesh {
     push_tunnels(&mut mesh, track, pack, length);
     push_harbours(&mut mesh, track, pack);
     push_anchors(&mut mesh, track, pack);
-    push_trees(&mut mesh, track, pack);
+    push_trees(&mut mesh, track);
     push_boards(&mut mesh, track, pack, length);
     push_terrain(&mut mesh, track);
     mesh
@@ -1405,7 +1405,7 @@ fn push_anchors(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
             SceneryKind::Grandstand => push_grandstand(mesh, &frame, index),
             SceneryKind::PitBuilding => push_pit_building(mesh, &frame, pack.pit_lane.boxes.len()),
             SceneryKind::StartGantry => {} // built separately across the track
-            SceneryKind::TreeCluster => push_tree_cluster(mesh, &frame, index),
+            SceneryKind::TreeCluster => {} // built with the validated tree placements
             SceneryKind::MarshalPost => push_marshal_post(mesh, &frame, index),
             SceneryKind::BigScreen => push_big_screen(mesh, &frame),
             SceneryKind::Tower => push_tower(mesh, &frame),
@@ -1753,15 +1753,181 @@ fn push_conifer(mesh: &mut Mesh, base: Vec3, height: f32, radius: f32, shade: f3
     mesh.append_transformed(&foliage, &model);
 }
 
-fn push_tree_cluster(mesh: &mut Mesh, frame: &Mat4, index: usize) {
-    let count = 9usize;
-    for i in 0..count {
-        let h1 = hash01(index as u32 * 13 + i as u32, 11);
-        let h2 = hash01(index as u32 * 13 + i as u32, 29);
-        let h3 = hash01(index as u32 * 13 + i as u32, 47);
-        let local = Vec3::new((h1 - 0.5) * 34.0, 0.0, 4.0 + h2 * 24.0);
-        let base = frame.transform_point(local);
-        push_conifer(mesh, base, 7.0 + h3 * 6.0, 1.9 + h1 * 0.9, h2);
+/// One tree placed clear of the track, ready to be built into the scenery mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TreePlacement {
+    base: Vec3,
+    height: f32,
+    radius: f32,
+    shade: f32,
+}
+
+/// Sink tree trunks slightly into the terrain so no gap can show at the base.
+const TREE_BASE_SINK_M: f32 = 0.15;
+
+fn push_trees(mesh: &mut Mesh, track: &TrackGeometry) {
+    for tree in tree_placements(track) {
+        push_conifer(mesh, tree.base, tree.height, tree.radius, tree.shade);
+    }
+}
+
+/// Deterministic tree placements from park clusters and the park/street
+/// scatter. Every tree is kept clear of the track, run-off, barriers and
+/// buildings on its projected side, and sits on the rendered terrain height.
+fn tree_placements(track: &TrackGeometry) -> Vec<TreePlacement> {
+    let pack = track.pack();
+    let length = track.length_m();
+    let harbours = harbour_frames(track);
+    let terrain_clearance = terrain_clearance_m(track, &harbours);
+    let mut trees = Vec::new();
+
+    // Park clusters around tree_cluster anchors. Each local offset is
+    // projected onto the whole circuit because folded layouts can bring
+    // another section close to the anchor.
+    for (index, anchor) in pack.scenery_anchors.iter().enumerate() {
+        if anchor.kind != SceneryKind::TreeCluster {
+            continue;
+        }
+        let frame = anchor_frame(track, anchor.s_m, anchor.lateral_m);
+        for i in 0..9usize {
+            let h1 = hash01(index as u32 * 13 + i as u32, 11);
+            let h2 = hash01(index as u32 * 13 + i as u32, 29);
+            let h3 = hash01(index as u32 * 13 + i as u32, 47);
+            let local = Vec3::new((h1 - 0.5) * 34.0, 0.0, 4.0 + h2 * 24.0);
+            let world = frame.transform_point(local);
+            let x = world.x as f64;
+            let z = world.z as f64;
+            let projected = track.project(x, z);
+            let side = if projected.d >= 0.0 {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            if projected.d.abs() < tree_clearance_m(track, projected.s, side) {
+                continue;
+            }
+            if harbours
+                .iter()
+                .any(|harbour| inside_harbour(harbour, world.x, world.z, 2.0))
+            {
+                continue;
+            }
+            let base_y = terrain_height(
+                track,
+                x,
+                z,
+                projected.s,
+                projected.d,
+                terrain_clearance,
+                &harbours,
+            ) - TREE_BASE_SINK_M;
+            trees.push(TreePlacement {
+                base: Vec3::new(world.x, base_y, world.z),
+                height: 7.0 + h3 * 6.0,
+                radius: 1.9 + h1 * 0.9,
+                shade: h2,
+            });
+        }
+    }
+
+    // Parkland circuits get a dense tree scatter; packs with a harbour anchor
+    // are treated as urban street circuits with fewer, lower-density trees.
+    let urban = !harbours.is_empty();
+    let candidates = if urban { 70u32 } else { 420u32 };
+    let lateral_min = if urban { 18.0f32 } else { 26.0 };
+    let lateral_span = if urban { 26.0f32 } else { 62.0 };
+    let mut planted = 0usize;
+    for i in 0..candidates {
+        let s = hash01(i, 101) * length as f32;
+        let side = if hash01(i, 202) > 0.5 { 1.0f32 } else { -1.0 };
+        let lateral = lateral_min + hash01(i, 303) * lateral_span;
+        let frame = track.frame(s as f64);
+        let x = frame.x + frame.left_x * (side * lateral) as f64;
+        let z = frame.z + frame.left_z * (side * lateral) as f64;
+        let projected = track.project(x, z);
+        let tree_side = if projected.d >= 0.0 {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        if projected.d.abs() < tree_clearance_m(track, projected.s, tree_side) {
+            continue;
+        }
+        if harbours
+            .iter()
+            .any(|harbour| inside_harbour(harbour, x as f32, z as f32, 2.0))
+        {
+            continue;
+        }
+        let near_landmark = pack.scenery_anchors.iter().any(|anchor| {
+            matches!(
+                anchor.kind,
+                SceneryKind::Landmark
+                    | SceneryKind::Grandstand
+                    | SceneryKind::PitBuilding
+                    | SceneryKind::Harbour
+            ) && (anchor.x - x).hypot(anchor.z - z) < 16.0
+        });
+        if near_landmark {
+            continue;
+        }
+        let base_y = terrain_height(
+            track,
+            x,
+            z,
+            projected.s,
+            projected.d,
+            terrain_clearance,
+            &harbours,
+        ) - TREE_BASE_SINK_M;
+        let height = 6.5 + hash01(i, 404) * 6.5;
+        let radius = 1.7 + hash01(i, 505) * 1.0;
+        trees.push(TreePlacement {
+            base: Vec3::new(x as f32, base_y, z as f32),
+            height,
+            radius,
+            shade: hash01(i, 606),
+        });
+        planted += 1;
+    }
+    if urban {
+        debug_assert!(planted > 15, "expected street trees, planted {planted}");
+    } else {
+        debug_assert!(planted > 150, "expected a park of trees, planted {planted}");
+    }
+    trees
+}
+
+fn tree_clearance_m(track: &TrackGeometry, s_m: f64, side: Side) -> f64 {
+    let length = track.length_m();
+    let s = s_m.rem_euclid(length);
+    let pack = track.pack();
+    let (left, right) = track.width_at(s);
+    let edge = if side == Side::Left { left } else { right };
+    let mut clearance = 24.0f64.max(edge + 2.0);
+    for barrier in pack.barriers.iter().filter(|barrier| {
+        barrier.side == side && span_contains(barrier.start_s_m, barrier.end_s_m, s, length)
+    }) {
+        clearance = clearance.max(barrier.offset_m + 2.0);
+    }
+    for run_off in pack.run_off.iter().filter(|run_off| {
+        run_off.side == side && span_contains(run_off.start_s_m, run_off.end_s_m, s, length)
+    }) {
+        clearance = clearance.max(edge + run_off.width_m + 2.0);
+    }
+    clearance
+}
+
+/// True when `s_m` lies in the station interval `start_s_m..=end_s_m`,
+/// wrapping across the start/finish line when `end_s_m < start_s_m`.
+fn span_contains(start_s_m: f64, end_s_m: f64, s_m: f64, length_m: f64) -> bool {
+    if length_m <= 0.0 {
+        return false;
+    }
+    if start_s_m <= end_s_m {
+        s_m >= start_s_m && s_m <= end_s_m
+    } else {
+        s_m >= start_s_m || s_m <= end_s_m
     }
 }
 
@@ -2090,7 +2256,7 @@ fn push_terrain(mesh: &mut Mesh, track: &TrackGeometry) {
     max_z += margin;
     let step_x = (max_x - min_x) / cells as f64;
     let step_z = (max_z - min_z) / cells as f64;
-    let clearance = step_x.hypot(step_z) + 3.0;
+    let clearance = terrain_clearance_m(track, &harbours);
     let side = cells + 1;
     let mut heights = vec![0.0f32; side * side];
     for iz in 0..side {
@@ -2132,89 +2298,43 @@ fn push_terrain(mesh: &mut Mesh, track: &TrackGeometry) {
     }
 }
 
-/// Clearance outside the centreline needed for trees at `s_m` on `side`: past
-/// the local barrier, and never closer than 24 m so the pit lane and run-off
-/// stay clear.
-fn tree_clearance_m(track: &TrackGeometry, s_m: f64, side: Side) -> f64 {
-    let length = track.length_m();
-    let s = s_m.rem_euclid(length);
-    track
-        .pack()
-        .barriers
-        .iter()
-        .filter(|barrier| barrier.side == side)
-        .find(|barrier| s >= barrier.start_s_m && s <= barrier.end_s_m)
-        .map_or(24.0, |barrier| barrier.offset_m.max(22.0) + 2.0)
-}
-
-fn push_trees(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
-    let length = track.length_m() as f32;
-    let harbours = harbour_frames(track);
-    // Parkland circuits get a dense tree scatter; packs with a harbour anchor
-    // are treated as urban street circuits with fewer, lower-density trees.
-    let urban = !harbours.is_empty();
-    let candidates = if urban { 70u32 } else { 420u32 };
-    let lateral_min = if urban { 18.0f32 } else { 26.0 };
-    let lateral_span = if urban { 26.0f32 } else { 62.0 };
-    // Deterministic scatter of park trees beyond the barriers, rejected when a
-    // candidate sits on or near any part of the circuit, water or landmark.
-    let mut planted = 0usize;
-    for i in 0..candidates {
-        let s = hash01(i, 101) * length;
-        let side = if hash01(i, 202) > 0.5 { 1.0f32 } else { -1.0 };
-        let lateral = lateral_min + hash01(i, 303) * lateral_span;
-        let frame = track.frame(s as f64);
-        let x = frame.x + frame.left_x * (side * lateral) as f64;
-        let z = frame.z + frame.left_z * (side * lateral) as f64;
-        let projected = track.project(x, z);
-        let tree_side = if side > 0.0 { Side::Left } else { Side::Right };
-        if projected.d.abs() < tree_clearance_m(track, projected.s, tree_side) {
-            continue;
-        }
-        if harbours
-            .iter()
-            .any(|harbour| inside_harbour(harbour, x as f32, z as f32, 2.0))
-        {
-            continue;
-        }
-        let near_landmark = pack.scenery_anchors.iter().any(|anchor| {
-            matches!(
-                anchor.kind,
-                SceneryKind::Landmark
-                    | SceneryKind::Grandstand
-                    | SceneryKind::PitBuilding
-                    | SceneryKind::Harbour
-            ) && (anchor.x - x).hypot(anchor.z - z) < 16.0
-        });
-        if near_landmark {
-            continue;
-        }
-        let base = Vec3::new(x as f32, elevation_at(track, projected.s) - 0.3, z as f32);
-        let height = 6.5 + hash01(i, 404) * 6.5;
-        let radius = 1.7 + hash01(i, 505) * 1.0;
-        push_conifer(mesh, base, height, radius, hash01(i, 606));
-        planted += 1;
+/// Clearance outside the centreline needed for terrain and trees at `s_m` on
+/// `side`: past the local barrier and run-off, and never closer than 24 m so
+/// the pit lane and run-off stay clear.
+fn terrain_clearance_m(track: &TrackGeometry, harbours: &[Mat4]) -> f64 {
+    let frames = track.samples().frames();
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_z, mut max_z) = (f64::INFINITY, f64::NEG_INFINITY);
+    for frame in frames {
+        min_x = min_x.min(frame.x);
+        max_x = max_x.max(frame.x);
+        min_z = min_z.min(frame.z);
+        max_z = max_z.max(frame.z);
     }
-    if urban {
-        debug_assert!(planted > 15, "expected street trees, planted {planted}");
+    let (margin, cells) = if harbours.is_empty() {
+        (1400.0, 96usize)
     } else {
-        debug_assert!(planted > 150, "expected a park of trees, planted {planted}");
-    }
+        (480.0, 192usize)
+    };
+    let step_x = (max_x - min_x + 2.0 * margin) / cells as f64;
+    let step_z = (max_z - min_z + 2.0 * margin) / cells as f64;
+    step_x.hypot(step_z) + 3.0
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BARRIER_MAX_STEP_M, HARBOUR_WATER_Y, ROAD_SURFACE_LIFT_M, anchor_frame, bank_rise,
-        barrier_plan_point, barrier_stations, build_scenery, car_ground_pose, elevation_at,
-        harbour_frames, hash01, inside_harbour, station_list, subtract_span_openings,
+        BARRIER_MAX_STEP_M, HARBOUR_WATER_Y, ROAD_SURFACE_LIFT_M, TREE_BASE_SINK_M, anchor_frame,
+        bank_rise, barrier_plan_point, barrier_stations, build_scenery, car_ground_pose,
+        elevation_at, harbour_frames, hash01, inside_harbour, station_list, subtract_span_openings,
+        terrain_clearance_m, terrain_height, tree_clearance_m, tree_placements,
     };
     use crate::render::car::{CarVisual, WHEEL_POSITIONS, team_palette};
     use crate::render::math::Vec3;
     use engine::track::{
         BarrierKind, GRANDSTAND_ROOF_BACK_Z_M, GRANDSTAND_ROOF_FRONT_Z_M,
-        GRANDSTAND_ROOF_HALF_WIDTH_M, GRANDSTAND_TRACK_CLEARANCE_M, SceneryKind, TrackGeometry,
-        TrackPack, grandstand_footprint,
+        GRANDSTAND_ROOF_HALF_WIDTH_M, GRANDSTAND_TRACK_CLEARANCE_M, SceneryKind, Side,
+        TrackGeometry, TrackPack, grandstand_footprint,
     };
 
     fn shipped(circuit: &str) -> TrackGeometry {
@@ -2353,6 +2473,51 @@ mod tests {
         let inside = bank_rise(&track, 3400.0, -8.0);
         assert!(outside > 0.7, "outside edge rise {outside}");
         assert!(inside < -0.7, "inside edge drop {inside}");
+    }
+
+    #[test]
+    fn trees_stay_clear_of_every_track_and_sit_on_the_terrain() {
+        for circuit in ["monza", "suzuka", "buddh", "cota", "monaco"] {
+            let track = shipped(circuit);
+            let trees = tree_placements(&track);
+            assert!(!trees.is_empty(), "{circuit}: expected trees");
+            let harbours = harbour_frames(&track);
+            let clearance = terrain_clearance_m(&track, &harbours);
+            for tree in &trees {
+                let x = tree.base.x as f64;
+                let z = tree.base.z as f64;
+                let projected = track.project(x, z);
+                let side = if projected.d >= 0.0 {
+                    Side::Left
+                } else {
+                    Side::Right
+                };
+                let (left, right) = track.width_at(projected.s);
+                let edge = if side == Side::Left { left } else { right };
+                assert!(
+                    projected.d.abs() >= edge + 2.0,
+                    "{circuit}: tree at s={:.1}, d={:.2} is on the track or shoulder (edge {edge:.2})",
+                    projected.s,
+                    projected.d
+                );
+                assert!(
+                    projected.d.abs() >= tree_clearance_m(&track, projected.s, side),
+                    "{circuit}: tree at s={:.1}, d={:.2} violates clearance {:.2}",
+                    projected.s,
+                    projected.d,
+                    tree_clearance_m(&track, projected.s, side)
+                );
+                let ground =
+                    terrain_height(&track, x, z, projected.s, projected.d, clearance, &harbours);
+                assert!(
+                    (tree.base.y - (ground - TREE_BASE_SINK_M)).abs() < 1e-4,
+                    "{circuit}: tree at s={:.1}, d={:.2} base {:.2} does not match terrain {ground:.2}",
+                    projected.s,
+                    projected.d,
+                    tree.base.y
+                );
+            }
+        }
     }
 
     #[test]
@@ -2835,6 +3000,60 @@ mod tests {
                 );
             }
             assert!(grandstands > 0, "{circuit} has no grandstands");
+        }
+    }
+
+    #[test]
+    fn grandstand_fronts_face_their_own_track_section() {
+        for circuit in ["monza", "suzuka", "buddh", "cota", "monaco"] {
+            let track = shipped(circuit);
+            let length = track.length_m();
+            for anchor in &track.pack().scenery_anchors {
+                if anchor.kind != SceneryKind::Grandstand {
+                    continue;
+                }
+                let frame = anchor_frame(&track, anchor.s_m, anchor.lateral_m);
+                let front =
+                    frame.transform_point(Vec3::new(0.0, 0.0, GRANDSTAND_ROOF_FRONT_Z_M as f32));
+                let back =
+                    frame.transform_point(Vec3::new(0.0, 0.0, GRANDSTAND_ROOF_BACK_Z_M as f32));
+                let arc_distance = |s: f64| {
+                    let d = (s - anchor.s_m).abs().rem_euclid(length);
+                    d.min(length - d)
+                };
+                let front_proj = track.project(front.x as f64, front.z as f64);
+                assert!(
+                    arc_distance(front_proj.s) <= 100.0,
+                    "{circuit} grandstand `{}` front faces s={:.1}, not its own section s={:.1}",
+                    anchor.label,
+                    front_proj.s,
+                    anchor.s_m
+                );
+                let own = track.frame(anchor.s_m);
+                let to_track = Vec3::new(
+                    (own.x - f64::from(front.x)) as f32,
+                    0.0,
+                    (own.z - f64::from(front.z)) as f32,
+                )
+                .normalized();
+                let front_normal = Vec3::new(-frame.m[2][0], 0.0, -frame.m[2][2]).normalized();
+                assert!(
+                    front_normal.dot(to_track) > 0.9,
+                    "{circuit} grandstand `{}` front normal does not point at its own track",
+                    anchor.label
+                );
+                let back_proj = track.project(back.x as f64, back.z as f64);
+                if arc_distance(back_proj.s) > 100.0 {
+                    assert!(
+                        back_proj.d.abs() >= front_proj.d.abs(),
+                        "{circuit} grandstand `{}` back faces another track section s={:.1} at {:.1} m, closer than its own front at {:.1} m",
+                        anchor.label,
+                        back_proj.s,
+                        back_proj.d.abs(),
+                        front_proj.d.abs()
+                    );
+                }
+            }
         }
     }
 }
