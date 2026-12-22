@@ -1415,6 +1415,20 @@ fn push_anchors(mesh: &mut Mesh, track: &TrackGeometry, pack: &TrackPack) {
     }
 }
 
+/// Landmark footprint dimensions in the anchor frame (local `+z` is away from
+/// the track), shared by `push_landmark` and the track-clearance test.
+const LANDMARK_WIDTH_M: f32 = 38.0;
+const LANDMARK_DEPTH_M: f32 = 16.0;
+const LANDMARK_HEIGHT_M: f32 = 15.0;
+/// Local `z` of the facade front, where the main body starts.
+const LANDMARK_FRONT_Z_M: f32 = 4.0;
+const LANDMARK_Z_CENTRE_M: f32 = LANDMARK_FRONT_Z_M + 0.5 * LANDMARK_DEPTH_M;
+const LANDMARK_PLAZA_Z_M: f32 = -3.0;
+const LANDMARK_PLAZA_WIDTH_M: f32 = LANDMARK_WIDTH_M + 12.0;
+const LANDMARK_PLAZA_DEPTH_M: f32 = 16.0;
+const LANDMARK_PORTICO_Z_M: f32 = LANDMARK_FRONT_Z_M - 1.1;
+const LANDMARK_PORTICO_DEPTH_M: f32 = 2.4;
+
 /// Ornate low-poly landmark building (for example the Casino de Monte-Carlo
 /// at Casino Square): a stone plaza, a cream facade with rows of windows,
 /// columns, a cornice and a mansard roof.
@@ -1428,11 +1442,11 @@ fn push_landmark(mesh: &mut Mesh, frame: &Mat4, index: usize) {
     } else {
         rgb(0.60, 0.27, 0.18)
     };
-    let width = 38.0f32;
-    let depth = 16.0f32;
-    let height = 15.0f32;
-    let z_centre = 4.0 + depth * 0.5;
-    let front_z = z_centre - depth * 0.5;
+    let width = LANDMARK_WIDTH_M;
+    let depth = LANDMARK_DEPTH_M;
+    let height = LANDMARK_HEIGHT_M;
+    let z_centre = LANDMARK_Z_CENTRE_M;
+    let front_z = LANDMARK_FRONT_Z_M;
     let box_at = |mesh: &mut Mesh, x: f32, y: f32, z: f32, sx: f32, sy: f32, sz: f32, colour| {
         mesh.push_box_transformed(
             &frame
@@ -1443,7 +1457,16 @@ fn push_landmark(mesh: &mut Mesh, frame: &Mat4, index: usize) {
         );
     };
     // Stone plaza in front of the building and the main body.
-    box_at(mesh, 0.0, 0.05, -3.0, width + 12.0, 0.1, 16.0, stone);
+    box_at(
+        mesh,
+        0.0,
+        0.05,
+        LANDMARK_PLAZA_Z_M,
+        LANDMARK_PLAZA_WIDTH_M,
+        0.1,
+        LANDMARK_PLAZA_DEPTH_M,
+        stone,
+    );
     box_at(
         mesh,
         0.0,
@@ -1531,8 +1554,17 @@ fn push_landmark(mesh: &mut Mesh, frame: &Mat4, index: usize) {
         let x = -6.5 + column as f32 * 2.6;
         box_at(mesh, x, 3.2, front_z - 1.2, 0.55, 6.4, 0.55, trim);
     }
-    box_at(mesh, 0.0, 6.6, front_z - 1.1, 15.0, 0.7, 2.4, trim);
-    box_at(mesh, 0.0, 7.5, front_z - 1.1, 11.5, 1.1, 1.8, cream);
+    box_at(
+        mesh,
+        0.0,
+        6.6,
+        LANDMARK_PORTICO_Z_M,
+        15.0,
+        0.7,
+        LANDMARK_PORTICO_DEPTH_M,
+        trim,
+    );
+    box_at(mesh, 0.0, 7.5, LANDMARK_PORTICO_Z_M, 11.5, 1.1, 1.8, cream);
     // Dark entrance doors behind the columns.
     box_at(mesh, 0.0, 2.3, front_z - 0.08, 4.6, 4.6, 0.2, window);
     // Corner pavilions flanking the central roof.
@@ -2324,7 +2356,9 @@ fn terrain_clearance_m(track: &TrackGeometry, harbours: &[Mat4]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        BARRIER_MAX_STEP_M, HARBOUR_WATER_Y, ROAD_SURFACE_LIFT_M, TREE_BASE_SINK_M, anchor_frame,
+        BARRIER_MAX_STEP_M, HARBOUR_WATER_Y, LANDMARK_DEPTH_M, LANDMARK_PLAZA_DEPTH_M,
+        LANDMARK_PLAZA_WIDTH_M, LANDMARK_PLAZA_Z_M, LANDMARK_PORTICO_DEPTH_M, LANDMARK_PORTICO_Z_M,
+        LANDMARK_WIDTH_M, LANDMARK_Z_CENTRE_M, ROAD_SURFACE_LIFT_M, TREE_BASE_SINK_M, anchor_frame,
         bank_rise, barrier_plan_point, barrier_stations, build_scenery, car_ground_pose,
         elevation_at, harbour_frames, hash01, inside_harbour, station_list, subtract_span_openings,
         terrain_clearance_m, terrain_height, tree_clearance_m, tree_placements,
@@ -3055,5 +3089,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn landmark_footprints_stay_clear_of_the_track() {
+        let plaza_near = LANDMARK_PLAZA_Z_M - 0.5 * LANDMARK_PLAZA_DEPTH_M;
+        let plaza_far = LANDMARK_PLAZA_Z_M + 0.5 * LANDMARK_PLAZA_DEPTH_M;
+        let plaza_half_width = 0.5 * LANDMARK_PLAZA_WIDTH_M;
+        let building_half_width = 0.5 * (LANDMARK_WIDTH_M + 1.6);
+        let building_near = LANDMARK_PORTICO_Z_M - 0.5 * LANDMARK_PORTICO_DEPTH_M;
+        let building_far = LANDMARK_Z_CENTRE_M + 0.5 * (LANDMARK_DEPTH_M + 1.2);
+        let local_footprints = [
+            (
+                "plaza",
+                [
+                    (-plaza_half_width, plaza_near),
+                    (plaza_half_width, plaza_near),
+                    (plaza_half_width, plaza_far),
+                    (-plaza_half_width, plaza_far),
+                ],
+            ),
+            (
+                "building",
+                [
+                    (-building_half_width, building_near),
+                    (building_half_width, building_near),
+                    (building_half_width, building_far),
+                    (-building_half_width, building_far),
+                ],
+            ),
+        ];
+        let mut landmarks = 0usize;
+        for circuit in ["monza", "suzuka", "buddh", "cota", "monaco"] {
+            let track = shipped(circuit);
+            for anchor in &track.pack().scenery_anchors {
+                if anchor.kind != SceneryKind::Landmark {
+                    continue;
+                }
+                landmarks += 1;
+                let frame = anchor_frame(&track, anchor.s_m, anchor.lateral_m);
+                for (part, local) in local_footprints {
+                    let mut corners = [[0.0_f64; 2]; 4];
+                    for (corner, (x, z)) in corners.iter_mut().zip(local) {
+                        let world = frame.transform_point(Vec3::new(x, 0.0, z));
+                        corner[0] = f64::from(world.x);
+                        corner[1] = f64::from(world.z);
+                    }
+                    let clearance = tarmac_clearance_m(&track, &corners);
+                    assert!(
+                        clearance >= 2.0,
+                        "{circuit} landmark `{}` {part} clears the tarmac by only {clearance:.2} m",
+                        anchor.label
+                    );
+                }
+            }
+        }
+        assert_eq!(landmarks, 1, "expected the Monaco Casino Square landmark");
     }
 }
