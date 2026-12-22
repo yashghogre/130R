@@ -30,8 +30,8 @@ and npm. The repository slug used by the scripts, README and npm package is
 
 The workflow needs `contents: write` for the GitHub Release and `id-token:
 write` for npm OIDC. It needs no npm token once trusted publishing is
-configured. The npm package supports macOS on Apple Silicon only in the v0.1
-releases; other platforms are refused by npm (`EBADPLATFORM`).
+configured. The npm package supports macOS on Apple Silicon only in v0.1.0;
+other platforms are refused by npm (`EBADPLATFORM`).
 
 The tracked `npm/` folder holds only `package.json` and `ODbL-1.0.txt`; the
 binary, `README.md` and the code licence files are copied in from the
