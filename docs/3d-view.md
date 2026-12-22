@@ -276,6 +276,24 @@ exactly like Quick Race.
   shipped stand. The gallery frame
   `docs/screenshots/3d-view/34-buddh-turn-3-chase.png` shows the moved T3 stand
   clear of the road from the Turn 3 entry.
+- **Landmark clearance**: Monaco's `casino_square` landmark used to be anchored
+  at s = 897 m, lateral −22 m, on the inside of T4. Its 50 m wide, 16 m deep
+  stone plaza (the building floor toward the track) cut across the road over
+  s = 864.7–929.7 m, and the main body clipped the `casino_grandstand`
+  footprint. It now sits at the same station and lateral +22 m on the outside
+  of T4, keeping the same 7 m gap from the tarmac edge but clear of the whole
+  circuit and the other buildings. The scenery test
+  `landmark_footprints_stay_clear_of_the_track` checks both the plaza and the
+  building footprint (roof, cornice and portico included) against the road
+  ribbon for every shipped landmark.
+- **Harbour quay clearance**: Monaco's harbour basin used to be 120 m long in
+  the straight anchor frame, so its near quay wall and end walls cut across
+  the curved start straight near s = 62–77 m and 167–188 m. The basin is now
+  48 m long (`HARBOUR_HALF_LENGTH_M` = 24 m) with the three yachts placed
+  inside it, which keeps the near and far quay caps and both end walls at
+  least 2.35 m from the tarmac edge. The scenery test
+  `harbour_quay_walls_stay_clear_of_the_track` checks the four wall
+  footprints on every shipped harbour.
 - **Walls follow the true barrier curve**: `push_barriers` starts from the
   3 m base station step and recursively subdivides a span whenever the chord
   between stations cuts more than the 1.2 cm target inside the true barrier

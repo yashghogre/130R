@@ -411,7 +411,7 @@ const SCENERY: &[(SceneryKind, &str, f64, f64)] = &[
     (SceneryKind::StartGantry, "start_finish_gantry", 0.0, 0.0),
     (SceneryKind::PitBuilding, "pit_building", 3300.0, 20.0),
     (SceneryKind::Harbour, "harbour_basin", 125.0, -27.0),
-    (SceneryKind::Landmark, "casino_square", 897.0, -22.0),
+    (SceneryKind::Landmark, "casino_square", 897.0, 22.0),
     (
         SceneryKind::Grandstand,
         "sainte_devote_grandstand",

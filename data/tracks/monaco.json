@@ -20084,9 +20084,9 @@
       "kind": "landmark",
       "label": "casino_square",
       "s_m": 897.0,
-      "lateral_m": -22.0,
-      "x": 498.133,
-      "z": 493.461
+      "lateral_m": 22.0,
+      "x": 455.194,
+      "z": 483.854
     },
     {
       "kind": "grandstand",
