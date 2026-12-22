@@ -43,7 +43,7 @@ repository root when staging the package.
    change it in `install.sh`, `README.md`, `npm/package.json`,
    `docs/releasing.md` and the repository check in the release workflow
    together. Trusted publishing and npm provenance require a public repository.
-2. Push `main` and make sure the `CI` workflow passes.
+2. Push `main` through a pull request and make sure the `CI` workflow passes.
 3. Build and stage the npm package locally, then publish `0.1.0` by hand:
 
    ```sh
