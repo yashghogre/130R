@@ -53,14 +53,6 @@ pub const PIT_LANE_EDGE_MARGIN_M: f64 = 1.0;
 /// centreline and pit boxes are about 3 m long, so 4.0 m covers the box and
 /// stays on the pit side of the track edge and pit wall).
 pub const PIT_LANE_HALF_WIDTH_M: f64 = 4.0;
-/// Lateral clearance from the pack racing line beyond which the lane path
-/// counts as separated from the racing line for pit entry commitment, metres.
-pub const PIT_ENTRY_CLEAR_M: f64 = 4.0;
-/// Distance from the lane centre path within which a car on the track counts
-/// as steering onto the pit entry path, metres.
-pub const PIT_ENTRY_TOLERANCE_M: f64 = 1.5;
-/// Lane station limit for the on-track pit entry commit, metres from entry.
-pub const PIT_ENTRY_ZONE_M: f64 = 100.0;
 /// Minimum clearance between a barrier and the track edge, in metres.
 pub const BARRIER_EDGE_MARGIN_M: f64 = 0.25;
 /// Distance from the pit lane centre path within which a point on a pit wall
@@ -892,9 +884,6 @@ pub struct TrackGeometry {
     /// path crosses a pit wall within `PIT_WALL_OPENING_HALF_WIDTH_M` of it;
     /// the wall is omitted and its constraint skipped there.
     pit_wall_openings: Vec<(f64, f64)>,
-    /// Lane station from which the lane path has separated from the pack
-    /// racing line by `PIT_ENTRY_CLEAR_M`, m.
-    pit_entry_commit_s_m: f64,
 }
 
 impl TrackGeometry {
@@ -906,10 +895,8 @@ impl TrackGeometry {
             samples,
             pit_lane,
             pit_wall_openings: Vec::new(),
-            pit_entry_commit_s_m: 0.0,
         };
         geometry.pit_wall_openings = geometry.compute_pit_wall_openings();
-        geometry.pit_entry_commit_s_m = geometry.compute_pit_entry_commit_s();
         geometry
     }
 
@@ -1000,53 +987,6 @@ impl TrackGeometry {
             }
         }
         (left, right)
-    }
-
-    /// Lane station from which a car steering onto the pit path is committed
-    /// to the lane: the path is at least `PIT_ENTRY_CLEAR_M` from the pack
-    /// racing line, so a car following the racing line is not mistaken for a
-    /// pit-bound one. Zero when the lane separates from the racing line at
-    /// the entry itself.
-    pub fn pit_entry_commit_s_m(&self) -> f64 {
-        self.pit_entry_commit_s_m
-    }
-
-    /// True when world `(x, z)` is steering onto the pit entry path while
-    /// still on the track ribbon: within `PIT_ENTRY_TOLERANCE_M` of the lane
-    /// path, at or past the entry commitment station and inside the entry
-    /// zone. Leaving the track ribbon into the lane corridor also counts
-    /// (see `Session`).
-    pub fn in_pit_entry(&self, x: f64, z: f64) -> bool {
-        if self.pit_lane.length_m <= 0.0 {
-            return false;
-        }
-        let point = self.pit_lane.project(x, z);
-        point.lane_s_m <= PIT_ENTRY_ZONE_M
-            && point.lane_s_m >= self.pit_entry_commit_s_m
-            && point.distance_m <= PIT_ENTRY_TOLERANCE_M
-    }
-
-    fn compute_pit_entry_commit_s(&self) -> f64 {
-        let length = self.pit_lane.length_m;
-        if length <= 0.0 {
-            return 0.0;
-        }
-        let offsets = &self.pack.racing_line.offset_m;
-        if offsets.len() != self.samples.frames().len() {
-            return 0.0;
-        }
-        let mut commit = 0.0;
-        for frame in self.pit_lane.frames() {
-            if frame.s_m > length * 0.5 {
-                break;
-            }
-            let point = self.project(frame.x, frame.z);
-            let racing_offset = racing_line_offset_at(&self.pack, &self.samples, point.s);
-            if (point.d - racing_offset).abs() <= PIT_ENTRY_CLEAR_M {
-                commit = frame.s_m;
-            }
-        }
-        commit
     }
 
     pub fn pack(&self) -> &TrackPack {
@@ -1548,37 +1488,6 @@ impl TrackModel for TrackGeometry {
     fn project_local_near(&self, x: f64, z: f64, near_s: f64) -> TrackPoint {
         TrackGeometry::project_local_near(self, x, z, near_s)
     }
-}
-
-/// Racing-line lateral offset at `s_m`, metres, interpolated between the
-/// centreline frames.
-fn racing_line_offset_at(pack: &TrackPack, samples: &CenterlineSamples, s_m: f64) -> f64 {
-    let offsets = &pack.racing_line.offset_m;
-    let frames = samples.frames();
-    let length = samples.length_m();
-    if offsets.len() != frames.len() || frames.is_empty() || length <= 0.0 {
-        return 0.0;
-    }
-    let s = s_m.rem_euclid(length);
-    let next_index = frames.partition_point(|frame| frame.s_m <= s);
-    if next_index == 0 {
-        return offsets[0];
-    }
-    let index = next_index - 1;
-    let next = (index + 1) % frames.len();
-    let start_s = frames[index].s_m;
-    let end_s = if next == 0 {
-        frames[next].s_m + length
-    } else {
-        frames[next].s_m
-    };
-    let span = end_s - start_s;
-    let t = if span > 0.0 {
-        ((s - start_s) / span).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    offsets[index] + (offsets[next] - offsets[index]) * t
 }
 
 /// True when `s_m` falls inside the station interval `start_s_m..=end_s_m`,
