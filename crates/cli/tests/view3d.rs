@@ -2715,6 +2715,221 @@ fn release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_
     assert_throttle_held_until_release(&saved);
 }
 
+// ---------------------------------------------------------------------------
+// Look back camera (hold B): render-only latch, fake Kitty release reporting
+// and the legacy 250 ms auto-repeat fallback.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn three_d_view_hold_b_look_back_release_returns_and_throttle_stays_active() {
+    let dir = TempDir::new("3d-look-back");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+    enter_time_trial(&mut session);
+    session.wait_for_raw("first 3D view frame", |raw| {
+        last_frame_header(raw, "s=960").is_some()
+    });
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Advanced",
+        "Camera: Chase camera   C cycles camera   hold B Look back",
+    ]);
+    session.wait_for_raw("steady-state 3D frames", |raw| {
+        count_occurrences(raw, b"\x1b[?2026h") >= 6
+    });
+
+    session.send(&kitty_press(b'b'));
+    session.wait_for_screen(&["Camera: Look back   release B to return to Chase camera"]);
+    // A release-reporting terminal keeps look back active past the 250 ms
+    // legacy timeout without any repeat events.
+    let until = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < until {
+        session.pump(Duration::from_millis(20));
+    }
+    assert!(
+        session
+            .screen()
+            .contains("Camera: Look back   release B to return to Chase camera"),
+        "look back must stay active until B is released:\n{}",
+        session.screen()
+    );
+
+    // Driving keys keep working while looking back.
+    session.send(&kitty_press(b'w'));
+    session.wait_until("throttle bar filled while looking back", |session| {
+        throttle_bar_filled(&session.screen())
+    });
+    session.send(&kitty_release(b'b'));
+    session.wait_until("normal camera status after B release", |session| {
+        let screen = session.screen();
+        screen.contains("Camera: Chase camera   C cycles camera")
+            && !screen.contains("Camera: Look back")
+    });
+    assert!(
+        throttle_bar_filled(&session.screen()),
+        "throttle must stay active after releasing B:\n{}",
+        session.screen()
+    );
+    session.send(&kitty_release(b'w'));
+    session.wait_until("throttle bar empty after W release", |session| {
+        !throttle_bar_filled(&session.screen())
+    });
+
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn three_d_view_look_back_cycles_underlying_camera_and_clears_on_pause() {
+    let dir = TempDir::new("3d-look-back-pause");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), fake_kitty(), 30, 120);
+    enter_time_trial(&mut session);
+    session.wait_for_raw("first 3D view frame", |raw| {
+        last_frame_header(raw, "s=960").is_some()
+    });
+    session.wait_for_screen(&["Camera: Chase camera   C cycles camera"]);
+    session.wait_for_raw("steady-state 3D frames", |raw| {
+        count_occurrences(raw, b"\x1b[?2026h") >= 6
+    });
+
+    session.send(&kitty_press(b'b'));
+    session.wait_for_screen(&["Camera: Look back   release B to return to Chase camera"]);
+    // C still cycles the underlying camera while B is held.
+    session.send(&kitty_press(b'c'));
+    session.send(&kitty_release(b'c'));
+    session.wait_for_screen(&["Camera: Look back   release B to return to T-cam"]);
+    session.send(&kitty_press(b'c'));
+    session.send(&kitty_release(b'c'));
+    session.wait_for_screen(&["Camera: Look back   release B to return to Cockpit camera"]);
+
+    // Pausing clears the latch even though B is still physically held; resume
+    // returns to the underlying Cockpit camera, not look back.
+    session.send(b"\x1b");
+    session.wait_for_screen(&["PAUSED - session clock frozen."]);
+    session.send(b"\x1b");
+    session.wait_until("resumed to the underlying Cockpit camera", |session| {
+        let screen = session.screen();
+        screen.contains("Camera: Cockpit camera   C cycles camera")
+            && !screen.contains("Camera: Look back")
+    });
+    session.send(&kitty_release(b'b'));
+
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn three_d_view_look_back_clears_when_the_live_leave_dialog_opens() {
+    let dir = TempDir::new("3d-look-back-live");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config);
+    env.push(("130R_MP_TEST", "host"));
+    env.push(("130R_MP_TEST_BOTS", "1"));
+    env.push(("130R_MP_TEST_PATH", "direct"));
+    env.push(("130R_RACE_SEED", "130"));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+    open_ready_host_lobby_3d(&mut session);
+    session.send(b"\r");
+    session.wait_for_raw("live race 3D view frame", |raw| {
+        last_frame_header(raw, "s=960").is_some()
+    });
+    session.wait_for_screen(&[
+        "130R | Monza | Multiplayer | Beginner | Yash (Asterion Motorsport)",
+        "Camera: Chase camera   C cycles camera   hold B Look back",
+    ]);
+    session.wait_for_raw("steady-state live 3D frames", |raw| {
+        count_occurrences(raw, b"\x1b[?2026h") >= 6
+    });
+
+    session.send(&kitty_press(b'b'));
+    session.wait_for_screen(&["Camera: Look back   release B to return to Chase camera"]);
+    // Esc opens the live Leave race dialog while B is still held; the latch
+    // clears, and B events while the dialog is open are ignored.
+    session.send(b"\x1b");
+    session.wait_for_screen(&["Leave race? Y/N", "Y leave race", "N keep racing"]);
+    session.send(&kitty_release(b'b'));
+    session.send(&kitty_press(b'b'));
+    session.send(b"n");
+    session.wait_until("leave dialog closes on N without look back", |session| {
+        let screen = session.screen();
+        !screen.contains("Leave race? Y/N")
+            && screen.contains("Camera: Chase camera   C cycles camera")
+            && !screen.contains("Camera: Look back")
+    });
+    session.send(&kitty_release(b'b'));
+
+    session.send(b"\x1b");
+    session.wait_for_screen(&["Leave race? Y/N"]);
+    session.send(b"y");
+    session.wait_for_screen(&["You left the live race.", "Press q to quit"]);
+    session.send(b"q");
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn three_d_view_legacy_terminal_repeats_refresh_look_back_and_expire_after_250_ms() {
+    let dir = TempDir::new("3d-look-back-legacy");
+    seed_profile(dir.path(), "Yash", None);
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let kind = TerminalKind::FakeKitty {
+        keyboard_replies: false,
+        reject_shm: false,
+        reject_frames: false,
+    };
+    let mut session = PtyTerminal::spawn(&[], &kitty_env(config), kind, 30, 120);
+    enter_time_trial(&mut session);
+    session.wait_for_raw("first 3D view frame", |raw| {
+        last_frame_header(raw, "s=960").is_some()
+    });
+    session.wait_for_screen(&["Camera: Chase camera   C cycles camera   hold B Look back"]);
+    session.wait_for_raw("steady-state 3D frames", |raw| {
+        count_occurrences(raw, b"\x1b[?2026h") >= 6
+    });
+
+    // Legacy terminal: no release events, so plain key repeats refresh the
+    // 250 ms auto-repeat window.
+    session.send(b"b");
+    session.wait_for_screen(&["Camera: Look back   release B to return to Chase camera"]);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(400) {
+        session.pump(Duration::from_millis(25));
+        session.send(b"b");
+    }
+    assert!(
+        session
+            .screen()
+            .contains("Camera: Look back   release B to return to Chase camera"),
+        "repeats must keep look back active past 250 ms:\n{}",
+        session.screen()
+    );
+    session.wait_until(
+        "look back expires after 250 ms without repeats",
+        |session| {
+            let screen = session.screen();
+            screen.contains("Camera: Chase camera   C cycles camera")
+                && !screen.contains("Camera: Look back")
+        },
+    );
+
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
 /// Measured probe (not a pass/fail test): runs the 20-car Quick Race in the
 /// fake Kitty PTY with the frame-stat hook and prints the stats file.
 /// Run with:

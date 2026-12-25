@@ -14,7 +14,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use engine::AeroMode;
 use engine::car::WeatherPreset;
-use engine::input::{ActionState, Bindings};
+use engine::input::{Action, ActionState, Bindings};
 use engine::log::{InputLog, TrackId};
 use engine::profile::{ResolutionTier, Settings};
 use engine::qualifying::{
@@ -30,7 +30,7 @@ use engine::track::TrackGeometry;
 
 use crate::audio_out::AudioSession;
 use crate::caps::Capability;
-use crate::keyboard::{HeldKeys, HoldMode};
+use crate::keyboard::{HeldKeys, HoldLatch, HoldMode};
 use crate::kitty::{self, FrameSize, Medium};
 use crate::presenter::{self, Presenter, PresenterConfig};
 use crate::race_source::RaceSource;
@@ -576,6 +576,7 @@ fn run_loop(
     let mut state = PauseState::Running;
     let mut leave_dialog = false;
     let mut held = HeldKeys::new(hold_mode);
+    let mut look_back_latch = HoldLatch::new(hold_mode);
     let mut actions_pending = ActionState::default();
     let mut actions_log: Vec<ActionState> = Vec::with_capacity(120_000);
     let mut accumulator = TickAccumulator::new();
@@ -785,6 +786,7 @@ fn run_loop(
             PauseState::Running,
             false,
             rig.mode(),
+            rig.look_back(),
             bindings,
             &hints,
             layout,
@@ -854,6 +856,7 @@ fn run_loop(
                         if live && let Some(source) = race_source.as_deref_mut() {
                             source.leave(epoch.elapsed());
                         }
+                        look_back_latch.clear();
                         quit = Some(SessionOutcome::QuitApp);
                         break;
                     }
@@ -867,6 +870,19 @@ fn run_loop(
                     if plain_map_toggle {
                         minimap.toggle_mode();
                         continue;
+                    }
+                    let action = crate::key_from_event(&key).and_then(|key| {
+                        bindings.active_action(input_keys.preset, input_keys.driving, key)
+                    });
+                    if action == Some(Action::LookBack) {
+                        match key.kind {
+                            KeyEventKind::Press | KeyEventKind::Repeat => {
+                                if state == PauseState::Running && !(live && leave_dialog) {
+                                    look_back_latch.press(Instant::now());
+                                }
+                            }
+                            KeyEventKind::Release => look_back_latch.release(),
+                        }
                     }
                     if live {
                         if session_ui::handle_live_key(
@@ -884,6 +900,7 @@ fn run_loop(
                             if let Some(source) = race_source.as_deref_mut() {
                                 source.leave(epoch.elapsed());
                             }
+                            look_back_latch.clear();
                             quit = Some(SessionOutcome::QuitToMenu);
                             break;
                         }
@@ -898,8 +915,12 @@ fn run_loop(
                             rig.cycle();
                         },
                     ) {
+                        look_back_latch.clear();
                         quit = Some(result);
                         break;
+                    }
+                    if state != PauseState::Running || (live && leave_dialog) {
+                        look_back_latch.clear();
                     }
                 }
                 Event::Resize(new_cols, new_rows) if new_cols > 0 && new_rows > 0 => {
@@ -909,11 +930,15 @@ fn run_loop(
                         resized_to = Some(new_layout);
                     }
                 }
-                Event::FocusLost => held.clear(),
+                Event::FocusLost => {
+                    held.clear();
+                    look_back_latch.clear();
+                }
                 _ => {}
             }
         }
         if let Some(result) = quit {
+            look_back_latch.clear();
             break LoopEnd::Quit(result);
         }
 
@@ -942,9 +967,11 @@ fn run_loop(
                 if source.is_finished()
                     && let Some(snapshot) = source.final_snapshot()
                 {
+                    look_back_latch.clear();
                     break LoopEnd::RaceFinished(Box::new(snapshot.clone()));
                 }
                 if source.disconnect().is_some() {
+                    look_back_latch.clear();
                     break LoopEnd::Quit(SessionOutcome::QuitToMenu);
                 }
                 if let Some(frame) = source.frame(now, false) {
@@ -997,6 +1024,7 @@ fn run_loop(
                 if source.is_finished()
                     && let Some(snapshot) = source.final_snapshot()
                 {
+                    look_back_latch.clear();
                     break LoopEnd::RaceFinished(Box::new(snapshot.clone()));
                 }
             } else {
@@ -1051,6 +1079,7 @@ fn run_loop(
                     None
                 };
                 if let Some(qualifying_snap) = qualifying_finished {
+                    look_back_latch.clear();
                     break LoopEnd::QualifyingFinished(Box::new(qualifying_snap));
                 }
                 prev = current;
@@ -1185,14 +1214,14 @@ fn run_loop(
             yaw: interpolated.yaw as f32,
             slope: pose.slope,
         };
+        let running = state == PauseState::Running;
+        let look_back =
+            running && !(live && leave_dialog) && look_back_latch.active(Instant::now());
+        rig.set_look_back(look_back);
         camera = rig.update(
             &pose,
             speed_mps,
-            if state == PauseState::Running {
-                camera_dt
-            } else {
-                0.0
-            },
+            if running { camera_dt } else { 0.0 },
             aspect,
         );
         focus = pose.position;
@@ -1244,6 +1273,7 @@ fn run_loop(
             state,
             leave_dialog && live,
             rig.mode(),
+            rig.look_back(),
             bindings,
             &hints,
             layout,
@@ -1315,6 +1345,7 @@ fn run_loop(
             resize_to = Some(new_tier);
         }
         if bench_frames.is_some_and(|limit| presented >= limit) {
+            look_back_latch.clear();
             break LoopEnd::Quit(SessionOutcome::QuitToMenu);
         }
         // Test seam: lets the PTY test check that a panic inside the 3D view
@@ -1710,6 +1741,7 @@ fn compose_hud(
     state: PauseState,
     live_leave: bool,
     camera: engine::profile::Camera,
+    look_back: bool,
     bindings: &Bindings,
     hints: &str,
     layout: &Layout,
@@ -1725,13 +1757,13 @@ fn compose_hud(
         (None, Some(qualifying)) => view.draw_qualifying_hud(qualifying),
         (None, None) => view.draw_hud(snapshot),
     }
-    if !live_leave && snapshot.mfd.open && state == PauseState::Running {
+    if !live_leave && snapshot.mfd.open && state == PauseState::Running && !look_back {
         view.draw_mfd_status(snapshot, layout.rows - 2, layout.rows - 1);
     } else {
         let status = if live_leave {
             " Leave race? Y/N   Y leave race   N keep racing".to_string()
         } else {
-            session_ui::status_line(state, camera, bindings, view.keys)
+            session_ui::status_line(state, camera, look_back, bindings, view.keys)
         };
         let status_ink = if state == PauseState::Running && !live_leave {
             INK_DIM

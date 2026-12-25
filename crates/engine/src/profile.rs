@@ -489,6 +489,9 @@ impl Profile {
                 message: err.to_string(),
             })?;
         validate_name(&profile.name)?;
+        // Older builds lack newly added action bindings; fill only actions
+        // that have a default in that layout and keep every custom key.
+        profile.settings.bindings.fill_missing_defaults();
         check_volume(&path, profile.settings.volume)?;
         check_team(&path, profile.settings.team)?;
         check_records(&path, &profile.records)?;

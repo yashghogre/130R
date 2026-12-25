@@ -88,7 +88,8 @@ exactly like Quick Race.
   liveries; the bright player marker sits on the viewer's own seat. The
   camera, wheel spin, aero flaps and HUD follow the viewer's own seat from
   `RaceSnapshot::player` / `player_car()`; there are no AI cars in a live
-  race.
+  race. Look back uses the same render-only latch as solo races and clears
+  when the leave dialog opens; it never enters the input messages.
 - **HUD and tag:** the top HUD rows use the live title
   `130R | <Circuit> | Multiplayer | <Scheme> | <own seat name> (<own team>)`
   (no AI difficulty) and right-align the live link tag `DIRECT 8 ms` /
@@ -105,7 +106,8 @@ exactly like Quick Race.
 - **No pause and the leave dialog:** live races never use `PauseState`. Esc
   opens the leave confirmation without freezing the scene or network; the
   bottom status row shows `Leave race? Y/N   Y leave race   N keep racing`
-  while the image keeps animating. `Y` leaves (host ends the race, client
+  while the image keeps animating. Opening the dialog also clears held keys
+  and the render-only Look back latch. `Y` leaves (host ends the race, client
   withdraws as DNF), `N`/Esc closes the dialog, and Ctrl-C quits cleanly.
 - **Mid-race fallback:** if the 3D view cannot start (terminal too small, no
   GPU, every frame medium refused) the Textmode loop runs the live race from
@@ -337,8 +339,20 @@ exactly like Quick Race.
   and above), **T-cam** (above the airbox), **Cockpit camera** (driver's eye
   just ahead of the helmet, so the halo frames the view). Camera cycle key
   (default `C`) cycles Chase → T-cam → Cockpit → Chase; a mild speed FOV
-  effect adds up to 9°. Camera state lives only in the renderer and never
-  feeds the simulation.
+  effect adds up to 9°. **Look back** (hold `B`, `Action::LookBack`) is a
+  temporary front-looking-back chase view: eye 5.8 m ahead of the car and
+  2.15 m up, target 4.6 m behind at normal height, using the car yaw directly
+  (no yaw smoothing while held) and the Chase FOV plus the same speed gain. It
+  works from all three camera modes, shows the player's own car in the
+  foreground and pursuing cars behind, and releasing `B` returns to whichever
+  camera was active; `C` still cycles the underlying mode while `B` is held.
+  `CameraRig::update` keeps advancing the smoothed chase yaw during look back
+  so release returns to the correct forward view. The hold latch lives beside
+  `HeldKeys` in `src/keyboard.rs` and uses the same release-event 60 s safety
+  cap and legacy 250 ms auto-repeat window; it is render-only and never enters
+  `ActionState`, the input log, replays or multiplayer messages. Pausing,
+  confirming quit, losing focus or opening the live leave dialog clears it.
+  Camera state lives only in the renderer and never feeds the simulation.
 - **Adaptive resolution** (`src/tier.rs`): 640×360 → 960×540 (default) →
   1280×720. Rolling 60-frame window; p95 > 16.7 ms steps down; p95 < 12.0 ms
   for 180 consecutive frames steps up; 120-frame cooldown. Frame "work" is
@@ -352,7 +366,10 @@ exactly like Quick Race.
   prompts `PIT LIMITER ON`/`PIT LIMITER OFF`,
   `PIT ASSIST`, `STOP IN PIT BOX`, `PIT STOP 1.2s` and `PIT RELEASE`) in rows
   0–4, camera and pause/quit status plus the key hint line in the bottom two
-  rows. While the MFD is open (key `O`), those bottom rows show the current MFD
+  rows. The running status row shows `Camera: <mode>   C cycles camera   hold B
+  Look back   resolution steps automatically`; while Look back is held it shows
+  `Camera: Look back   release B to return to <mode>`. While the MFD is open
+  (key `O`), those bottom rows show the current MFD
   page summary and its key hints (the Info summary adds `Tyre <Compound> <wear>%`,
   the Weather preset and `Dmg <state>`; the Pit page summary shows the Pit
   Compound and Aero damage); the session keeps running. Pause and quit

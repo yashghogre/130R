@@ -110,8 +110,9 @@ the 3D view. **There is no pause.** Instead:
   becomes DNF on the host while the host race continues.
 - `N` or `Esc` closes the dialog and keeps racing.
 - `C` still cycles the 3D view camera (`Z`/`X`/other Advanced keys work as
-  usual); Ctrl-C still quits the app at any time with terminal, image and
-  network cleanup (a leaving `Bye` is sent).
+  usual), and holding `B` gives the 3D view Look back until you release it;
+  opening the leave dialog clears it. Ctrl-C still quits the app at any time
+  with terminal, image and network cleanup (a leaving `Bye` is sent).
 - The HUD title shows `Multiplayer`, your own live seat name and your own team
   (from the car you picked in the lobby), and the live link tag
   `DIRECT 8 ms` / `RELAY 41 ms` (or `8 ms` before the path is known) sits at
@@ -150,6 +151,7 @@ to the main menu, Ctrl-C quits the app).
 | `\` | Pit limiter | Advanced: toggles the limiter on/off; caps throttle at the circuit's pit speed limit (80 km/h). Beginner: ignored (Pit Assist engages it automatically in the pit lane). |
 | `N` | Neutral | Canonical action. |
 | `C` | Camera cycle | 3D view only: Chase camera → T-cam → Cockpit camera. |
+| `B` | Look back (hold) | 3D view only: hold to switch to the front-looking-back chase view (eye 5.8 m ahead and 2.15 m up, target 4.6 m behind) showing your own car and pursuing cars; release returns to the chosen camera. `C` still cycles the underlying camera while held. |
 | `Esc` | Pause | Solo sessions: freezes the session clock; `Q` then `Y` confirms quitting. Live multiplayer races have no pause: `Esc` opens `Leave race? Y/N` instead (see above). |
 
 ## Driving keys: WASD or Arrows
@@ -159,17 +161,17 @@ session — Time Trial, Quick Race, Grand Prix, Career and live Multiplayer — 
 Textmode and the 3D view:
 
 - **`WASD`** keeps each scheme's layout: Beginner uses `W`/`S`/`A`/`D` plus
-  `Space` Boost, `Esc` Pause and `C` Camera cycle; Advanced uses the full
-  default table above.
+  `Space` Boost, `Esc` Pause, `C` Camera cycle and `B` Look back; Advanced
+  uses the full default table above.
 - **`Arrows` with Advanced** uses the whole **Arrow layout** map: `↑` throttle,
   `↓` brake, `←`/`→` steer, and every other action from the Arrow layout
   column (the Advanced defaults unless rebound).
 - **`Arrows` with Beginner** keeps the reduced Beginner set: throttle, brake,
   steer left and steer right come from the Arrow layout (`↑`/`↓`/`←`/`→` by
-  default), while Boost (`Space`), Pause (`Esc`) and Camera cycle (`C`) stay as
-  bound in the Beginner layout. Advanced-only actions such as manual shift,
-  Active Aero or Overtake Mode do not become active. Driving keys win if a
-  Beginner action is rebound to an arrow key.
+  default), while Boost (`Space`), Pause (`Esc`), Camera cycle (`C`) and Look
+  back (`B`) stay as bound in the Beginner layout. Advanced-only actions such
+  as manual shift, Active Aero or Overtake Mode do not become active. Driving
+  keys win if a Beginner action is rebound to an arrow key.
 - The Arrow layout column in **Settings → Key bindings** is editable: rebinding
   Throttle there changes the driving key in both `Arrows` modes, and editing
   another Advanced Arrow action changes it in Advanced `Arrows`.
@@ -222,6 +224,17 @@ terminal that does not answer adds no noticeable delay.
   that reports key releases such as Ghostty 1.4+ or kitty; `130r doctor`
   reports which method the terminal uses and gives the same recommendation.
 
+Look back (`B`) is a render-only hold latch beside `HeldKeys` in
+`src/keyboard.rs` and follows the same windows: release-reporting terminals
+keep it active until `B` is released (60 s safety cap), and legacy terminals
+expire it 250 ms after the last press or repeat. It never becomes an
+`ActionState` bit, so it never enters the simulation, input log, replay or
+multiplayer messages. Pausing, confirming quit, losing window focus or opening
+the live `Leave race? Y/N` dialog clears it. In the 3D view the status row
+shows `Camera: <mode>   C cycles camera   hold B Look back   resolution steps
+automatically`; while Look back is active it shows `Camera: Look back   release
+B to return to <mode>`. Textmode and `130r drive` ignore Look back silently.
+
 This applies in Time Trial, Quick Race, Grand Prix, Career and live
 Multiplayer races, in Beginner and Advanced, in Textmode and the 3D view. The
 prototype `130r drive` command uses the same probe and modes.
@@ -229,10 +242,10 @@ prototype `130r drive` command uses the same probe and modes.
 ## Beginner scheme
 
 Beginner drives with `W` throttle, `S` brake, `A`/`D` steer, `Space` Boost
-(hold), `Esc` pause and `C` camera cycle — nothing else is bound. (This is the
-default `WASD` Driving keys setting; with **Settings → Driving keys →
-Arrows**, throttle, brake and steering move to `↑`/`↓`/`←`/`→` while `Space`,
-`Esc` and `C` stay.) Every aid is
+(hold), `Esc` pause, `C` camera cycle and `B` Look back (hold) — nothing else
+is bound. (This is the default `WASD` Driving keys setting; with **Settings →
+Driving keys → Arrows**, throttle, brake and steering move to
+`↑`/`↓`/`←`/`→` while `Space`, `Esc`, `C` and `B` stay.) Every aid is
 an independent boolean flag in `Assists` (`crates/engine/src/car.rs`); the
 Beginner preset sets all of them and Advanced (`Assists::default()`) leaves all
 of them off. Launch assist runs the standing start: it holds the car on the
@@ -662,7 +675,9 @@ In **Grand Prix Qualifying** the same five HUD rows show:
   tests in `crates/engine/tests/time_trial.rs`; see [time-trial.md](time-trial.md).
 - Driving keys: `crates/engine/tests/profile.rs` covers `DrivingKeys` labels,
   cycle and default, the `WASD` old-profile load and `Arrows` round-trip at
-  schema 3, and `Bindings::active_key`/`active_action` for all four
+  schema 3, the Look back default (`B`) in every layout, the old-profile
+  migration that fills missing Look back bindings without adding Advanced-only
+  actions to Beginner, and `Bindings::active_key`/`active_action` for all four
   scheme × Driving keys combinations, edited Arrow keys and Beginner isolation
   (the PTY tests listed under terminal and 3D view cover the setting screen and
   arrow driving in Textmode, Quick Race start guidance, live Multiplayer and
@@ -691,6 +706,10 @@ In **Grand Prix Qualifying** the same five HUD rows show:
   `release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_textmode`
   and
   `release_reporting_terminal_keeps_held_throttle_active_while_steering_repeats_in_3d_view`,
+  `three_d_view_hold_b_look_back_release_returns_and_throttle_stays_active`,
+  `three_d_view_look_back_cycles_underlying_camera_and_clears_on_pause`,
+  `three_d_view_look_back_clears_when_the_live_leave_dialog_opens` and
+  `three_d_view_legacy_terminal_repeats_refresh_look_back_and_expire_after_250_ms`,
   `three_d_view_time_trial_ghost_and_records_survive_restarts`,
   `three_d_view_completed_lap_writes_the_record_and_ghost_to_the_profile`,
   plus the existing flap-mesh test and the unit tests in `src/view3d.rs`

@@ -137,11 +137,16 @@ copying.
 
 - The driving keys follow your chosen scheme and **Settings → Driving keys**
   (`WASD` or `Arrows`), in Beginner and Advanced, in Textmode and the 3D view.
-  `C` still cycles the 3D view camera (Chase camera, T-cam, Cockpit camera).
+  `C` still cycles the 3D view camera (Chase camera, T-cam, Cockpit camera),
+  and holding `B` gives the 3D view **Look back** camera until you release it;
+  `C` still cycles the underlying camera while `B` is held. Look back is
+  render-only, uses the same hold latch as solo races, clears when the leave
+  dialog opens, and never enters the input messages or protocol.
 - **There is no pause.** `Esc` (or the rebound Pause action) opens
   `Leave race? Y/N` without freezing anything: the host keeps stepping the
   race and pumping the network, and the client keeps sampling inputs and
   reading host snapshots. Driving input is cleared while the dialog is open.
+  Opening the dialog also clears the render-only Look back latch.
   `N` or `Esc` closes it and keeps racing. `Y` leaves:
   - as **host**, leaving sends `Bye { HostLeft }` and ends the race for
     everyone;
