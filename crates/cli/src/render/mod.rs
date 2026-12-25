@@ -10,6 +10,7 @@ pub mod camera;
 pub mod car;
 pub mod math;
 pub mod mesh;
+pub mod minimap;
 pub mod png;
 pub mod scenery;
 pub mod showroom;

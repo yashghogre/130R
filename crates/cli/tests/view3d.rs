@@ -1237,6 +1237,84 @@ fn bench_hook_writes_frame_stats_and_exits_on_its_own() {
     );
 }
 
+/// Counts dark panel pixels, bright track/ticks and yellow player-arrow pixels
+/// inside the top-right minimap rectangle of a 3D view frame.
+fn minimap_panel_counts(pixels: &[u8], width: u32, height: u32) -> (usize, usize, usize, usize) {
+    let side = height / 4;
+    let margin = height / 40;
+    let x0 = width - side - margin;
+    let y0 = margin;
+    let mut area = 0usize;
+    let mut dark = 0usize;
+    let mut bright = 0usize;
+    let mut yellow = 0usize;
+    for y in y0..y0 + side {
+        for x in x0..x0 + side {
+            let index = ((y * width + x) * 4) as usize;
+            let (r, g, b) = (pixels[index], pixels[index + 1], pixels[index + 2]);
+            area += 1;
+            let luminance = u32::from(r) + u32::from(g) + u32::from(b);
+            if luminance < 180 {
+                dark += 1;
+            }
+            if luminance > 420 {
+                bright += 1;
+            }
+            if r > 170 && g > 140 && b < 120 && r > b + 70 {
+                yellow += 1;
+            }
+        }
+    }
+    (area, dark, bright, yellow)
+}
+
+#[test]
+fn time_trial_minimap_draws_in_the_top_right_of_a_real_frame() {
+    let dir = TempDir::new("minimap-pty");
+    let tmp = TempDir::new("minimap-tmp");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let tmp_text = tmp.path().to_str().expect("utf-8 tmp dir");
+    let mut env = kitty_env(config);
+    env.extend([
+        ("130R_AUTOSTART", "1"),
+        ("130R_TRANSPORT", "tmpfile"),
+        ("TMPDIR", tmp_text),
+    ]);
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+    session.wait_for_raw("readable 960x540 temp-file frame", |raw| {
+        latest_tmpfile_frame(raw, "s=960,v=540").is_some()
+    });
+    let (header, pixels) = latest_tmpfile_frame(&session.raw, "s=960,v=540")
+        .expect("a real 3D view temp-file frame is readable");
+    assert!(header.contains("t=t,i=1,C=1"), "frame header: {header}");
+    assert_eq!(pixels.len(), 960 * 540 * 4);
+    let (area, dark, bright, yellow) = minimap_panel_counts(&pixels, 960, 540);
+    assert!(
+        dark * 100 >= area * 85,
+        "minimap panel should be dark: dark={dark}/{area}"
+    );
+    assert!(
+        bright > 40,
+        "minimap track outline and ticks should be visible: bright={bright}"
+    );
+    assert!(
+        yellow > 4,
+        "yellow player arrow should appear inside the panel: yellow={yellow}"
+    );
+    // The terminal HUD rows stay as text around the image.
+    session.wait_for_screen(&["SPEED", "130R | Monza | Time Trial | Advanced"]);
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+    let leftovers = frame_temp_leftovers(tmp.path());
+    assert!(
+        leftovers.is_empty(),
+        "minimap run left temp frames behind: {leftovers:?}"
+    );
+}
+
 fn run_doctor(
     args: &[&str],
     env: &[(&str, &str)],

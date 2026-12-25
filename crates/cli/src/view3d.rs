@@ -42,6 +42,7 @@ use crate::render::car::{
 };
 use crate::render::math::{Mat4, Vec3};
 use crate::render::mesh::START_LAMP_COUNT;
+use crate::render::minimap::{Marker, MarkerRole, MarkerSet, Minimap};
 use crate::render::scenery::{
     bank_rise, build_racing_line, build_scenery, car_ground_pose, elevation_at,
 };
@@ -245,6 +246,7 @@ struct Pending {
     slot: usize,
     layout: Layout,
     dims: (u32, u32),
+    markers: MarkerSet,
 }
 
 /// Deletes the terminal image and closes any open synchronized update when
@@ -721,6 +723,7 @@ fn run_loop(
     let mut instances: Vec<Instance> = Vec::with_capacity(1 + car_count * INSTANCES_PER_CAR);
     instances.push(Instance::default());
     let mut pixels: Vec<u8> = Vec::with_capacity((dims.0 * dims.1 * 4) as usize);
+    let mut minimap = Minimap::new(track);
     let mut pending: Option<Pending> = None;
     let bench_frames = env_u64("130R_BENCH_FRAMES").filter(|&limit| limit > 0);
     let stats_path: Option<PathBuf> = env::var_os("130R_FRAME_STATS").map(PathBuf::from);
@@ -774,18 +777,6 @@ fn run_loop(
             start_lamps_lit,
         );
         renderer.submit(0, &params)?;
-        renderer.readback(0, &mut pixels)?;
-        let wire = presenter
-            .encode(
-                &pixels,
-                FrameSize {
-                    width: dims.0,
-                    height: dims.1,
-                    cols: layout.img_cols,
-                    rows: layout.img_rows,
-                },
-            )
-            .map_err(|err| format!("3D view frame encode failed: {err}"))?;
         compose_hud(
             &mut view,
             &current,
@@ -802,14 +793,31 @@ fn run_loop(
             &mut top_out,
             &mut bottom_out,
         );
+        let markers = frame_markers(
+            &prev,
+            &current,
+            prev_race.as_ref(),
+            current_race.as_ref(),
+            0.0,
+        );
         {
             let mut out = io::stdout().lock();
             out.write_all(b"\x1b[2J")
-                .and_then(|_| {
-                    write_frame(&mut out, layout, &wire, Some(&top_out), Some(&bottom_out))
-                })
+                .and_then(|_| out.flush())
                 .map_err(|err| format!("terminal error: {err}"))?;
         }
+        present_slot(
+            renderer,
+            presenter,
+            &mut pixels,
+            &mut minimap,
+            0,
+            dims,
+            layout,
+            &markers,
+            Some(&top_out),
+            Some(&bottom_out),
+        )?;
         top_prev = Some(top_out.clone());
         bottom_prev = Some(bottom_out.clone());
         if presenter.needs_reply() {
@@ -1059,11 +1067,15 @@ fn run_loop(
         // adopt the new layout and repaint the HUD rows.
         if let Some(new_layout) = resized_to {
             if let Some(old) = pending.take() {
-                present_pending(
+                present_slot(
                     renderer,
                     presenter,
                     &mut pixels,
-                    &old,
+                    &mut minimap,
+                    old.slot,
+                    old.dims,
+                    &old.layout,
+                    &old.markers,
                     top_prev.as_deref(),
                     bottom_prev.as_deref(),
                 )?;
@@ -1083,11 +1095,15 @@ fn run_loop(
         // A resolution tier change: flush the pending frame, then resize.
         if let Some(new_tier) = resize_to.take() {
             if let Some(old) = pending.take() {
-                present_pending(
+                present_slot(
                     renderer,
                     presenter,
                     &mut pixels,
-                    &old,
+                    &mut minimap,
+                    old.slot,
+                    old.dims,
+                    &old.layout,
+                    &old.markers,
                     top_prev.as_deref(),
                     bottom_prev.as_deref(),
                 )?;
@@ -1200,6 +1216,15 @@ fn run_loop(
         if live && let Some(source) = race_source.as_deref() {
             view.set_link_tag(source.link_tag());
         }
+        // Markers for the frame submitted this iteration; they travel with
+        // the pending slot so the minimap matches the frame presented next.
+        let markers = frame_markers(
+            &prev,
+            &current,
+            prev_race.as_ref(),
+            current_race.as_ref(),
+            alpha,
+        );
         compose_hud(
             &mut view,
             &current,
@@ -1241,29 +1266,18 @@ fn run_loop(
         let current_dims = renderer.size();
 
         if let Some(old) = pending.take() {
-            renderer.readback(old.slot, &mut pixels)?;
-            let wire = presenter
-                .encode(
-                    &pixels,
-                    FrameSize {
-                        width: old.dims.0,
-                        height: old.dims.1,
-                        cols: old.layout.img_cols,
-                        rows: old.layout.img_rows,
-                    },
-                )
-                .map_err(|err| format!("3D view frame encode failed: {err}"))?;
-            {
-                let mut out = io::stdout().lock();
-                write_frame(
-                    &mut out,
-                    &old.layout,
-                    &wire,
-                    top_changed.then_some(top_out.as_str()),
-                    bottom_changed.then_some(bottom_out.as_str()),
-                )
-                .map_err(|err| format!("terminal error: {err}"))?;
-            }
+            present_slot(
+                renderer,
+                presenter,
+                &mut pixels,
+                &mut minimap,
+                old.slot,
+                old.dims,
+                &old.layout,
+                &old.markers,
+                top_changed.then_some(top_out.as_str()),
+                bottom_changed.then_some(bottom_out.as_str()),
+            )?;
             presented += 1;
             if top_changed {
                 top_prev = Some(top_out.clone());
@@ -1276,6 +1290,7 @@ fn run_loop(
             slot,
             layout: *layout,
             dims: current_dims,
+            markers,
         });
 
         // Frame work = everything this loop iteration did except waiting for
@@ -1603,6 +1618,75 @@ fn build_race_instances(
     }
 }
 
+/// Minimap markers for a solo Time Trial or Qualifying frame: the player arrow
+/// and, when a Ghost is attached, its icy-blue dot.
+fn solo_markers(prev: &SessionSnapshot, current: &SessionSnapshot, alpha: f64) -> MarkerSet {
+    let mut markers = MarkerSet::EMPTY;
+    if let Some(current_ghost) = current.ghost.as_ref() {
+        let prev_ghost = prev.ghost.as_ref().unwrap_or(current_ghost);
+        let pose = interpolate_ghost_pose(prev_ghost, current_ghost, alpha);
+        markers.push(Marker {
+            x: pose.x as f32,
+            z: pose.z as f32,
+            yaw: pose.yaw as f32,
+            role: MarkerRole::Ghost,
+        });
+    }
+    let pose = interpolate_pose(prev, current, alpha);
+    markers.push(Marker {
+        x: pose.x as f32,
+        z: pose.z as f32,
+        yaw: pose.yaw as f32,
+        role: MarkerRole::Player,
+    });
+    markers
+}
+
+/// Minimap markers for a race frame: every car in the current race snapshot,
+/// interpolated from the previous snapshot for smooth motion, with the
+/// viewer's own car as the yellow player arrow on top.
+fn race_markers(prev: &RaceSnapshot, current: &RaceSnapshot, alpha: f64) -> MarkerSet {
+    let mut markers = MarkerSet::EMPTY;
+    let mut player = None;
+    for (index, car) in current.cars.iter().enumerate() {
+        let prev_car = prev.cars.get(index).unwrap_or(car);
+        let pose = race_ui::interpolate_car_pose(prev_car, car, alpha);
+        let marker = Marker {
+            x: pose.x as f32,
+            z: pose.z as f32,
+            yaw: pose.yaw as f32,
+            role: if car.is_player {
+                MarkerRole::Player
+            } else {
+                MarkerRole::Opponent(car.team)
+            },
+        };
+        if car.is_player {
+            player = Some(marker);
+        } else {
+            markers.push(marker);
+        }
+    }
+    if let Some(player) = player {
+        markers.push(player);
+    }
+    markers
+}
+
+/// Markers matching the frame built from `prev`/`current` at blend `alpha`.
+fn frame_markers(
+    prev: &SessionSnapshot,
+    current: &SessionSnapshot,
+    prev_race: Option<&RaceSnapshot>,
+    current_race: Option<&RaceSnapshot>,
+    alpha: f64,
+) -> MarkerSet {
+    match (prev_race, current_race) {
+        (Some(prev_race), Some(current_race)) => race_markers(prev_race, current_race, alpha),
+        _ => solo_markers(prev, current, alpha),
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the HUD composer takes the view and current session state in one call"
@@ -1686,28 +1770,40 @@ fn write_frame(
     out.flush()
 }
 
-fn present_pending(
+/// Reads back one submitted slot, composites the minimap, encodes the frame
+/// and writes it with any changed HUD rows. Every 3D view presentation path
+/// goes through here so the minimap is drawn on every frame.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one presented frame needs the renderer, presenter, pixel buffer, minimap, slot, size, layout, markers and HUD rows"
+)]
+fn present_slot(
     renderer: &mut Renderer,
     presenter: &mut Presenter,
     pixels: &mut Vec<u8>,
-    pending: &Pending,
+    minimap: &mut Minimap<'_>,
+    slot: usize,
+    dims: (u32, u32),
+    layout: &Layout,
+    markers: &MarkerSet,
     top: Option<&str>,
     bottom: Option<&str>,
 ) -> Result<(), String> {
-    renderer.readback(pending.slot, pixels)?;
+    renderer.readback(slot, pixels)?;
+    minimap.compose(pixels, dims.0, dims.1, markers);
     let wire = presenter
         .encode(
             pixels,
             FrameSize {
-                width: pending.dims.0,
-                height: pending.dims.1,
-                cols: pending.layout.img_cols,
-                rows: pending.layout.img_rows,
+                width: dims.0,
+                height: dims.1,
+                cols: layout.img_cols,
+                rows: layout.img_rows,
             },
         )
         .map_err(|err| format!("3D view frame encode failed: {err}"))?;
     let mut out = io::stdout().lock();
-    write_frame(&mut out, &pending.layout, &wire, top, bottom)
+    write_frame(&mut out, layout, &wire, top, bottom)
         .map_err(|err| format!("terminal error: {err}"))
 }
 
@@ -2169,5 +2265,197 @@ mod tests {
         );
         assert_eq!(rgb(&instances[1]), team_palette(1, true).primary);
         assert_ne!(team_palette(1, true).primary, team_palette(0, true).primary);
+    }
+
+    #[test]
+    fn race_markers_cover_all_twenty_cars_and_draw_the_player_last() {
+        use super::race_markers;
+        use crate::render::minimap::MarkerRole;
+        use crate::session_ui::load_track;
+        use engine::SteeringCalibration;
+        use engine::TrackId;
+        use engine::car::Compound;
+        use engine::input::Preset;
+        use engine::race::{RaceConfig, RaceSession, SeatConfig};
+        let track = load_track(TrackId::Monza).expect("Monza pack loads");
+        let race = RaceSession::new(track.clone(), RaceConfig::default());
+        let snapshot = race.snapshot();
+        let markers = race_markers(&snapshot, &snapshot, 0.0);
+        let markers = markers.as_slice();
+        assert_eq!(markers.len(), engine::RACE_CAR_COUNT);
+        assert!(
+            matches!(markers[markers.len() - 1].role, MarkerRole::Player),
+            "player arrow is drawn last"
+        );
+        let mut teams = std::collections::BTreeSet::new();
+        for marker in &markers[..markers.len() - 1] {
+            match marker.role {
+                MarkerRole::Opponent(team) => {
+                    teams.insert(team);
+                }
+                other => panic!("expected an opponent dot, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            teams.len(),
+            engine::roster::TEAM_COUNT,
+            "all ten fictional team colours appear on a 20-car grid"
+        );
+
+        let seats = [
+            SeatConfig {
+                team: 0,
+                preset: Preset::Advanced,
+                calibration: SteeringCalibration::X,
+                compound: Compound::Medium,
+            },
+            SeatConfig {
+                team: 4,
+                preset: Preset::Advanced,
+                calibration: SteeringCalibration::X,
+                compound: Compound::Medium,
+            },
+        ];
+        let live = RaceSession::new_live(track, RaceConfig::default(), &seats);
+        let live_snapshot = live.snapshot();
+        let live_markers = race_markers(&live_snapshot, &live_snapshot, 0.0);
+        let live_markers = live_markers.as_slice();
+        assert_eq!(live_markers.len(), 2, "live race draws both human seats");
+        assert!(matches!(live_markers[0].role, MarkerRole::Opponent(4)));
+        assert!(matches!(live_markers[1].role, MarkerRole::Player));
+    }
+
+    #[test]
+    fn time_trial_markers_include_the_ghost_and_qualifying_shows_only_the_player() {
+        use super::frame_markers;
+        use crate::render::minimap::MarkerRole;
+        use crate::session_ui::load_track;
+        use engine::SteeringCalibration;
+        use engine::TrackId;
+        use engine::car::{Compound, WeatherPreset};
+        use engine::input::{ActionState, Preset};
+        use engine::log::InputLog;
+        use engine::qualifying::QualifyingSession;
+        use engine::race::RaceConfig;
+        use engine::session::{Session, SessionConfig};
+
+        let track = load_track(TrackId::Monza).expect("Monza pack loads");
+        let config = SessionConfig {
+            preset: Preset::Advanced,
+            calibration: SteeringCalibration::X,
+            substeps: 4,
+            seed: 130,
+            weather: WeatherPreset::Dry,
+            compound: Compound::Soft,
+        };
+        let mut session = Session::new(track.clone(), config);
+        let before = session.snapshot();
+        let ghost_log = InputLog {
+            preset: Preset::Advanced,
+            calibration: SteeringCalibration::X,
+            substeps: 4,
+            seed: 130,
+            track: TrackId::Monza,
+            weather: WeatherPreset::Dry,
+            compound: Compound::Medium,
+            actions: vec![ActionState::default(); 2],
+        };
+        session.attach_ghost(&ghost_log).expect("Ghost attaches");
+        let after = session.snapshot();
+        let markers = frame_markers(&before, &after, None, None, 0.0);
+        let markers = markers.as_slice();
+        assert_eq!(markers.len(), 2, "Time Trial draws the player and Ghost");
+        assert!(matches!(markers[0].role, MarkerRole::Ghost));
+        assert!(matches!(markers[1].role, MarkerRole::Player));
+
+        let qualifying = QualifyingSession::new(track, RaceConfig::default());
+        let snapshot = qualifying.snapshot();
+        let markers = frame_markers(&snapshot.player, &snapshot.player, None, None, 0.0);
+        let markers = markers.as_slice();
+        assert_eq!(markers.len(), 1, "Qualifying draws no AI positions");
+        assert!(matches!(markers[0].role, MarkerRole::Player));
+    }
+
+    #[test]
+    #[ignore = "renders minimap preview images to the temp directory with a GPU"]
+    fn minimap_preview_png() {
+        use super::{build_solo_instances, car_pose, frame_params, solo_markers};
+        use crate::render::Renderer;
+        use crate::render::camera::CameraRig;
+        use crate::render::car::CarMesh;
+        use crate::render::minimap::Minimap;
+        use crate::render::png::encode_png;
+        use crate::render::scenery::build_scenery;
+        use crate::session_ui::load_track;
+        use engine::SteeringCalibration;
+        use engine::TrackId;
+        use engine::car::{Compound, WeatherPreset};
+        use engine::input::{ActionState, Preset};
+        use engine::profile::Camera;
+        use engine::session::{Session, SessionConfig};
+
+        let (width, height) = (960u32, 540u32);
+        let dir = std::env::temp_dir().join("130r-minimap-preview");
+        std::fs::create_dir_all(&dir).expect("preview dir");
+        for id in TrackId::SHIPPED {
+            let track = load_track(id).expect("shipped track pack loads");
+            let config = SessionConfig {
+                preset: Preset::Advanced,
+                calibration: SteeringCalibration::X,
+                substeps: 4,
+                seed: 130,
+                weather: WeatherPreset::Dry,
+                compound: Compound::Medium,
+            };
+            let mut session = Session::new(track.clone(), config);
+            let throttle = ActionState::default().with(ActionState::THROTTLE, true);
+            for _ in 0..240 {
+                session.tick(throttle);
+            }
+            let snapshot = session.snapshot();
+            let world = build_scenery(&track);
+            let car_mesh = CarMesh::build();
+            let mut renderer = Renderer::new(width, height, &world, &car_mesh).expect("renderer");
+            let mut instances = Vec::new();
+            build_solo_instances(
+                &track,
+                &snapshot,
+                &snapshot,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0,
+                &mut instances,
+                &car_mesh,
+            );
+            let pose = car_pose(&track, &snapshot);
+            let rig = CameraRig::new(Camera::Chase);
+            let camera = rig.pose_now(
+                &pose,
+                (snapshot.speed_kmh / 3.6) as f32,
+                width as f32 / height as f32,
+            );
+            let params = frame_params(
+                &camera,
+                &instances,
+                1,
+                pose.position,
+                0.5,
+                WeatherPreset::Dry,
+                None,
+                0,
+            );
+            let mut pixels = Vec::new();
+            renderer.render_sync(&params, &mut pixels).expect("render");
+            let markers = solo_markers(&snapshot, &snapshot, 0.0);
+            let mut minimap = Minimap::new(&track);
+            minimap.compose(&mut pixels, width, height, &markers);
+            let png = encode_png(width, height, &pixels).expect("png");
+            let path = dir.join(format!("minimap-{}-preview.png", id.label()));
+            std::fs::write(&path, png).expect("write preview");
+            println!("{}", path.display());
+        }
     }
 }
