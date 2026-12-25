@@ -2794,14 +2794,21 @@ fn draw_bar(grid: &mut Grid, col: usize, row: usize, value: f64, width: usize, i
 pub(crate) fn status_line(
     state: PauseState,
     camera: Camera,
+    look_back: bool,
     bindings: &Bindings,
     keys: Keys,
 ) -> String {
     match state {
+        PauseState::Running if look_back => format!(
+            " Camera: Look back   release {} to return to {}",
+            key_label(bindings, keys, Action::LookBack),
+            camera.label()
+        ),
         PauseState::Running => format!(
-            " Camera: {}   {} cycles camera   resolution steps automatically",
+            " Camera: {}   {} cycles camera   hold {} Look back   resolution steps automatically",
             camera.label(),
-            key_label(bindings, keys, Action::CameraCycle)
+            key_label(bindings, keys, Action::CameraCycle),
+            key_label(bindings, keys, Action::LookBack),
         ),
         PauseState::Paused => format!(
             " PAUSED - session clock frozen.   {} resume   Q quit session",

@@ -138,7 +138,7 @@ Weather presets, Compounds, Tyre wear and Aero damage: [docs/tyres-weather.md](d
 
 ## Controls
 
-Both schemes are fixed presets chosen when you set up a session, and every default key can be rebound in **Settings → Key bindings** for the Beginner, Advanced and Arrow layouts. The key tables below show the default **Driving keys: WASD** setting.
+Both schemes are fixed presets chosen when you set up a session, and every default key can be rebound in **Settings → Key bindings** for the Beginner, Advanced and Arrow layouts. The key tables below show the default **Driving keys: WASD** setting. Profiles from older builds fill in the default **Look back** binding (`B`) when they load.
 
 ### Driving keys: WASD or Arrows
 
@@ -146,7 +146,7 @@ Both schemes are fixed presets chosen when you set up a session, and every defau
 
 - **WASD** (default): each scheme uses its own key layout; the tables below apply unchanged.
 - **Arrows + Advanced**: the whole Arrow layout drives — `↑` throttle, `↓` brake, `←`/`→` steering, and the other Advanced actions from the Arrow layout column.
-- **Arrows + Beginner**: throttle, brake and steering move to `↑`/`↓`/`←`/`→` from the Arrow layout, while Boost (`Space`), Pause (`Esc`) and Camera cycle (`C`) stay. No Advanced-only actions become active.
+- **Arrows + Beginner**: throttle, brake and steering move to `↑`/`↓`/`←`/`→` from the Arrow layout, while Boost (`Space`), Pause (`Esc`), Camera cycle (`C`) and Look back (`B`) stay. No Advanced-only actions become active.
 
 The Arrow layout column in **Settings → Key bindings** is editable. HUD hints, start guidance, pause/quit prompts and the 3D status line follow the active keys and show arrow glyphs (`↑ ↓ ← →`). The choice saves in the Player profile at once; profiles from older builds load as `WASD`.
 
@@ -173,6 +173,7 @@ The Arrow layout column in **Settings → Key bindings** is editable. HUD hints,
 | `R` | Reset to track | Returns the car to the centreline. Time Trial adds 5 s to the current lap; a race adds a +5 s race-time penalty. |
 | `\` | Pit limiter | Toggles the limiter on or off in Advanced. Caps throttle at the pit speed limit (80 km/h). Ignored in Beginner, where Pit Assist uses it automatically. |
 | `C` | Camera cycle | 3D view only: Chase camera → T-cam → Cockpit camera. |
+| `B` | Look back (hold) | 3D view only: hold to look back from ahead of your car at your own car and pursuing cars; release returns to the chosen camera. `C` still cycles the underlying camera while held. |
 | `Esc` | Pause | Solo sessions: freezes the clock; `Q` then `Y` confirms quitting. In a live multiplayer race `Esc` opens `Leave race? Y/N` instead. |
 | `Ctrl-C` | Quit | Quits the app at any time and restores the terminal. |
 | `H` | HUD detail | Bound and rebindable, but reserved: pressing it has no gameplay effect in v1. |
@@ -191,6 +192,7 @@ The HUD shows Active Aero state, Overtake Mode state (`OVERTAKE --`, `NEXT`, `RE
 | `Space` | Boost (hold) |
 | `Esc` | Pause |
 | `C` | Camera cycle (3D view) |
+| `B` | Look back (hold, 3D view) |
 
 Beginner switches on every driving aid and binds nothing else. Launch assist holds the car at 10,500 rpm on the grid and releases the clutch at lights out, so you can never jump start. Steering assist, slow pedal ramps, slip-limited pedal help, an automatic gearbox, full traction control, ABS and braking assist smooth the car; a coloured racing line is drawn on the track (and in the 3D view); Active Aero, Overtake Mode and energy deployment switch automatically while `Space` still gives Boost on demand. Off-track recovery rejoins you rolling after 1.0 s off the track. In the pit lane, Pit Assist drives the lane at the 80 km/h limit, brakes for your box, waits through the 2 s stop, fits the chosen Compound and repairs Aero damage.
 
@@ -198,13 +200,14 @@ Reverse in Beginner: bring the car to rest, keep holding `S` for 0.35 s and the 
 
 ### Held keys and key-release support
 
-At session startup 130R sends a short (200 ms) query asking the terminal to report key releases. In Ghostty 1.4+ and kitty the terminal answers, so a held key stays active until you release it — you can hold `W` and then hold `A` without losing throttle. In other terminals 130R falls back to a 250 ms auto-repeat timeout: each repeat keeps a key active, but once another key takes over the repeat stream the first key expires 250 ms later. For holding several keys at once, use Ghostty 1.4+ or kitty; `130r doctor` tells you which method your terminal uses.
+At session startup 130R sends a short (200 ms) query asking the terminal to report key releases. In Ghostty 1.4+ and kitty the terminal answers, so a held key stays active until you release it — you can hold `W` and then hold `A` without losing throttle. In other terminals 130R falls back to a 250 ms auto-repeat timeout: each repeat keeps a key active, but once another key takes over the repeat stream the first key expires 250 ms later. For holding several keys at once, use Ghostty 1.4+ or kitty; `130r doctor` tells you which method your terminal uses. Look back (`B`) uses the same rules: on a release-reporting terminal it stays active until `B` is released (with a 60 s safety cap), and on a legacy terminal it expires 250 ms after the last repeat. Pausing, confirming quit, losing window focus or opening the live `Leave race? Y/N` dialog clears it. Look back is render-only and never enters the simulation, input log, replay or multiplayer messages.
 
 ### Live multiplayer keys
 
 While racing online or on a LAN:
 
 - Driving keys follow your chosen scheme and **Settings → Driving keys** (`WASD` or `Arrows`).
+- In the 3D view, hold `B` for Look back; releasing returns to your chosen camera. Opening the leave dialog clears it.
 - `Esc` opens `Leave race? Y/N` without freezing the race. `Y` leaves, `N` or `Esc` keeps racing.
 - As host, leaving ends the race for everyone. As a client, leaving retires your seat as DNF while the race continues.
 - There is no pause in a live race. `Ctrl-C` quits the app at any time and cleans up the terminal, image and network connection.

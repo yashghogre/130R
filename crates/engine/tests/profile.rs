@@ -67,6 +67,7 @@ fn default_bindings_match_the_agreed_beginner_advanced_and_arrow_layouts() {
         (Action::Radio, Key::Char('T')),
         (Action::Pause, Key::Esc),
         (Action::CameraCycle, Key::Char('C')),
+        (Action::LookBack, Key::Char('B')),
     ];
     for (action, key) in advanced {
         assert_eq!(
@@ -95,6 +96,7 @@ fn default_bindings_match_the_agreed_beginner_advanced_and_arrow_layouts() {
         (Action::Boost, Key::Space),
         (Action::Pause, Key::Esc),
         (Action::CameraCycle, Key::Char('C')),
+        (Action::LookBack, Key::Char('B')),
     ];
     for (action, key) in beginner {
         assert_eq!(
@@ -103,6 +105,11 @@ fn default_bindings_match_the_agreed_beginner_advanced_and_arrow_layouts() {
             "Beginner {action:?}"
         );
     }
+    assert_eq!(
+        bindings.beginner.len(),
+        beginner.len(),
+        "Beginner binds only its reduced key set"
+    );
     let unbound_in_beginner = [
         Action::HalfThrottle,
         Action::HalfBrake,
@@ -310,6 +317,7 @@ fn wasd_driving_uses_the_scheme_layouts() {
         (Key::Space, Action::Boost),
         (Key::Esc, Action::Pause),
         (Key::Char('C'), Action::CameraCycle),
+        (Key::Char('B'), Action::LookBack),
     ];
     for (key, action) in beginner_keys {
         assert_eq!(
@@ -359,6 +367,7 @@ fn beginner_arrow_driving_keeps_only_the_reduced_beginner_keys() {
         (Action::Boost, Key::Space),
         (Action::Pause, Key::Esc),
         (Action::CameraCycle, Key::Char('C')),
+        (Action::LookBack, Key::Char('B')),
     ];
     for action in Action::ALL {
         let expected = beginner_actions
@@ -519,14 +528,14 @@ fn edited_arrow_layout_keys_drive_in_both_arrow_modes() {
 fn beginner_arrow_mode_keeps_beginner_keys_and_driving_wins_on_conflict() {
     let mut bindings = Bindings::default();
     bindings
-        .rebind(Layout::Beginner, Action::Boost, Key::Char('B'))
+        .rebind(Layout::Beginner, Action::Boost, Key::Char('V'))
         .unwrap();
     assert_eq!(
         bindings.active_key(Preset::Beginner, DrivingKeys::Arrows, Action::Boost),
-        Some(Key::Char('B'))
+        Some(Key::Char('V'))
     );
     assert_eq!(
-        bindings.active_action(Preset::Beginner, DrivingKeys::Arrows, Key::Char('B')),
+        bindings.active_action(Preset::Beginner, DrivingKeys::Arrows, Key::Char('V')),
         Some(Action::Boost)
     );
     assert_eq!(
@@ -701,6 +710,112 @@ fn rebinding_refuses_a_key_already_used_in_the_same_layout() {
         bindings.get(Layout::Beginner, Action::HalfThrottle),
         Some(Key::Char('H'))
     );
+
+    // Look back defaults to B in every layout and conflicts like any other key.
+    for layout in Layout::ALL {
+        assert_eq!(
+            bindings.get(layout, Action::LookBack),
+            Some(Key::Char('B')),
+            "Look back default in {layout:?}"
+        );
+        let conflict = bindings
+            .rebind(layout, Action::Throttle, Key::Char('B'))
+            .unwrap_err();
+        assert_eq!(
+            conflict,
+            BindingConflict {
+                key: Key::Char('B'),
+                action: Action::LookBack,
+            },
+            "Look back conflict in {layout:?}"
+        );
+    }
+}
+
+#[test]
+fn an_older_profile_without_look_back_bindings_loads_with_defaults_and_keeps_custom_keys() {
+    let temp = TempDir::new("older-look-back");
+    let dir = temp.path();
+
+    // A schema 3 profile saved before Look back existed has no look_back entry
+    // in any layout; it also keeps a custom Advanced Throttle key.
+    let mut bindings = Bindings::default();
+    bindings
+        .rebind(Layout::Advanced, Action::Throttle, Key::Char('K'))
+        .unwrap();
+    let mut value = serde_json::to_value(&bindings).unwrap();
+    for layout in ["beginner", "advanced", "arrows"] {
+        let map = value[layout]
+            .as_object_mut()
+            .expect("layout serializes as an object");
+        assert!(
+            map.remove("look_back").is_some(),
+            "test fixture starts from a build with Look back"
+        );
+    }
+    let legacy = format!(
+        "{{\n  \"schema_version\": 3,\n  \"name\": \"Yash\",\n  \"settings\": {{\"bindings\": {}}}\n}}\n",
+        serde_json::to_string(&value).unwrap()
+    );
+    fs::write(profile_path(dir), legacy).unwrap();
+
+    let loaded = Profile::load_from_dir(dir)
+        .unwrap()
+        .expect("legacy profile without look_back loads");
+    assert_eq!(loaded.schema_version, 3, "profile schema stays 3");
+    for layout in Layout::ALL {
+        assert_eq!(
+            loaded.settings.bindings.get(layout, Action::LookBack),
+            Some(Key::Char('B')),
+            "migrated Look back default in {layout:?}"
+        );
+    }
+    assert_eq!(
+        loaded
+            .settings
+            .bindings
+            .get(Layout::Advanced, Action::Throttle),
+        Some(Key::Char('K')),
+        "migration keeps custom keys"
+    );
+    assert_eq!(
+        loaded.settings.bindings.beginner.len(),
+        8,
+        "migration must not add unbound Advanced actions to Beginner"
+    );
+    for action in [
+        Action::HalfThrottle,
+        Action::HalfBrake,
+        Action::GearUp,
+        Action::GearDown,
+        Action::OvertakeMode,
+        Action::ActiveAero,
+        Action::MfdOpen,
+    ] {
+        assert_eq!(
+            loaded.settings.bindings.get(Layout::Beginner, action),
+            None,
+            "Beginner must stay without {action:?}"
+        );
+    }
+
+    // A rebound Look back key is preserved on the next load.
+    let mut saved = loaded;
+    saved
+        .settings
+        .bindings
+        .rebind(Layout::Advanced, Action::LookBack, Key::Char('V'))
+        .unwrap();
+    saved.save_to_dir(dir).unwrap();
+    let reloaded = Profile::load_from_dir(dir).unwrap().expect("profile loads");
+    assert_eq!(
+        reloaded
+            .settings
+            .bindings
+            .get(Layout::Advanced, Action::LookBack),
+        Some(Key::Char('V'))
+    );
+    assert_eq!(reloaded.schema_version, 3);
 }
 
 #[test]

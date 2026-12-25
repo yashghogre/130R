@@ -1178,6 +1178,7 @@ fn default_advanced_keys_cover_the_2026_controls_and_are_rebindable() {
         (Action::MfdAdjustUp, Key::Char('.')),
         (Action::MfdSelectUp, Key::Char(';')),
         (Action::MfdSelectDown, Key::Char('\'')),
+        (Action::LookBack, Key::Char('B')),
     ];
     for (action, key) in expected {
         assert_eq!(
@@ -1208,4 +1209,8 @@ fn default_advanced_keys_cover_the_2026_controls_and_are_rebindable() {
         .rebind(Layout::Advanced, Action::ActiveAero, Key::Char('V'))
         .expect_err("V is now Overtake Mode");
     assert_eq!(conflict.action, Action::OvertakeMode);
+    let conflict = bindings
+        .rebind(Layout::Advanced, Action::Throttle, Key::Char('B'))
+        .expect_err("B is Look back");
+    assert_eq!(conflict.action, Action::LookBack);
 }

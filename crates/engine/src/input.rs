@@ -47,11 +47,12 @@ pub enum Action {
     Radio,
     Pause,
     CameraCycle,
+    LookBack,
 }
 
 impl Action {
     /// Every canonical action, in the order Settings lists them.
-    pub const ALL: [Action; 26] = [
+    pub const ALL: [Action; 27] = [
         Action::Throttle,
         Action::Brake,
         Action::SteerLeft,
@@ -78,6 +79,7 @@ impl Action {
         Action::Radio,
         Action::Pause,
         Action::CameraCycle,
+        Action::LookBack,
     ];
 
     /// Name shown to the player in Settings.
@@ -109,6 +111,7 @@ impl Action {
             Action::Radio => "Radio",
             Action::Pause => "Pause",
             Action::CameraCycle => "Camera cycle",
+            Action::LookBack => "Look back",
         }
     }
 }
@@ -278,6 +281,7 @@ fn default_key(layout: Layout, action: Action) -> Option<Key> {
             Boost => Some(Key::Space),
             Pause => Some(Key::Esc),
             CameraCycle => Some(Key::Char('C')),
+            LookBack => Some(Key::Char('B')),
             _ => None,
         },
         Layout::Advanced => match action {
@@ -307,6 +311,7 @@ fn default_key(layout: Layout, action: Action) -> Option<Key> {
             Radio => Some(Key::Char('T')),
             Pause => Some(Key::Esc),
             CameraCycle => Some(Key::Char('C')),
+            LookBack => Some(Key::Char('B')),
         },
         // The arrow layout moves the driving keys onto the arrow keys and keeps the rest.
         Layout::Arrows => match action {
@@ -338,6 +343,23 @@ impl Bindings {
 
     pub fn get(&self, layout: Layout, action: Action) -> Option<Key> {
         self.map(layout).get(&action).copied()
+    }
+
+    /// Fills actions missing from a loaded layout with that layout's default
+    /// key. Older profiles predate newly added actions such as Look back;
+    /// Advanced-only actions stay unbound in Beginner because they have no
+    /// Beginner default.
+    pub fn fill_missing_defaults(&mut self) {
+        for layout in Layout::ALL {
+            let map = self.map_mut(layout);
+            for action in Action::ALL {
+                if !map.contains_key(&action)
+                    && let Some(key) = default_key(layout, action)
+                {
+                    map.insert(action, key);
+                }
+            }
+        }
     }
 
     /// Binds `key` to `action` in `layout`, refusing a key already bound to a
