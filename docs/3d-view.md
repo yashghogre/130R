@@ -383,7 +383,11 @@ exactly like Quick Race.
   markers have dark outlines, and only those pixels change inside a small
   top-right square (side length frame height / 6: 60 px at 640×360, 90 px at
   960×540, 120 px at 1280×720; margin frame height / 48: 7, 11 and 15 px),
-  clipped inside the image. Two map modes:
+  clipped inside the image. The whole overlay is rasterised at 4x panel
+  resolution in a reused transparent scratch buffer and box-downsampled with
+  premultiplied alpha before blending over the frame, keeping thin lines,
+  ticks, dots and arrow edges smooth without dark halos; the cached full-map
+  tile is built the same way and stored downsampled. Two map modes:
   - **Local zoomed (default):** heading-up map following the player, with the
     yellow player arrow fixed pointing up at 70% down the panel so more of the
     panel shows the road ahead. About 325 m ahead, 115 m behind and 220 m to
@@ -410,10 +414,12 @@ exactly like Quick Race.
   tile and buffers without allocating; minimap state is render-only and never
   feeds the simulation, input logs or multiplayer messages. The gallery and
   showroom call `Renderer` directly and remain unchanged, and Textmode keeps
-  its full `TrackMap` playfield. Unit tests cover transparent blending, panel
-  placement, local heading-up projection and clipping, full-map mapping/bounds
-  and 90° auto-rotation, yaw to screen heading, marker colours/overdraw/
-  clipping, mode toggling and outside-panel pixels; fake-Kitty PTY temp-file
+  its full `TrackMap` playfield. Unit tests cover transparent blending,
+  supersampled partial coverage and premultiplied-alpha downsampling without
+  dark halos, panel placement, local heading-up projection and clipping,
+  full-map mapping/bounds and 90° auto-rotation, yaw to screen heading, marker
+  colours/overdraw/clipping, mode toggling, scratch reuse determinism,
+  downsampled cached tiles and outside-panel pixels; fake-Kitty PTY temp-file
   pixel tests check the default local overlay and the `M` toggle in a real
   960×540 frame.
 
