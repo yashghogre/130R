@@ -375,6 +375,53 @@ exactly like Quick Race.
   Compound and Aero damage); the session keeps running. Pause and quit
   confirmation text replaces the status row. See [controls.md](controls.md),
   [tyres-weather.md](tyres-weather.md) and [pit-damage.md](pit-damage.md).
+- **Minimap overlay (`src/render/minimap.rs`, composited in `src/view3d.rs`):**
+  drawn inside the 3D image as RGBA pixels after GPU readback and before the
+  presenter encodes the frame, so it adds no terminal HUD rows. It blends
+  transparently over the game view with no panel box or background fill: the
+  track is a light line over a dark semi-transparent under-stroke, ticks and
+  markers have dark outlines, and only those pixels change inside a small
+  top-right square (side length frame height / 6: 60 px at 640×360, 90 px at
+  960×540, 120 px at 1280×720; margin frame height / 48: 7, 11 and 15 px),
+  clipped inside the image. The whole overlay is rasterised at 4x panel
+  resolution in a reused transparent scratch buffer and box-downsampled with
+  premultiplied alpha before blending over the frame, keeping thin lines,
+  ticks, dots and arrow edges smooth without dark halos; the cached full-map
+  tile is built the same way and stored downsampled. Two map modes:
+  - **Local zoomed (default):** heading-up map following the player, with the
+    yellow player arrow fixed pointing up at 70% down the panel so more of the
+    panel shows the road ahead. About 325 m ahead, 115 m behind and 220 m to
+    each side are visible at one uniform scale; the centreline path,
+    start/finish and sector ticks are drawn from the cached centreline frames
+    every frame without heap allocation, and opponents and the Ghost transform
+    into the same frame and clip to the panel.
+  - **Full circuit:** the whole-circuit north-up map, rotated 90° for tall
+    circuits (Monza, Buddh and Monaco) using the same fit comparison as the
+    Textmode `TrackMap`, with the player arrow rotating by heading. Its
+    transparent tile (centreline outline, white start/finish tick and cyan
+    sector ticks from the pack's `sectors`) is cached per frame size and
+    rebuilt only when the resolution tier changes.
+  Pressing plain `M` (`m`/`M` Press; repeat and release ignored) toggles local
+  zoomed ↔ full map as a transient 3D-view state, defaulting to local zoomed
+  each session; it adds no engine `Action` or Player profile binding. Every
+  frame stamps the yellow player heading arrow, an icy-blue Ghost dot in Time
+  Trial, and team-coloured dots for every opponent (all 20 cars in Quick Race,
+  Grand Prix, Career and live Multiplayer); Qualifying shows the player only,
+  with no AI positions. Pit lane and pit boxes are omitted at this scale.
+  Markers interpolate from the same `(prev, current, alpha)` snapshots as the
+  rendered cars and travel in the pending frame slot as fixed `Copy` arrays, so
+  the minimap presented with a frame matches that frame. Normal frames reuse the
+  tile and buffers without allocating; minimap state is render-only and never
+  feeds the simulation, input logs or multiplayer messages. The gallery and
+  showroom call `Renderer` directly and remain unchanged, and Textmode keeps
+  its full `TrackMap` playfield. Unit tests cover transparent blending,
+  supersampled partial coverage and premultiplied-alpha downsampling without
+  dark halos, panel placement, local heading-up projection and clipping,
+  full-map mapping/bounds and 90° auto-rotation, yaw to screen heading, marker
+  colours/overdraw/clipping, mode toggling, scratch reuse determinism,
+  downsampled cached tiles and outside-panel pixels; fake-Kitty PTY temp-file
+  pixel tests check the default local overlay and the `M` toggle in a real
+  960×540 frame.
 
 ## Showroom hero (Paddock opening screens)
 
@@ -516,7 +563,8 @@ Committed samples live in [`docs/screenshots/3d-view/`](screenshots/3d-view/).
 They are visual review aids, not pass/fail tests. Gallery cars use the fixed
 render-frame steering value `steer_rad = 0.08` (positive-right under the
 documented `CarVisual::steer_rad` convention), so the existing PNG images stay
-valid after the simulation-to-render sign flip.
+valid after the simulation-to-render sign flip. Gallery frames call `Renderer`
+directly and have no minimap overlay, so the committed PNG files are unchanged.
 
 The Time Trial circuit picker lists all five shipped circuits (Monza, Buddh,
 COTA, Suzuka and Monaco), and every one is covered by the gallery and the PTY
