@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use engine::AeroMode;
 use engine::car::WeatherPreset;
@@ -856,6 +856,17 @@ fn run_loop(
                         }
                         quit = Some(SessionOutcome::QuitApp);
                         break;
+                    }
+                    // Transient 3D view toggle: plain M press switches between
+                    // the local zoomed map and the full circuit map. Repeat and
+                    // release events are ignored; no engine action is bound.
+                    let plain_map_toggle = key.kind == KeyEventKind::Press
+                        && matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M'))
+                        && !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT);
+                    if plain_map_toggle {
+                        minimap.toggle_mode();
+                        continue;
                     }
                     if live {
                         if session_ui::handle_live_key(
@@ -2390,7 +2401,7 @@ mod tests {
         use engine::SteeringCalibration;
         use engine::TrackId;
         use engine::car::{Compound, WeatherPreset};
-        use engine::input::{ActionState, Preset};
+        use engine::input::Preset;
         use engine::profile::Camera;
         use engine::session::{Session, SessionConfig};
 
@@ -2408,10 +2419,9 @@ mod tests {
                 compound: Compound::Medium,
             };
             let mut session = Session::new(track.clone(), config);
-            let throttle = ActionState::default().with(ActionState::THROTTLE, true);
-            for _ in 0..240 {
-                session.tick(throttle);
-            }
+            let frame = track.frame(track.length_m() * 0.33);
+            let yaw = frame.tangent_z.atan2(frame.tangent_x);
+            session.place_car(frame.x, frame.z, yaw, 45.0, 4);
             let snapshot = session.snapshot();
             let world = build_scenery(&track);
             let car_mesh = CarMesh::build();
@@ -2447,15 +2457,23 @@ mod tests {
                 None,
                 0,
             );
-            let mut pixels = Vec::new();
-            renderer.render_sync(&params, &mut pixels).expect("render");
+            let mut rendered = Vec::new();
+            renderer
+                .render_sync(&params, &mut rendered)
+                .expect("render");
             let markers = solo_markers(&snapshot, &snapshot, 0.0);
             let mut minimap = Minimap::new(&track);
-            minimap.compose(&mut pixels, width, height, &markers);
-            let png = encode_png(width, height, &pixels).expect("png");
-            let path = dir.join(format!("minimap-{}-preview.png", id.label()));
-            std::fs::write(&path, png).expect("write preview");
-            println!("{}", path.display());
+            for (toggle, suffix) in [(false, "local"), (true, "full")] {
+                if toggle {
+                    minimap.toggle_mode();
+                }
+                let mut pixels = rendered.clone();
+                minimap.compose(&mut pixels, width, height, &markers);
+                let png = encode_png(width, height, &pixels).expect("png");
+                let path = dir.join(format!("minimap-{}-{suffix}-preview.png", id.label()));
+                std::fs::write(&path, png).expect("write preview");
+                println!("{}", path.display());
+            }
         }
     }
 }

@@ -1237,17 +1237,23 @@ fn bench_hook_writes_frame_stats_and_exits_on_its_own() {
     );
 }
 
-/// Counts dark panel pixels, bright track/ticks and yellow player-arrow pixels
-/// inside the top-right minimap rectangle of a 3D view frame.
+/// Top-right minimap square for a 3D view frame (`height / 6` side, small margin).
+fn minimap_rect(width: u32, height: u32) -> (u32, u32, u32) {
+    let side = height / 6;
+    let margin = height / 48;
+    (width - side - margin, margin, side)
+}
+
+/// Counts dark under-stroke and yellow player-arrow pixels inside the
+/// transparent top-right minimap rectangle of a 3D view frame.
 fn minimap_panel_counts(pixels: &[u8], width: u32, height: u32) -> (usize, usize, usize, usize) {
-    let side = height / 4;
-    let margin = height / 40;
-    let x0 = width - side - margin;
-    let y0 = margin;
+    let (x0, y0, side) = minimap_rect(width, height);
     let mut area = 0usize;
     let mut dark = 0usize;
-    let mut bright = 0usize;
     let mut yellow = 0usize;
+    let mut yellow_near_anchor = 0usize;
+    let anchor_x = x0 as i32 + (side / 2) as i32;
+    let anchor_y = y0 as i32 + (side as f32 * 0.70) as i32;
     for y in y0..y0 + side {
         for x in x0..x0 + side {
             let index = ((y * width + x) * 4) as usize;
@@ -1257,19 +1263,42 @@ fn minimap_panel_counts(pixels: &[u8], width: u32, height: u32) -> (usize, usize
             if luminance < 180 {
                 dark += 1;
             }
-            if luminance > 420 {
-                bright += 1;
-            }
             if r > 170 && g > 140 && b < 120 && r > b + 70 {
                 yellow += 1;
+                let dx = x as i32 - anchor_x;
+                let dy = y as i32 - anchor_y;
+                if dx.abs() <= 12 && dy.abs() <= 12 {
+                    yellow_near_anchor += 1;
+                }
             }
         }
     }
-    (area, dark, bright, yellow)
+    (area, dark, yellow, yellow_near_anchor)
+}
+
+/// Copies the minimap crop out of a 960x540 RGBA frame for mode comparison.
+fn minimap_crop(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let (x0, y0, side) = minimap_rect(width, height);
+    let mut out = Vec::with_capacity((side * side * 4) as usize);
+    for y in y0..y0 + side {
+        let start = ((y * width + x0) * 4) as usize;
+        out.extend_from_slice(&pixels[start..start + (side * 4) as usize]);
+    }
+    out
+}
+
+fn crop_changed_pixels(before: &[u8], after: &[u8]) -> usize {
+    let before = before.as_chunks::<4>().0;
+    let after = after.as_chunks::<4>().0;
+    before
+        .iter()
+        .zip(after.iter())
+        .filter(|(a, b)| (0..3).any(|channel| a[channel].abs_diff(b[channel]) > 8))
+        .count()
 }
 
 #[test]
-fn time_trial_minimap_draws_in_the_top_right_of_a_real_frame() {
+fn time_trial_minimap_draws_transparently_in_the_top_right_of_a_real_frame() {
     let dir = TempDir::new("minimap-pty");
     let tmp = TempDir::new("minimap-tmp");
     let config = dir.path().to_str().expect("utf-8 config dir");
@@ -1288,19 +1317,35 @@ fn time_trial_minimap_draws_in_the_top_right_of_a_real_frame() {
         .expect("a real 3D view temp-file frame is readable");
     assert!(header.contains("t=t,i=1,C=1"), "frame header: {header}");
     assert_eq!(pixels.len(), 960 * 540 * 4);
-    let (area, dark, bright, yellow) = minimap_panel_counts(&pixels, 960, 540);
+    let (x0, y0, side) = minimap_rect(960, 540);
+    assert_eq!((x0, y0, side), (859, 11, 90));
+    let (area, dark, yellow, yellow_near_anchor) = minimap_panel_counts(&pixels, 960, 540);
     assert!(
-        dark * 100 >= area * 85,
-        "minimap panel should be dark: dark={dark}/{area}"
+        dark > 10,
+        "minimap dark under-stroke/marker outlines should be visible: dark={dark}"
     );
     assert!(
-        bright > 40,
-        "minimap track outline and ticks should be visible: bright={bright}"
+        dark * 100 < area * 35,
+        "minimap must be transparent with no dark panel fill: dark={dark}/{area}"
     );
     assert!(
         yellow > 4,
         "yellow player arrow should appear inside the panel: yellow={yellow}"
     );
+    assert!(
+        yellow_near_anchor > 2,
+        "default local map should place the upward player arrow below centre: {yellow_near_anchor}"
+    );
+    // Sky corner pixels stay visible through the transparent overlay.
+    for (x, y) in [(x0 + 2, y0 + 2), (x0 + side - 3, y0 + 2)] {
+        let index = ((y * 960 + x) * 4) as usize;
+        let luminance =
+            u32::from(pixels[index]) + u32::from(pixels[index + 1]) + u32::from(pixels[index + 2]);
+        assert!(
+            luminance > 250,
+            "corner ({x}, {y}) should remain the sky view, luminance={luminance}"
+        );
+    }
     // The terminal HUD rows stay as text around the image.
     session.wait_for_screen(&["SPEED", "130R | Monza | Time Trial | Advanced"]);
     session.send(&[0x03]);
@@ -1312,6 +1357,54 @@ fn time_trial_minimap_draws_in_the_top_right_of_a_real_frame() {
     assert!(
         leftovers.is_empty(),
         "minimap run left temp frames behind: {leftovers:?}"
+    );
+}
+
+#[test]
+fn m_toggles_between_the_local_and_full_minimap_in_the_3d_view() {
+    let dir = TempDir::new("minimap-toggle");
+    let tmp = TempDir::new("minimap-toggle-tmp");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let tmp_text = tmp.path().to_str().expect("utf-8 tmp dir");
+    let mut env = kitty_env(config);
+    env.extend([
+        ("130R_AUTOSTART", "1"),
+        ("130R_TRANSPORT", "tmpfile"),
+        ("TMPDIR", tmp_text),
+    ]);
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+    session.wait_for_raw("readable local minimap frame", |raw| {
+        latest_tmpfile_frame(raw, "s=960,v=540").is_some()
+    });
+    let (_, before) = latest_tmpfile_frame(&session.raw, "s=960,v=540")
+        .expect("initial 3D view frame is readable");
+    let before_crop = minimap_crop(&before, 960, 540);
+
+    let mark = session.raw.len();
+    session.send(b"m");
+    session.wait_for_raw("readable full minimap frame after M", |raw| {
+        raw.len() > mark && latest_tmpfile_frame(&raw[mark..], "s=960,v=540").is_some()
+    });
+    let (_, after) = latest_tmpfile_frame(&session.raw[mark..], "s=960,v=540")
+        .expect("frame after M is readable");
+    let after_crop = minimap_crop(&after, 960, 540);
+    let changed = crop_changed_pixels(&before_crop, &after_crop);
+    assert!(
+        changed > 100,
+        "M should switch the minimap from local zoom to the full map: changed={changed}"
+    );
+
+    // The session keeps running normally after the transient toggle.
+    session.wait_for_screen(&["SPEED", "GEAR", "130R | Monza | Time Trial | Advanced"]);
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+    let leftovers = frame_temp_leftovers(tmp.path());
+    assert!(
+        leftovers.is_empty(),
+        "toggle run left temp frames behind: {leftovers:?}"
     );
 }
 

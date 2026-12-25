@@ -1,45 +1,86 @@
 //! CPU minimap overlay drawn inside the 3D view image after GPU readback.
 //!
-//! The static track tile (dark panel, centreline outline, start/finish and
-//! sector ticks) is cached per frame size and rebuilt only when the
-//! resolution tier changes. Each frame copies that tile into the top-right
-//! corner of the RGBA buffer and stamps fixed-size, `Copy` markers on top:
-//! the yellow player arrow, icy-blue Ghost dot and team-coloured AI dots.
-//! Render-only: no simulation, input or multiplayer state reads this module.
+//! Blend style is transparent: no panel box or opaque background, just a
+//! light track line over a dark semi-transparent under-stroke and markers
+//! with dark outlines. The default mode is a heading-up local zoom following
+//! the player, with the player arrow fixed pointing up below centre; the full
+//! whole-circuit map (north-up, rotated 90 degrees for tall circuits) is the
+//! second mode, toggled with `M` in `view3d.rs`.
+//!
+//! The static full-map tile is cached per frame size and rebuilt only when
+//! the resolution tier changes. The local path is drawn from the cached
+//! centreline frames every frame with no heap allocation. Markers are fixed
+//! `Copy` arrays carried with the pending frame so the minimap aligns with
+//! the frame it is drawn on. Render-only: no simulation, input or multiplayer
+//! state reads this module.
 
 use std::f32::consts::FRAC_PI_2;
 
-use engine::track::TrackGeometry;
+use engine::track::{Frame, TrackGeometry};
 
 use crate::textmode::{INK_CAR, INK_GHOST, INK_SECTOR, INK_START, Ink, team_ink};
 
 /// Largest marker count in one frame: a 20-car race grid.
 pub const MAX_MARKERS: usize = 20;
-/// Panel side as a fraction of frame height (`frame_height / 4`).
-const PANEL_HEIGHT_DIVISOR: u32 = 4;
-/// Panel margin from the top and right image edges (`frame_height / 40`).
-const PANEL_MARGIN_DIVISOR: u32 = 40;
+/// Panel side as a fraction of frame height (`frame_height / 6`).
+const PANEL_HEIGHT_DIVISOR: u32 = 6;
+/// Panel margin from the top and right image edges (`frame_height / 48`).
+const PANEL_MARGIN_DIVISOR: u32 = 48;
 /// Inner map padding as a fraction of the panel side.
-const PANEL_PADDING_FRACTION: f32 = 0.09;
+const PANEL_PADDING_FRACTION: f32 = 0.08;
 /// Smallest map padding inside the panel, pixels.
 const MIN_PANEL_PADDING_PX: f32 = 2.0;
 /// Largest share of the panel side used for padding on one side.
 const MAX_PANEL_PADDING_FRACTION: f32 = 0.25;
-/// Map stroke thickness relative to panel side (1.4-3 px across tiers).
-const STROKE_DIVISOR: f32 = 64.0;
-/// Dot radius relative to panel side (2.0-3.4 px across tiers).
-const DOT_RADIUS_DIVISOR: f32 = 54.0;
-/// Player arrow length relative to panel side (5-11 px across tiers).
-const ARROW_SIZE_FRACTION: f32 = 0.065;
+/// Light track stroke thickness relative to panel side.
+const STROKE_DIVISOR: f32 = 70.0;
+/// Smallest light track stroke, pixels.
+const MIN_STROKE_PX: f32 = 1.1;
+/// Largest light track stroke, pixels.
+const MAX_STROKE_PX: f32 = 2.0;
+/// Extra thickness of the dark translucent under-stroke, pixels.
+const UNDER_STROKE_EXTRA_PX: f32 = 1.5;
+/// Dot radius relative to panel side.
+const DOT_RADIUS_DIVISOR: f32 = 45.0;
+/// Smallest dot radius, pixels.
+const MIN_DOT_RADIUS_PX: f32 = 1.8;
+/// Largest dot radius, pixels.
+const MAX_DOT_RADIUS_PX: f32 = 2.8;
+/// Dark outline width around every marker, pixels.
+const MARKER_OUTLINE_PX: f32 = 1.2;
+/// Player arrow length relative to panel side.
+const ARROW_SIZE_FRACTION: f32 = 0.075;
+/// Smallest player arrow length, pixels.
+const MIN_ARROW_SIZE_PX: f32 = 5.0;
+/// Largest player arrow length, pixels.
+const MAX_ARROW_SIZE_PX: f32 = 9.0;
 /// Anti-aliasing sub-samples per axis for the player arrow triangle.
 const ARROW_SUPERSAMPLE: usize = 4;
+/// Player anchor from the panel top in local mode: 70% down the panel.
+const LOCAL_PLAYER_SCREEN_Y: f32 = 0.70;
+/// Local zoomed map: metres visible above (ahead of) the player.
+const LOCAL_AHEAD_M: f32 = 320.0;
+/// Local zoomed map: metres visible below (behind) the player.
+const LOCAL_BEHIND_M: f32 = 110.0;
+/// Local zoomed map: metres visible from centreline to each side.
+const LOCAL_HALF_WIDTH_M: f32 = 220.0;
 
-/// Dark translucent panel background.
-const PANEL_BG: [u8; 4] = [8, 12, 20, 235];
-/// Subtle slate panel border.
-const PANEL_BORDER: [u8; 4] = [88, 104, 130, 255];
-/// Track centreline outline on the dark panel.
-const TRACK_INK: [u8; 4] = [196, 206, 222, 255];
+/// Dark translucent under-stroke behind the light track line.
+const TRACK_UNDER: [u8; 4] = [4, 7, 12, 200];
+/// Light track line blended straight over the game view.
+const TRACK_LINE: [u8; 4] = [232, 238, 246, 245];
+/// Dark outline/shadow behind every marker.
+const MARKER_UNDER: [u8; 4] = [4, 6, 10, 215];
+
+/// Which minimap view the 3D view is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MapMode {
+    /// Heading-up local zoom following the player (default).
+    #[default]
+    LocalZoomed,
+    /// Whole-circuit north-up map, rotated 90 degrees for tall circuits.
+    Full,
+}
 
 /// One marker drawn on the minimap.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -131,16 +172,22 @@ impl PanelRect {
     }
 }
 
-/// How world axes map onto the panel: North-up keeps +z (north) at the top;
-/// Rotated turns the map a quarter turn so a tall circuit runs across the
-/// panel, exactly like the wide-terminal Textmode map.
+/// How world axes map onto the full map: North-up keeps +z (north) at the
+/// top; Rotated turns the map a quarter turn so a tall circuit runs across
+/// the panel, exactly like the wide-terminal Textmode map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Orientation {
     NorthUp,
     Rotated,
 }
 
-/// World-metres to panel-pixel mapping for one frame size.
+fn map_padding(side: f32) -> f32 {
+    (side * PANEL_PADDING_FRACTION)
+        .max(MIN_PANEL_PADDING_PX)
+        .min(side * MAX_PANEL_PADDING_FRACTION)
+}
+
+/// World-metres to panel-pixel mapping for the full circuit map.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MapTransform {
     pub rect: PanelRect,
@@ -184,9 +231,7 @@ impl MapTransform {
         let x_range = (max_x - min_x).max(1.0);
         let z_range = (max_z - min_z).max(1.0);
         let side = rect.side as f32;
-        let pad = (side * PANEL_PADDING_FRACTION)
-            .max(MIN_PANEL_PADDING_PX)
-            .min(side * MAX_PANEL_PADDING_FRACTION);
+        let pad = map_padding(side);
         let avail = (side - 2.0 * pad).max(1.0);
         let north_required = (x_range / avail).max(z_range / avail);
         let rotated_required = (z_range / avail).max(x_range / avail);
@@ -240,12 +285,97 @@ impl MapTransform {
     }
 }
 
+/// Heading-up local map transform around the player: the player sits at 70%
+/// down the panel with the heading pointing up, showing about 325 m ahead,
+/// 115 m behind and 220 m to each side so the next corner stays in view.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalTransform {
+    pub rect: PanelRect,
+    pub scale: f32,
+    anchor_x: f32,
+    anchor_y: f32,
+    player_x: f32,
+    player_z: f32,
+    sin_yaw: f32,
+    cos_yaw: f32,
+}
+
+impl LocalTransform {
+    pub fn for_player(rect: PanelRect, x: f32, z: f32, yaw: f32) -> Self {
+        let side = rect.side as f32;
+        let pad = map_padding(side);
+        let anchor_x = side * 0.5;
+        let anchor_y = side * LOCAL_PLAYER_SCREEN_Y;
+        let ahead_avail = (anchor_y - pad).max(1.0);
+        let behind_avail = (side - pad - anchor_y).max(1.0);
+        let lateral_avail = (side * 0.5 - pad).max(1.0);
+        let scale = (ahead_avail / LOCAL_AHEAD_M)
+            .min(behind_avail / LOCAL_BEHIND_M)
+            .min(lateral_avail / LOCAL_HALF_WIDTH_M)
+            .max(1e-6);
+        let (sin_yaw, cos_yaw) = yaw.sin_cos();
+        Self {
+            rect,
+            scale,
+            anchor_x,
+            anchor_y,
+            player_x: x,
+            player_z: z,
+            sin_yaw,
+            cos_yaw,
+        }
+    }
+
+    /// Panel-local anchor of the fixed upward player arrow.
+    pub fn anchor_local(&self) -> (f32, f32) {
+        (self.anchor_x, self.anchor_y)
+    }
+
+    /// Frame pixel anchor of the fixed upward player arrow.
+    pub fn anchor_frame(&self) -> (f32, f32) {
+        let (local_x, local_y) = self.anchor_local();
+        (self.rect.x as f32 + local_x, self.rect.y as f32 + local_y)
+    }
+
+    /// World position to panel-local pixel coordinates. Right of the player's
+    /// heading is screen right; ahead is screen up.
+    pub fn world_to_local(&self, x: f32, z: f32) -> (f32, f32) {
+        let dx = x - self.player_x;
+        let dz = z - self.player_z;
+        let forward = dx * self.cos_yaw + dz * self.sin_yaw;
+        let right = dx * self.sin_yaw - dz * self.cos_yaw;
+        (
+            self.anchor_x + right * self.scale,
+            self.anchor_y - forward * self.scale,
+        )
+    }
+
+    /// World position to frame pixel coordinates.
+    pub fn world_to_frame(&self, x: f32, z: f32) -> (f32, f32) {
+        let (local_x, local_y) = self.world_to_local(x, z);
+        (self.rect.x as f32 + local_x, self.rect.y as f32 + local_y)
+    }
+
+    /// Unit pixel direction (screen right, screen down) of a world direction.
+    pub fn direction_to_local(&self, dx: f32, dz: f32) -> (f32, f32) {
+        let forward = dx * self.cos_yaw + dz * self.sin_yaw;
+        let right = dx * self.sin_yaw - dz * self.cos_yaw;
+        let length = (forward * forward + right * right).sqrt();
+        if length > 1e-6 {
+            (right / length, -forward / length)
+        } else {
+            (0.0, -1.0)
+        }
+    }
+}
+
 struct CachedTile {
     width: u32,
     height: u32,
     rect: PanelRect,
     transform: MapTransform,
     tile: Vec<u8>,
+    stroke_px: f32,
     dot_radius: f32,
     arrow_size: f32,
 }
@@ -255,16 +385,31 @@ struct CachedTile {
 pub struct Minimap<'a> {
     track: &'a TrackGeometry,
     cache: Option<CachedTile>,
+    mode: MapMode,
 }
 
 impl<'a> Minimap<'a> {
+    /// Starts in the default heading-up local zoomed map mode.
     pub fn new(track: &'a TrackGeometry) -> Self {
-        Self { track, cache: None }
+        Self {
+            track,
+            cache: None,
+            mode: MapMode::LocalZoomed,
+        }
+    }
+
+    /// Switches between the local zoomed map and the full circuit map.
+    pub fn toggle_mode(&mut self) {
+        self.mode = match self.mode {
+            MapMode::LocalZoomed => MapMode::Full,
+            MapMode::Full => MapMode::LocalZoomed,
+        };
     }
 
     /// Draws the minimap and its markers over a `width`×`height` RGBA frame.
-    /// Pixels outside the panel rectangle are never modified. Allocates only
-    /// when the frame size changes (the cached track tile is rebuilt).
+    /// No background is filled: pixels outside the panel rectangle are never
+    /// modified, and inside it only track lines and markers are blended over
+    /// the game view. Allocates only when the frame size changes.
     pub fn compose(&mut self, pixels: &mut [u8], width: u32, height: u32, markers: &MarkerSet) {
         if width == 0 || height == 0 || pixels.len() != width as usize * height as usize * 4 {
             return;
@@ -278,36 +423,45 @@ impl<'a> Minimap<'a> {
                 return;
             };
             let transform = MapTransform::for_track(self.track, rect);
-            let tile = build_tile(self.track, &transform);
             let side = rect.side as f32;
+            let stroke_px = (side / STROKE_DIVISOR).clamp(MIN_STROKE_PX, MAX_STROKE_PX);
+            let tile = build_tile(self.track, &transform, stroke_px);
             self.cache = Some(CachedTile {
                 width,
                 height,
                 rect,
                 transform,
                 tile,
-                dot_radius: (side / DOT_RADIUS_DIVISOR).clamp(2.0, 3.4),
-                arrow_size: (side * ARROW_SIZE_FRACTION).clamp(5.0, 11.0),
+                stroke_px,
+                dot_radius: (side / DOT_RADIUS_DIVISOR).clamp(MIN_DOT_RADIUS_PX, MAX_DOT_RADIUS_PX),
+                arrow_size: (side * ARROW_SIZE_FRACTION)
+                    .clamp(MIN_ARROW_SIZE_PX, MAX_ARROW_SIZE_PX),
             });
         }
         let Some(cache) = self.cache.as_ref() else {
             return;
         };
-        blit_tile(pixels, width, cache);
         let clip = Clip {
             x0: cache.rect.x as i32,
             y0: cache.rect.y as i32,
             x1: cache.rect.x.saturating_add(cache.rect.side) as i32,
             y1: cache.rect.y.saturating_add(cache.rect.side) as i32,
         };
-        // Non-player markers first, then the player arrow on top.
-        for player_pass in [false, true] {
-            for marker in markers.as_slice() {
-                let is_player = matches!(marker.role, MarkerRole::Player);
-                if is_player != player_pass {
-                    continue;
-                }
-                draw_marker(pixels, width, height, clip, cache, marker);
+        match self.mode {
+            MapMode::LocalZoomed => {
+                let Some(player) = markers
+                    .as_slice()
+                    .iter()
+                    .find(|marker| matches!(marker.role, MarkerRole::Player))
+                else {
+                    return;
+                };
+                let local = LocalTransform::for_player(cache.rect, player.x, player.z, player.yaw);
+                draw_local_map(pixels, self.track, cache, clip, &local, markers);
+            }
+            MapMode::Full => {
+                blit_tile(pixels, width, cache);
+                draw_full_markers(pixels, width, height, clip, cache, markers);
             }
         }
     }
@@ -361,22 +515,12 @@ fn blit_over(dst: &mut [u8], src: &[u8]) {
     dst[3] = 255;
 }
 
-/// Builds the cached square panel: background, border, track outline,
-/// start/finish tick and sector ticks.
-fn build_tile(track: &TrackGeometry, transform: &MapTransform) -> Vec<u8> {
+/// Builds the cached transparent full-map overlay: dark under-strokes then
+/// light track line, start/finish tick and sector ticks. No background fill.
+fn build_tile(track: &TrackGeometry, transform: &MapTransform, stroke_px: f32) -> Vec<u8> {
     let side = transform.rect.side as usize;
     let mut tile = vec![0u8; side * side * 4];
-    for pixel in tile.as_chunks_mut::<4>().0 {
-        pixel.copy_from_slice(&PANEL_BG);
-    }
-    for index in 0..side {
-        put_tile_pixel(&mut tile, side, index, 0, PANEL_BORDER);
-        put_tile_pixel(&mut tile, side, index, side - 1, PANEL_BORDER);
-        put_tile_pixel(&mut tile, side, 0, index, PANEL_BORDER);
-        put_tile_pixel(&mut tile, side, side - 1, index, PANEL_BORDER);
-    }
     let side_f = side as f32;
-    let stroke = (side_f / STROKE_DIVISOR).clamp(1.4, 3.0);
     let clip = Clip {
         x0: 0,
         y0: 0,
@@ -384,121 +528,315 @@ fn build_tile(track: &TrackGeometry, transform: &MapTransform) -> Vec<u8> {
         y1: side as i32,
     };
     let frames = track.samples().frames();
+    let under_thickness = stroke_px + UNDER_STROKE_EXTRA_PX;
+    let tick_half = (side_f * 0.045).clamp(2.5, 5.0);
     {
         let mut canvas = Canvas::new(&mut tile, side as u32, side as u32, clip);
-        if frames.len() >= 2 {
-            for index in 0..frames.len() {
-                let a = frames[index];
-                let b = frames[(index + 1) % frames.len()];
-                let (ax, ay) = transform.world_to_local(a.x as f32, a.z as f32);
-                let (bx, by) = transform.world_to_local(b.x as f32, b.z as f32);
-                draw_line(&mut canvas, ax, ay, bx, by, stroke * 0.5, TRACK_INK);
-            }
-        } else if let Some(frame) = frames.first() {
-            let (px, py) = transform.world_to_local(frame.x as f32, frame.z as f32);
-            draw_disc(&mut canvas, px, py, stroke * 0.5, TRACK_INK);
-        }
-        let tick_half = (side_f * 0.045).clamp(3.0, 7.0);
-        let tick_width = (stroke + 0.5).max(1.8);
-        draw_tick(
-            &mut canvas,
-            track,
-            transform,
-            0.0,
-            ink_rgba(INK_START),
-            tick_half * 1.2,
-            tick_width,
-        );
-        let sectors = &track.pack().sectors;
-        for sector in sectors.iter().take(sectors.len().saturating_sub(1)) {
-            draw_tick(
-                &mut canvas,
-                track,
-                transform,
-                sector.end_s_m,
-                ink_rgba(INK_SECTOR),
-                tick_half,
-                tick_width,
-            );
-        }
+        draw_path(&mut canvas, frames, under_thickness, TRACK_UNDER, |x, z| {
+            transform.world_to_local(x, z)
+        });
+        draw_full_ticks_under(&mut canvas, track, transform, tick_half, under_thickness);
+    }
+    {
+        let mut canvas = Canvas::new(&mut tile, side as u32, side as u32, clip);
+        draw_path(&mut canvas, frames, stroke_px, TRACK_LINE, |x, z| {
+            transform.world_to_local(x, z)
+        });
+    }
+    {
+        let mut canvas = Canvas::new(&mut tile, side as u32, side as u32, clip);
+        draw_full_ticks_colour(&mut canvas, track, transform, tick_half, stroke_px + 0.3);
     }
     tile
 }
 
-fn put_tile_pixel(tile: &mut [u8], width: usize, x: usize, y: usize, colour: [u8; 4]) {
-    let index = (y * width + x) * 4;
-    if let Some(pixel) = tile.get_mut(index..index + 4) {
-        pixel.copy_from_slice(&colour);
+fn draw_path(
+    canvas: &mut Canvas<'_>,
+    frames: &[Frame],
+    thickness: f32,
+    colour: [u8; 4],
+    to_pixel: impl Fn(f32, f32) -> (f32, f32),
+) {
+    if frames.len() >= 2 {
+        for index in 0..frames.len() {
+            let a = frames[index];
+            let b = frames[(index + 1) % frames.len()];
+            let (ax, ay) = to_pixel(a.x as f32, a.z as f32);
+            let (bx, by) = to_pixel(b.x as f32, b.z as f32);
+            draw_line(canvas, ax, ay, bx, by, thickness * 0.5, colour);
+        }
+    } else if let Some(frame) = frames.first() {
+        let (px, py) = to_pixel(frame.x as f32, frame.z as f32);
+        draw_disc(canvas, px, py, thickness * 0.5, colour);
     }
 }
 
-fn draw_tick(
-    canvas: &mut Canvas<'_>,
-    track: &TrackGeometry,
-    transform: &MapTransform,
-    s_m: f64,
-    colour: [u8; 4],
-    half_len: f32,
-    thickness: f32,
-) {
+/// One start/finish or sector tick in panel-local pixel space.
+#[derive(Debug, Clone, Copy)]
+struct TickGeom {
+    px: f32,
+    py: f32,
+    dir_x: f32,
+    dir_y: f32,
+}
+
+fn full_tick_geometry(track: &TrackGeometry, transform: &MapTransform, s_m: f64) -> TickGeom {
     let frame = track.frame(s_m);
     let (px, py) = transform.world_to_local(frame.x as f32, frame.z as f32);
     let heading = transform.screen_yaw(frame.tangent_z.atan2(frame.tangent_x) as f32);
-    let tangent_x = heading.cos();
-    let tangent_y = -heading.sin();
-    let normal_x = -tangent_y;
-    let normal_y = tangent_x;
+    TickGeom {
+        px,
+        py,
+        dir_x: heading.cos(),
+        dir_y: -heading.sin(),
+    }
+}
+
+fn draw_full_ticks_under(
+    canvas: &mut Canvas<'_>,
+    track: &TrackGeometry,
+    transform: &MapTransform,
+    tick_half: f32,
+    thickness: f32,
+) {
+    let start = full_tick_geometry(track, transform, 0.0);
+    draw_tick_line(canvas, start, tick_half * 1.15, thickness, TRACK_UNDER);
+    let sectors = &track.pack().sectors;
+    for sector in sectors.iter().take(sectors.len().saturating_sub(1)) {
+        let tick = full_tick_geometry(track, transform, sector.end_s_m);
+        draw_tick_line(canvas, tick, tick_half, thickness, TRACK_UNDER);
+    }
+}
+
+fn draw_full_ticks_colour(
+    canvas: &mut Canvas<'_>,
+    track: &TrackGeometry,
+    transform: &MapTransform,
+    tick_half: f32,
+    thickness: f32,
+) {
+    let start = full_tick_geometry(track, transform, 0.0);
+    draw_tick_line(
+        canvas,
+        start,
+        tick_half * 1.15,
+        thickness,
+        ink_rgba(INK_START),
+    );
+    let sectors = &track.pack().sectors;
+    for sector in sectors.iter().take(sectors.len().saturating_sub(1)) {
+        let tick = full_tick_geometry(track, transform, sector.end_s_m);
+        draw_tick_line(canvas, tick, tick_half, thickness, ink_rgba(INK_SECTOR));
+    }
+}
+
+fn local_tick_geometry(track: &TrackGeometry, local: &LocalTransform, s_m: f64) -> TickGeom {
+    let frame = track.frame(s_m);
+    let (px, py) = local.world_to_frame(frame.x as f32, frame.z as f32);
+    let (dir_x, dir_y) = local.direction_to_local(frame.tangent_x as f32, frame.tangent_z as f32);
+    TickGeom {
+        px,
+        py,
+        dir_x,
+        dir_y,
+    }
+}
+
+fn draw_local_ticks_under(
+    canvas: &mut Canvas<'_>,
+    track: &TrackGeometry,
+    local: &LocalTransform,
+    tick_half: f32,
+    thickness: f32,
+) {
+    let start = local_tick_geometry(track, local, 0.0);
+    draw_tick_line(canvas, start, tick_half * 1.15, thickness, TRACK_UNDER);
+    let sectors = &track.pack().sectors;
+    for sector in sectors.iter().take(sectors.len().saturating_sub(1)) {
+        let tick = local_tick_geometry(track, local, sector.end_s_m);
+        draw_tick_line(canvas, tick, tick_half, thickness, TRACK_UNDER);
+    }
+}
+
+fn draw_local_ticks_colour(
+    canvas: &mut Canvas<'_>,
+    track: &TrackGeometry,
+    local: &LocalTransform,
+    tick_half: f32,
+    thickness: f32,
+) {
+    let start = local_tick_geometry(track, local, 0.0);
+    draw_tick_line(
+        canvas,
+        start,
+        tick_half * 1.15,
+        thickness,
+        ink_rgba(INK_START),
+    );
+    let sectors = &track.pack().sectors;
+    for sector in sectors.iter().take(sectors.len().saturating_sub(1)) {
+        let tick = local_tick_geometry(track, local, sector.end_s_m);
+        draw_tick_line(canvas, tick, tick_half, thickness, ink_rgba(INK_SECTOR));
+    }
+}
+
+fn draw_tick_line(
+    canvas: &mut Canvas<'_>,
+    tick: TickGeom,
+    half_len: f32,
+    thickness: f32,
+    colour: [u8; 4],
+) {
+    let normal_x = -tick.dir_y;
+    let normal_y = tick.dir_x;
     draw_line(
         canvas,
-        px - normal_x * half_len,
-        py - normal_y * half_len,
-        px + normal_x * half_len,
-        py + normal_y * half_len,
+        tick.px - normal_x * half_len,
+        tick.py - normal_y * half_len,
+        tick.px + normal_x * half_len,
+        tick.py + normal_y * half_len,
         thickness * 0.5,
         colour,
     );
 }
 
-fn draw_marker(
+fn draw_local_map(
+    pixels: &mut [u8],
+    track: &TrackGeometry,
+    cache: &CachedTile,
+    clip: Clip,
+    local: &LocalTransform,
+    markers: &MarkerSet,
+) {
+    let width = cache.width;
+    let height = cache.height;
+    let frames = track.samples().frames();
+    let under_thickness = cache.stroke_px + UNDER_STROKE_EXTRA_PX;
+    let tick_half = (cache.rect.side as f32 * 0.045).clamp(2.5, 5.0);
+    {
+        let mut canvas = Canvas::new(pixels, width, height, clip);
+        draw_path(&mut canvas, frames, under_thickness, TRACK_UNDER, |x, z| {
+            local.world_to_frame(x, z)
+        });
+        draw_local_ticks_under(&mut canvas, track, local, tick_half, under_thickness);
+    }
+    {
+        let mut canvas = Canvas::new(pixels, width, height, clip);
+        draw_path(&mut canvas, frames, cache.stroke_px, TRACK_LINE, |x, z| {
+            local.world_to_frame(x, z)
+        });
+    }
+    {
+        let mut canvas = Canvas::new(pixels, width, height, clip);
+        draw_local_ticks_colour(&mut canvas, track, local, tick_half, cache.stroke_px + 0.3);
+    }
+    draw_local_markers(pixels, width, height, clip, cache, local, markers);
+}
+
+fn draw_full_markers(
     pixels: &mut [u8],
     width: u32,
     height: u32,
     clip: Clip,
     cache: &CachedTile,
-    marker: &Marker,
+    markers: &MarkerSet,
 ) {
-    let (px, py) = cache.transform.world_to_frame(marker.x, marker.z);
-    let colour = marker_colour(marker.role);
-    let mut canvas = Canvas::new(pixels, width, height, clip);
-    match marker.role {
-        MarkerRole::Player => {
-            let heading = cache.transform.screen_yaw(marker.yaw);
-            let sin = heading.sin();
-            let cos = heading.cos();
-            // Pixel space has y pointing down, so a CCW screen heading is
-            // (cos, -sin).
-            let forward_x = cos;
-            let forward_y = -sin;
-            let right_x = -forward_y;
-            let right_y = forward_x;
-            let length = cache.arrow_size;
-            let back = -length * 0.65;
-            let half_width = length * 0.62;
-            let tip = [px + forward_x * length, py + forward_y * length];
-            let left = [
-                px + forward_x * back + right_x * half_width,
-                py + forward_y * back + right_y * half_width,
-            ];
-            let right = [
-                px + forward_x * back - right_x * half_width,
-                py + forward_y * back - right_y * half_width,
-            ];
-            draw_triangle(&mut canvas, tip, left, right, colour);
-        }
-        MarkerRole::Ghost | MarkerRole::Opponent(_) => {
-            draw_disc(&mut canvas, px, py, cache.dot_radius, colour);
+    // Non-player markers first, then the player arrow on top.
+    for player_pass in [false, true] {
+        for marker in markers.as_slice() {
+            let is_player = matches!(marker.role, MarkerRole::Player);
+            if is_player != player_pass {
+                continue;
+            }
+            let (px, py) = cache.transform.world_to_frame(marker.x, marker.z);
+            let colour = marker_colour(marker.role);
+            let mut canvas = Canvas::new(pixels, width, height, clip);
+            if is_player {
+                let heading = cache.transform.screen_yaw(marker.yaw);
+                draw_player_marker(&mut canvas, px, py, heading, cache.arrow_size, colour);
+            } else {
+                draw_dot_marker(&mut canvas, px, py, cache.dot_radius, colour);
+            }
         }
     }
+}
+
+fn draw_local_markers(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    clip: Clip,
+    cache: &CachedTile,
+    local: &LocalTransform,
+    markers: &MarkerSet,
+) {
+    let (anchor_x, anchor_y) = local.anchor_frame();
+    for player_pass in [false, true] {
+        for marker in markers.as_slice() {
+            let is_player = matches!(marker.role, MarkerRole::Player);
+            if is_player != player_pass {
+                continue;
+            }
+            let colour = marker_colour(marker.role);
+            let mut canvas = Canvas::new(pixels, width, height, clip);
+            if is_player {
+                // Local map is heading-up: the player arrow always points up.
+                draw_player_marker(
+                    &mut canvas,
+                    anchor_x,
+                    anchor_y,
+                    FRAC_PI_2,
+                    cache.arrow_size,
+                    colour,
+                );
+            } else {
+                let (px, py) = local.world_to_frame(marker.x, marker.z);
+                draw_dot_marker(&mut canvas, px, py, cache.dot_radius, colour);
+            }
+        }
+    }
+}
+
+fn arrow_points(px: f32, py: f32, heading: f32, length: f32) -> [[f32; 2]; 3] {
+    let sin = heading.sin();
+    let cos = heading.cos();
+    // Pixel space has y pointing down, so a CCW screen heading is (cos, -sin).
+    let forward_x = cos;
+    let forward_y = -sin;
+    let right_x = -forward_y;
+    let right_y = forward_x;
+    let back = -length * 0.65;
+    let half_width = length * 0.62;
+    [
+        [px + forward_x * length, py + forward_y * length],
+        [
+            px + forward_x * back + right_x * half_width,
+            py + forward_y * back + right_y * half_width,
+        ],
+        [
+            px + forward_x * back - right_x * half_width,
+            py + forward_y * back - right_y * half_width,
+        ],
+    ]
+}
+
+fn draw_player_marker(
+    canvas: &mut Canvas<'_>,
+    px: f32,
+    py: f32,
+    heading: f32,
+    length: f32,
+    colour: [u8; 4],
+) {
+    let under = arrow_points(px, py, heading, length + 2.0 * MARKER_OUTLINE_PX);
+    draw_triangle(canvas, under[0], under[1], under[2], MARKER_UNDER);
+    let arrow = arrow_points(px, py, heading, length);
+    draw_triangle(canvas, arrow[0], arrow[1], arrow[2], colour);
+}
+
+fn draw_dot_marker(canvas: &mut Canvas<'_>, px: f32, py: f32, radius: f32, colour: [u8; 4]) {
+    draw_disc(canvas, px, py, radius + MARKER_OUTLINE_PX, MARKER_UNDER);
+    draw_disc(canvas, px, py, radius, colour);
 }
 
 /// Inclusive-exclusive pixel clip rectangle in frame coordinates.
@@ -732,11 +1070,11 @@ fn clamp_i32(value: f32, low: i32, high: i32) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::f32::consts::FRAC_PI_2;
+    use std::f32::consts::{FRAC_PI_2, PI};
 
     use super::{
-        MAX_MARKERS, MapTransform, Marker, MarkerRole, MarkerSet, Minimap, Orientation, PanelRect,
-        marker_colour,
+        LOCAL_AHEAD_M, LOCAL_BEHIND_M, MAX_MARKERS, MapMode, MapTransform, Marker, MarkerRole,
+        MarkerSet, Minimap, Orientation, PanelRect, marker_colour,
     };
     use crate::session_ui::load_track;
     use engine::TrackId;
@@ -798,32 +1136,58 @@ mod tests {
         false
     }
 
+    fn count_changed_in_panel(
+        before: &[u8],
+        after: &[u8],
+        width: u32,
+        rect: PanelRect,
+    ) -> (usize, usize) {
+        let mut changed = 0usize;
+        let mut area = 0usize;
+        for y in rect.y..rect.y + rect.side {
+            for x in rect.x..rect.x + rect.side {
+                area += 1;
+                if pixel_at(before, width, x, y) != pixel_at(after, width, x, y) {
+                    changed += 1;
+                }
+            }
+        }
+        (changed, area)
+    }
+
     #[test]
     fn panel_sits_top_right_at_every_resolution_tier_and_small_sizes_are_clipped() {
         assert_eq!(
             panel_for(640, 360),
             PanelRect {
-                x: 541,
-                y: 9,
-                side: 90
+                x: 573,
+                y: 7,
+                side: 60
             }
         );
         assert_eq!(
             panel_for(960, 540),
             PanelRect {
-                x: 812,
-                y: 13,
-                side: 135
+                x: 859,
+                y: 11,
+                side: 90
             }
         );
         assert_eq!(
             panel_for(1280, 720),
             PanelRect {
-                x: 1082,
-                y: 18,
-                side: 180
+                x: 1145,
+                y: 15,
+                side: 120
             }
         );
+        for (width, height) in [(640, 360), (960, 540), (1280, 720)] {
+            let rect = panel_for(width, height);
+            assert_eq!(rect.side, height / 6);
+            assert!(rect.side <= height / 4, "panel is smaller than before");
+            assert_eq!(rect.x + rect.side, width - height / 48);
+            assert_eq!(rect.y, height / 48);
+        }
         assert!(PanelRect::for_frame(0, 540).is_none());
         assert!(PanelRect::for_frame(960, 0).is_none());
         for (width, height) in [(1, 1), (8, 6), (12, 4), (60, 16)] {
@@ -843,9 +1207,7 @@ mod tests {
     fn world_to_pixel_mapping_fits_every_circuit_and_rotates_tall_ones() {
         let panel = panel_for(960, 540);
         let side = panel.side as f32;
-        let pad = (side * super::PANEL_PADDING_FRACTION)
-            .max(super::MIN_PANEL_PADDING_PX)
-            .min(side * super::MAX_PANEL_PADDING_FRACTION);
+        let pad = super::map_padding(side);
         for (id, expected) in [
             (TrackId::Monza, Orientation::Rotated),
             (TrackId::Buddh, Orientation::Rotated),
@@ -937,63 +1299,99 @@ mod tests {
     }
 
     #[test]
-    fn panel_overlay_changes_only_panel_pixels_and_rebuilds_for_new_dimensions() {
+    fn local_map_is_heading_up_anchored_below_centre_and_projects_ahead_behind_and_sides() {
+        let rect = panel_for(960, 540);
+        let side = rect.side as f32;
+        let pad = super::map_padding(side);
+        let local = super::LocalTransform::for_player(rect, 100.0, 200.0, 0.0);
+        let (ax, ay) = local.anchor_local();
+        assert!((ax - side * 0.5).abs() < 1e-5);
+        assert!((ay - side * 0.70).abs() < 1e-4, "player sits 70% down");
+        let (fx, fy) = local.anchor_frame();
+        assert!((fx - (rect.x as f32 + ax)).abs() < 1e-4);
+        assert!((fy - (rect.y as f32 + ay)).abs() < 1e-4);
+
+        // Heading east: ahead (+x) is straight up, behind is down, right
+        // (south, -z) is screen right.
+        let (ahead_x, ahead_y) = local.world_to_local(100.0 + 100.0, 200.0);
+        assert!((ahead_x - ax).abs() < 1e-4 && ahead_y < ay);
+        let (behind_x, behind_y) = local.world_to_local(100.0 - 100.0, 200.0);
+        assert!((behind_x - ax).abs() < 1e-4 && behind_y > ay);
+        let (right_x, right_y) = local.world_to_local(100.0, 200.0 - 100.0);
+        assert!(right_x > ax && (right_y - ay).abs() < 1e-4);
+        let (left_x, left_y) = local.world_to_local(100.0, 200.0 + 100.0);
+        assert!(left_x < ax && (left_y - ay).abs() < 1e-4);
+
+        // Heading north: ahead (+z) is up, east (+x) is right.
+        let north = super::LocalTransform::for_player(rect, 100.0, 200.0, FRAC_PI_2);
+        let (_, north_y) = north.world_to_local(100.0, 300.0);
+        assert!(north_y < ay);
+        let (east_x, east_y) = north.world_to_local(200.0, 200.0);
+        assert!(east_x > ax && (east_y - ay).abs() < 1e-4);
+        let (dir_x, dir_y) = north.direction_to_local(1.0, 0.0);
+        assert!((dir_x - 1.0).abs() < 1e-5 && dir_y.abs() < 1e-5);
+
+        // Visible range: ~325 m ahead and ~115 m behind fit inside the padded
+        // panel; a point far behind is outside the panel and gets clipped.
+        let ahead = LOCAL_AHEAD_M;
+        let behind = LOCAL_BEHIND_M;
+        let (_, ahead_y) = local.world_to_local(100.0 + ahead, 200.0);
+        let (_, behind_y) = local.world_to_local(100.0 - behind, 200.0);
+        assert!(
+            ahead_y >= pad - 0.5 && ahead_y <= ay,
+            "ahead={ahead_y}, pad={pad}"
+        );
+        assert!(
+            behind_y <= side - pad + 0.5 && behind_y >= ay,
+            "behind={behind_y}, pad={pad}"
+        );
+        let (_, far_behind_y) = local.world_to_local(100.0 - 400.0, 200.0);
+        assert!(far_behind_y > side, "far point falls outside the panel");
+        assert!(local.scale > 0.0);
+        // Direction rotation matches world yaw.
+        let (dx, dy) = local.direction_to_local(PI.cos(), PI.sin());
+        assert!((dx - 0.0).abs() < 1e-5 && dy > 0.0, "west points down");
+    }
+
+    #[test]
+    fn full_map_has_no_background_fill_and_only_changes_panel_line_pixels() {
         let track = shipped(TrackId::Monza);
         let (width, height) = (960, 540);
-        let original: Vec<u8> = (0..(width * height) as usize)
-            .flat_map(|index| {
-                let x = index as u32 % width;
-                let y = index as u32 / width;
-                [
-                    (x.wrapping_mul(3)) as u8,
-                    (y.wrapping_mul(5)) as u8,
-                    ((x + y).wrapping_mul(7)) as u8,
-                    255,
-                ]
-            })
-            .collect();
+        let rect = panel_for(width, height);
+        let background = [120, 176, 222, 255];
+        let original = filled_frame(width, height, background);
         let mut pixels = original.clone();
         let mut minimap = Minimap::new(&track);
+        assert_eq!(minimap.mode, MapMode::LocalZoomed);
+        minimap.toggle_mode();
         minimap.compose(&mut pixels, width, height, &MarkerSet::EMPTY);
-        let rect = panel_for(width, height);
-        let mut changed_inside = 0usize;
-        let mut bright_inside = 0usize;
         for y in 0..height {
             for x in 0..width {
-                let current = pixel_at(&pixels, width, x, y);
-                if panel_contains(rect, x, y) {
-                    if current != pixel_at(&original, width, x, y) {
-                        changed_inside += 1;
-                    }
-                    let luminance =
-                        u32::from(current[0]) + u32::from(current[1]) + u32::from(current[2]);
-                    if luminance > 300 {
-                        bright_inside += 1;
-                    }
-                } else {
+                if !panel_contains(rect, x, y) {
                     assert_eq!(
-                        current,
-                        pixel_at(&original, width, x, y),
+                        pixel_at(&pixels, width, x, y),
+                        background,
                         "outside pixel ({x}, {y}) must not change"
                     );
                 }
             }
         }
-        let panel_pixels = (rect.side * rect.side) as usize;
+        let (changed, area) = count_changed_in_panel(&original, &pixels, width, rect);
+        assert!(changed > 30, "track lines and ticks should draw: {changed}");
         assert!(
-            changed_inside > panel_pixels / 2,
-            "panel background should cover the panel: {changed_inside}/{panel_pixels}"
+            changed < area / 2,
+            "transparent overlay must not fill the panel: {changed}/{area}"
         );
-        assert!(
-            bright_inside > 20,
-            "track outline and ticks should be visible: {bright_inside}"
-        );
+        // Corners away from the circuit stay the untouched game view.
+        let corner = pixel_at(&pixels, width, rect.x + 1, rect.y + 1);
+        assert_eq!(corner, background, "no panel background at the corner");
 
+        // Rebuild the cached tile for a new frame size.
         let (width2, height2) = (1280, 720);
+        let rect2 = panel_for(width2, height2);
         let original2 = filled_frame(width2, height2, [34, 52, 70, 255]);
         let mut pixels2 = original2.clone();
         minimap.compose(&mut pixels2, width2, height2, &MarkerSet::EMPTY);
-        let rect2 = panel_for(width2, height2);
         assert!(
             minimap.cache.as_ref().is_some_and(|cache| {
                 cache.width == width2 && cache.height == height2 && cache.rect == rect2
@@ -1011,10 +1409,116 @@ mod tests {
                 }
             }
         }
+        let (changed2, area2) = count_changed_in_panel(&original2, &pixels2, width2, rect2);
+        assert!(changed2 > 30 && changed2 < area2 / 2);
     }
 
     #[test]
-    fn marker_colours_overdraw_heading_and_clipping_work_on_the_panel() {
+    fn local_map_blends_transparently_draws_markers_in_frame_and_clips_far_ones() {
+        let track = shipped(TrackId::Monza);
+        let (width, height) = (960, 540);
+        let rect = panel_for(width, height);
+        let background = [120, 176, 222, 255];
+        let original = filled_frame(width, height, background);
+        let frame = track.frame(500.0);
+        let yaw = frame.tangent_z.atan2(frame.tangent_x);
+        let player_x = frame.x as f32;
+        let player_z = frame.z as f32;
+        let forward_x = yaw.cos() as f32;
+        let forward_z = yaw.sin() as f32;
+        let local = super::LocalTransform::for_player(rect, player_x, player_z, yaw as f32);
+        let ghost_x = player_x - forward_x * 40.0;
+        let ghost_z = player_z - forward_z * 40.0;
+        let opponent_x = player_x + forward_x * 45.0;
+        let opponent_z = player_z + forward_z * 45.0;
+
+        let mut markers = MarkerSet::EMPTY;
+        markers.push(Marker {
+            x: opponent_x,
+            z: opponent_z,
+            yaw: 0.0,
+            role: MarkerRole::Opponent(0),
+        });
+        markers.push(Marker {
+            x: ghost_x,
+            z: ghost_z,
+            yaw: 0.0,
+            role: MarkerRole::Ghost,
+        });
+        markers.push(Marker {
+            x: player_x,
+            z: player_z,
+            yaw: yaw as f32,
+            role: MarkerRole::Player,
+        });
+        let mut minimap = Minimap::new(&track);
+        assert_eq!(minimap.mode, MapMode::LocalZoomed);
+        let mut pixels = original.clone();
+        minimap.compose(&mut pixels, width, height, &markers);
+        for y in 0..height {
+            for x in 0..width {
+                if !panel_contains(rect, x, y) {
+                    assert_eq!(
+                        pixel_at(&pixels, width, x, y),
+                        background,
+                        "outside pixel ({x}, {y}) must not change"
+                    );
+                }
+            }
+        }
+        let (changed, area) = count_changed_in_panel(&original, &pixels, width, rect);
+        assert!(
+            changed > 30,
+            "local path and markers should draw: {changed}"
+        );
+        assert!(
+            changed < area * 3 / 4,
+            "local map must stay transparent: {changed}/{area}"
+        );
+        let (ax, ay) = local.anchor_frame();
+        let (anchor_px, anchor_py) = (ax.floor() as u32, ay.floor() as u32);
+        let yellow = |pixel: [u8; 4]| {
+            pixel[0] > 170 && pixel[1] > 140 && pixel[2] < 130 && pixel[0] > pixel[2] + 60
+        };
+        assert!(
+            has_colour_near(&pixels, width, anchor_px, anchor_py, 3, yellow),
+            "player arrow is fixed at the bottom-centre anchor"
+        );
+        let (op_x, op_y) = local.world_to_frame(opponent_x, opponent_z);
+        let (op_px, op_py) = (op_x.floor() as u32, op_y.floor() as u32);
+        assert!(
+            has_colour_near(&pixels, width, op_px, op_py, 2, |p| p[0] > 170
+                && p[0] > p[1] + 60
+                && p[0] > p[2] + 60),
+            "opponent ahead is drawn above the player in team red"
+        );
+        let (gh_x, gh_y) = local.world_to_frame(ghost_x, ghost_z);
+        let (gh_px, gh_py) = (gh_x.floor() as u32, gh_y.floor() as u32);
+        assert!(
+            has_colour_near(&pixels, width, gh_px, gh_py, 2, |p| p[2] > 180
+                && p[1] > 180
+                && p[0] < p[2]),
+            "Ghost behind is drawn below the player in icy blue"
+        );
+
+        // A far-away opponent is outside the heading-up panel and clipped.
+        let mut with_far = markers;
+        with_far.push(Marker {
+            x: player_x + forward_x * 1000.0,
+            z: player_z + forward_z * 1000.0,
+            yaw: 0.0,
+            role: MarkerRole::Opponent(3),
+        });
+        let mut pixels_far = original.clone();
+        minimap.compose(&mut pixels_far, width, height, &with_far);
+        assert_eq!(
+            pixels_far, pixels,
+            "markers outside the local panel must be clipped"
+        );
+    }
+
+    #[test]
+    fn marker_colours_overdraw_heading_and_clipping_work_on_the_full_map() {
         let player_colour = marker_colour(MarkerRole::Player);
         let ghost_colour = marker_colour(MarkerRole::Ghost);
         assert_eq!(player_colour, [255, 230, 60, 255]);
@@ -1045,6 +1549,8 @@ mod tests {
             pixels
         };
         let mut minimap = Minimap::new(&track);
+        minimap.toggle_mode();
+        assert_eq!(minimap.mode, MapMode::Full);
 
         let mut opponent = MarkerSet::EMPTY;
         opponent.push(Marker {
@@ -1098,15 +1604,14 @@ mod tests {
             pixel[0] > 170 && pixel[1] > 140 && pixel[2] < 130 && pixel[0] > pixel[2] + 60
         };
         // Monza is Rotated: yaw 0 (east) points up on screen.
-        let probe_y = pixel_y.saturating_sub(4);
+        let probe_y = pixel_y.saturating_sub(3);
         assert!(
             has_colour_near(&with_player, width, pixel_x, probe_y, 3, yellow),
             "rotated player arrow at yaw 0 should point up"
         );
 
         let cota = shipped(TrackId::Cota);
-        let cota_rect = panel_for(width, height);
-        let cota_transform = MapTransform::for_track(&cota, cota_rect);
+        let cota_transform = MapTransform::for_track(&cota, rect);
         let (cota_x, cota_z) = world_center(&cota_transform);
         let mut north_arrow = MarkerSet::EMPTY;
         north_arrow.push(Marker {
@@ -1116,6 +1621,7 @@ mod tests {
             role: MarkerRole::Player,
         });
         let mut north_minimap = Minimap::new(&cota);
+        north_minimap.toggle_mode();
         let with_north = compose(&north_arrow, &mut north_minimap);
         let (north_x, north_y) = cota_transform.world_to_frame(cota_x, cota_z);
         let (north_px, north_py) = (north_x.floor() as u32, north_y.floor() as u32);
@@ -1123,7 +1629,7 @@ mod tests {
             has_colour_near(
                 &with_north,
                 width,
-                north_px.saturating_add(4),
+                north_px.saturating_add(3),
                 north_py,
                 3,
                 yellow
@@ -1193,5 +1699,55 @@ mod tests {
             });
         }
         assert_eq!(many.as_slice().len(), MAX_MARKERS);
+    }
+
+    #[test]
+    fn map_mode_defaults_to_local_and_toggles_to_full_and_back() {
+        let track = shipped(TrackId::Monza);
+        let mut minimap = Minimap::new(&track);
+        assert_eq!(minimap.mode, MapMode::LocalZoomed);
+        assert_eq!(MapMode::default(), MapMode::LocalZoomed);
+        minimap.toggle_mode();
+        assert_eq!(minimap.mode, MapMode::Full);
+        minimap.toggle_mode();
+        assert_eq!(minimap.mode, MapMode::LocalZoomed);
+
+        let frame = track.frame(400.0);
+        let yaw = frame.tangent_z.atan2(frame.tangent_x) as f32;
+        let mut markers = MarkerSet::EMPTY;
+        markers.push(Marker {
+            x: frame.x as f32,
+            z: frame.z as f32,
+            yaw,
+            role: MarkerRole::Player,
+        });
+        let (width, height) = (960, 540);
+        let background = [120, 176, 222, 255];
+        let mut local_pixels = filled_frame(width, height, background);
+        minimap.compose(&mut local_pixels, width, height, &markers);
+        minimap.toggle_mode();
+        assert_eq!(minimap.mode, MapMode::Full);
+        let mut full_pixels = filled_frame(width, height, background);
+        minimap.compose(&mut full_pixels, width, height, &markers);
+        assert_ne!(
+            local_pixels, full_pixels,
+            "local zoomed and full maps draw different views"
+        );
+        // Full map still draws the whole circuit outline across the panel.
+        let rect = panel_for(width, height);
+        let (changed_local, _) = count_changed_in_panel(
+            &filled_frame(width, height, background),
+            &local_pixels,
+            width,
+            rect,
+        );
+        let (changed_full, _) = count_changed_in_panel(
+            &filled_frame(width, height, background),
+            &full_pixels,
+            width,
+            rect,
+        );
+        assert!(changed_local > 20, "local view draws path and player");
+        assert!(changed_full > 20, "full view draws the whole circuit");
     }
 }
