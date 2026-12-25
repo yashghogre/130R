@@ -258,7 +258,7 @@ These rules cover what the Google digest does not: deterministic simulation, uni
 
 ## Domain vocabulary and provenance
 
-- Code, comments, UI, error messages and tests use the words defined in `GLOSSARY.md` (3D view, Textmode, Beginner, Advanced, Time Trial, Quick Race, Grand Prix, Qualifying, Career, Ghost, Player profile, Spec car, Compound, Tyre wear, Aero damage, Chase camera, T-cam, Cockpit camera, AI difficulty, Race distance, Weather preset) and avoid the listed `_Avoid_` synonyms, including in variable names.
+- Code, comments, UI, error messages and tests use the words defined in `GLOSSARY.md` (3D view, Textmode, Beginner, Advanced, Time Trial, Quick Race, Grand Prix, Qualifying, Career, Ghost, Player profile, Spec car, Compound, Tyre wear, Aero damage, Chase camera, T-cam, Cockpit camera, Look back, AI difficulty, Race distance, Weather preset) and avoid the listed `_Avoid_` synonyms, including in variable names.
 - Track data keeps its provenance and licence header (OpenStreetMap ODbL, TUM LGPL where used). Never copy official F1/FIA maps, satellite imagery, real team or driver names, or F1/FIA marks into code, data, tests or shipped text.
 
 ## Testing

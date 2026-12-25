@@ -43,6 +43,15 @@ impl HoldMode {
     }
 }
 
+/// How long a held key stays active after its last press, repeat or release
+/// event in `mode`. One helper so `HeldKeys` and `HoldLatch` cannot drift.
+fn hold_window(mode: HoldMode) -> Duration {
+    match mode {
+        HoldMode::ReleaseEvents => HOLD_SAFETY_CAP,
+        HoldMode::AutoRepeat => HOLD_TTL,
+    }
+}
+
 /// Tracks held keys by canonical action bit. Press and Repeat refresh the
 /// timestamp; Release clears it immediately. In release-reporting mode a key
 /// stays active until Release (or `HOLD_SAFETY_CAP`), so holding one key while
@@ -96,10 +105,7 @@ impl HeldKeys {
     }
 
     pub fn apply(&self, now: Instant, actions: ActionState) -> ActionState {
-        let window = match self.mode {
-            HoldMode::ReleaseEvents => HOLD_SAFETY_CAP,
-            HoldMode::AutoRepeat => HOLD_TTL,
-        };
+        let window = hold_window(self.mode);
         let mut result = actions;
         for (bit, seen) in &self.slots {
             if let Some(stamp) = seen
@@ -109,6 +115,41 @@ impl HeldKeys {
             }
         }
         result
+    }
+}
+
+/// Render-only held latch for one key (the 3D view's Look back camera). It
+/// never becomes an `ActionState` bit, so it never enters the simulation,
+/// input logs, replays or multiplayer input messages.
+pub struct HoldLatch {
+    mode: HoldMode,
+    seen: Option<Instant>,
+}
+
+impl HoldLatch {
+    pub fn new(mode: HoldMode) -> Self {
+        Self { mode, seen: None }
+    }
+
+    /// A press or repeat refreshes the active window.
+    pub fn press(&mut self, now: Instant) {
+        self.seen = Some(now);
+    }
+
+    /// A release reports that the key is no longer held.
+    pub fn release(&mut self) {
+        self.seen = None;
+    }
+
+    /// Drops the held state without a release event (pause, dialog, focus).
+    pub fn clear(&mut self) {
+        self.seen = None;
+    }
+
+    /// True while held or inside the mode's hold window.
+    pub fn active(&self, now: Instant) -> bool {
+        self.seen
+            .is_some_and(|stamp| now.saturating_duration_since(stamp) < hold_window(self.mode))
     }
 }
 
@@ -146,7 +187,7 @@ impl Drop for KeyboardEnhancement {
 
 #[cfg(test)]
 mod tests {
-    use super::{HOLD_SAFETY_CAP, HOLD_TTL, HeldKeys, HoldMode};
+    use super::{HOLD_SAFETY_CAP, HOLD_TTL, HeldKeys, HoldLatch, HoldMode};
     use engine::input::ActionState;
     use std::time::{Duration, Instant};
 
@@ -265,5 +306,60 @@ mod tests {
             HoldMode::from_release_reporting(false),
             HoldMode::AutoRepeat
         );
+    }
+
+    #[test]
+    fn look_back_latch_uses_the_same_release_and_repeat_windows() {
+        let t0 = Instant::now();
+        let mut release_latch = HoldLatch::new(HoldMode::ReleaseEvents);
+        assert!(!release_latch.active(t0), "a fresh latch is inactive");
+        release_latch.press(t0);
+        assert!(release_latch.active(t0));
+        assert!(
+            release_latch.active(t0 + HOLD_SAFETY_CAP - Duration::from_millis(1)),
+            "release mode keeps the latch active until the safety cap"
+        );
+        assert!(
+            !release_latch.active(t0 + HOLD_SAFETY_CAP),
+            "a lost release cannot hold look back past the safety cap"
+        );
+        release_latch.press(t0 + Duration::from_secs(30));
+        assert!(
+            release_latch.active(t0 + HOLD_SAFETY_CAP - Duration::from_millis(1)),
+            "a repeat refreshes the release-mode window"
+        );
+        release_latch.release();
+        assert!(
+            !release_latch.active(t0 + Duration::from_secs(30)),
+            "release clears the latch immediately"
+        );
+        release_latch.press(t0 + Duration::from_secs(30));
+        release_latch.clear();
+        assert!(
+            !release_latch.active(t0 + Duration::from_secs(31)),
+            "clear drops the latch without a release event"
+        );
+
+        let mut repeat_latch = HoldLatch::new(HoldMode::AutoRepeat);
+        repeat_latch.press(t0);
+        assert!(
+            repeat_latch.active(t0 + HOLD_TTL - Duration::from_millis(1)),
+            "auto-repeat mode keeps the latch active inside the 250 ms window"
+        );
+        assert!(
+            !repeat_latch.active(t0 + HOLD_TTL),
+            "auto-repeat mode expires the latch at the 250 ms timeout"
+        );
+        repeat_latch.press(t0 + Duration::from_millis(200));
+        assert!(
+            repeat_latch.active(t0 + Duration::from_millis(449)),
+            "a repeat refreshes the auto-repeat window"
+        );
+        assert!(
+            !repeat_latch.active(t0 + Duration::from_millis(450)),
+            "the latch expires 250 ms after the last repeat"
+        );
+        repeat_latch.release();
+        assert!(!repeat_latch.active(t0 + Duration::from_millis(200)));
     }
 }

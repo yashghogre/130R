@@ -312,7 +312,8 @@ nothing to Records, Ghosts or Career.
 - Live races have no pause. Esc (or the Pause action) opens `Leave race? Y/N`
   without freezing ticks or input sampling: the host keeps pumping the network
   and stepping the race, the client keeps sampling inputs and reading
-  snapshots. `Y` leaves: the host sends `Bye { HostLeft }` and ends the race for
+  snapshots. Opening the dialog clears held keys and the render-only Look back
+  latch. `Y` leaves: the host sends `Bye { HostLeft }` and ends the race for
   everyone; the client sends `Bye { Leaving }`, its seat becomes DNF on the
   host and the host race continues. `N` or Esc closes the dialog and resumes
   control. Ctrl-C quits the app with the usual terminal, image and network
@@ -571,7 +572,7 @@ flag saves nothing.
 | Career new-Career confirm | Y/N choices | Active Career summary with team swatch |
 | Records | 15-row circuit × Weather preset table | Wide card with records count, best lap and Ghost note; narrow summary lines |
 | Settings | 10 rows | Per-row explanation (rename rules, key bindings, Driving keys, Steering, camera, display, resolution, sound status, Volume) |
-| Key bindings | 26 actions, 3 layouts | Header title carries column and visible range; capture prompt and messages stay on the last inner row; the Arrow layout column drives when Driving keys is Arrows and supplies Beginner's arrow driving keys |
+| Key bindings | 27 actions, 3 layouts | Header title carries column and visible range; capture prompt and messages stay on the last inner row; the Arrow layout column drives when Driving keys is Arrows and supplies Beginner's arrow driving keys; Look back defaults to B in every layout and older profiles fill missing bindings on load |
 | Multiplayer hub | Host race, Join race | Live race summary (2–8 human drivers, no AI cars) and key steps |
 | Host setup | Circuit, Race distance, Weather preset | Circuit stats/map, lap rule for the distance, weather effect/map |
 | Host lobby | Players table; Up/Down selects a client | Ticket (wrapped), setup, start-rule status, ping/path per player, message line; `K` removes the selected client; `C` copies the exact ticket |
@@ -584,8 +585,8 @@ saves the Player profile at once and shows `Driving keys set to Arrows.` or
 `Driving keys set to WASD.` The card explains the active choice: `WASD` drives
 from the chosen scheme layout, while `Arrows` drives with `↑`/`↓` throttle and
 brake and `←`/`→` steering from the Arrow layout. Advanced uses the whole Arrow
-layout; Beginner keeps its reduced Boost (`Space`), Pause (`Esc`) and Camera
-cycle (`C`) keys plus the Arrow driving keys. The setting applies to every
+layout; Beginner keeps its reduced Boost (`Space`), Pause (`Esc`), Camera
+cycle (`C`) and Look back (`B`) keys plus the Arrow driving keys. The setting applies to every
 session — Time Trial, Quick Race, Grand Prix, Career and live Multiplayer — in
 Textmode and the 3D view, and HUD hints, start guidance, pause/quit prompts and
 the 3D status line show `↑ ↓ ← →` for arrow keys. The key binding screen still

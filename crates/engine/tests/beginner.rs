@@ -97,6 +97,7 @@ fn preset_assist_flags_and_beginner_layout_match_the_scheme() {
         (Action::Boost, Key::Space),
         (Action::Pause, Key::Esc),
         (Action::CameraCycle, Key::Char('C')),
+        (Action::LookBack, Key::Char('B')),
     ];
     assert_eq!(bindings.beginner.len(), expected.len());
     for (action, key) in expected {

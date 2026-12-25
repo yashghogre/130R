@@ -102,6 +102,10 @@ _Avoid_: Third-person camera
 The 3D camera above the airbox; the classic broadcast view.
 _Avoid_: Onboard, roof camera
 
+**Look back**:
+The temporary 3D camera view from ahead of the car looking backward at the player's car and pursuing cars; holding `B` activates it and releasing returns to the chosen camera.
+_Avoid_: Rear-view mirror, mirror camera, reverse camera
+
 **Cockpit camera**:
 The 3D camera at the driver's eye position, behind the halo.
 _Avoid_: First-person camera, onboard

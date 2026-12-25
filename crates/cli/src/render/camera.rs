@@ -23,6 +23,10 @@ const CHASE_YAW_RATE: f32 = 5.5;
 const CHASE_DISTANCE_M: f32 = 5.8;
 /// Chase camera height above the car origin, metres.
 const CHASE_HEIGHT_M: f32 = 2.15;
+/// Chase camera target distance ahead of the car, metres.
+const CHASE_TARGET_DISTANCE_M: f32 = 4.6;
+/// Chase camera target height above the car origin, metres.
+const CHASE_TARGET_HEIGHT_M: f32 = 0.95;
 /// Height of the T-cam above the car origin (just above the airbox), metres.
 const TCAM_HEIGHT_M: f32 = 1.26;
 /// Cockpit camera height (driver's eye), metres.
@@ -106,6 +110,7 @@ impl CameraPose {
 pub struct CameraRig {
     mode: Camera,
     chase_yaw: Option<f32>,
+    look_back: bool,
 }
 
 impl CameraRig {
@@ -113,11 +118,23 @@ impl CameraRig {
         Self {
             mode,
             chase_yaw: None,
+            look_back: false,
         }
     }
 
     pub fn mode(&self) -> Camera {
         self.mode
+    }
+
+    /// Whether the temporary Look back camera is active.
+    pub fn look_back(&self) -> bool {
+        self.look_back
+    }
+
+    /// Switches the temporary Look back camera on or off. It never changes the
+    /// underlying camera mode.
+    pub fn set_look_back(&mut self, active: bool) {
+        self.look_back = active;
     }
 
     pub fn set_mode(&mut self, mode: Camera) {
@@ -149,6 +166,22 @@ impl CameraRig {
 
     fn pose_for(&self, pose: &CarPose, chase_yaw: f32, speed_mps: f32, aspect: f32) -> CameraPose {
         let speed = (speed_mps / SPEED_FOV_FULL_MPS).clamp(0.0, 1.0);
+        if self.look_back {
+            // Mirror the Chase camera: eye ahead looking back at the car using
+            // the car yaw directly, with the Chase FOV and speed gain.
+            let forward = Vec3::new(pose.yaw.cos(), 0.0, pose.yaw.sin());
+            let fov_deg = CHASE_FOV_DEG + SPEED_FOV_GAIN_DEG * speed;
+            let fov = fov_deg.to_radians();
+            let eye =
+                pose.position + forward * CHASE_DISTANCE_M + Vec3::new(0.0, CHASE_HEIGHT_M, 0.0);
+            let target = pose.position - forward * CHASE_TARGET_DISTANCE_M
+                + Vec3::new(
+                    0.0,
+                    CHASE_TARGET_HEIGHT_M - pose.slope * CHASE_TARGET_DISTANCE_M,
+                    0.0,
+                );
+            return CameraPose::look_at(eye, target, fov, aspect);
+        }
         let base = match self.mode {
             Camera::Chase => CHASE_FOV_DEG,
             Camera::Tcam => TCAM_FOV_DEG,
@@ -161,8 +194,13 @@ impl CameraRig {
                 let forward = Vec3::new(chase_yaw.cos(), 0.0, chase_yaw.sin());
                 let eye = pose.position - forward * CHASE_DISTANCE_M
                     + Vec3::new(0.0, CHASE_HEIGHT_M, 0.0);
-                let target =
-                    pose.position + forward * 4.6 + Vec3::new(0.0, 0.95 + pose.slope * 4.6, 0.0);
+                let target = pose.position
+                    + forward * CHASE_TARGET_DISTANCE_M
+                    + Vec3::new(
+                        0.0,
+                        CHASE_TARGET_HEIGHT_M + pose.slope * CHASE_TARGET_DISTANCE_M,
+                        0.0,
+                    );
                 CameraPose::look_at(eye, target, fov, aspect)
             }
             Camera::Tcam => {
@@ -328,6 +366,179 @@ mod tests {
         assert!(
             (0.0..=1.0).contains(&ndc_z),
             "depth {ndc_z} outside wgpu range"
+        );
+    }
+
+    #[test]
+    fn look_back_eye_is_ahead_and_target_behind_and_shows_own_car_and_pursuer() {
+        let base = pose();
+        let forward = base.forward();
+        let aspect = 16.0 / 9.0;
+        let mut rig = CameraRig::new(Camera::Chase);
+        rig.set_look_back(true);
+        assert!(rig.look_back());
+        let view = rig.pose_now(&base, 0.0, aspect);
+
+        let eye_offset = view.eye - base.position;
+        assert!(
+            (eye_offset.dot(forward) - 5.8).abs() < 1e-3,
+            "look-back eye offset along forward {eye_offset:?}"
+        );
+        assert!(
+            (eye_offset.y - 2.15).abs() < 1e-3,
+            "eye height {eye_offset:?}"
+        );
+        let target_offset = view.target - base.position;
+        assert!(
+            (target_offset.dot(forward) + 4.6).abs() < 1e-3,
+            "look-back target offset along forward {target_offset:?}"
+        );
+        assert!(
+            (target_offset.y - 0.95).abs() < 1e-3,
+            "target height {target_offset:?}"
+        );
+        assert!(
+            view.forward.dot(forward) < -0.9,
+            "look-back camera must look backward, forward {:?}",
+            view.forward
+        );
+
+        // The player's own car and a pursuer 8 m behind both project in front
+        // of the camera and inside the frame.
+        let own_car = base.position + Vec3::new(0.0, 0.6, 0.0);
+        let pursuer = base.position - forward * 8.0 + Vec3::new(0.0, 0.6, 0.0);
+        for point in [own_car, pursuer] {
+            let clip = view
+                .view_proj
+                .transform_vec4([point.x, point.y, point.z, 1.0]);
+            assert!(
+                clip[3] > 0.0,
+                "point {point:?} must be in front of look-back camera"
+            );
+            let ndc_x = clip[0] / clip[3];
+            let ndc_y = clip[1] / clip[3];
+            let ndc_z = clip[2] / clip[3];
+            assert!(
+                ndc_x.abs() < 1.0 && ndc_y.abs() < 1.0,
+                "point {point:?} projects outside the frame at ndc ({ndc_x}, {ndc_y})"
+            );
+            assert!((0.0..=1.0).contains(&ndc_z), "depth {ndc_z} outside range");
+        }
+
+        // The mirrored target follows the road slope behind the car.
+        let sloped = CarPose {
+            slope: 0.04,
+            ..base
+        };
+        let sloped_target = rig.pose_now(&sloped, 0.0, aspect).target - sloped.position;
+        assert!(
+            (sloped_target.y - (0.95 - 0.04 * 4.6)).abs() < 1e-3,
+            "sloped look-back target offset {sloped_target:?}"
+        );
+    }
+
+    #[test]
+    fn look_back_works_from_all_three_camera_modes_with_the_chase_fov() {
+        let base = pose();
+        let aspect = 16.0 / 9.0;
+        let reference = {
+            let mut rig = CameraRig::new(Camera::Chase);
+            rig.set_look_back(true);
+            rig.pose_now(&base, 83.0, aspect)
+        };
+        for mode in [Camera::Chase, Camera::Tcam, Camera::Cockpit] {
+            let mut rig = CameraRig::new(mode);
+            rig.set_look_back(true);
+            let fast = rig.pose_now(&base, 83.0, aspect);
+            assert_eq!(fast.eye, reference.eye, "{mode:?} look-back eye");
+            assert_eq!(fast.target, reference.target, "{mode:?} look-back target");
+            assert!(
+                (fast.fov_y_rad - reference.fov_y_rad).abs() < 1e-6,
+                "{mode:?} look-back FOV"
+            );
+            assert!(
+                (fast.fov_y_rad.to_degrees() - 67.0).abs() < 1e-3,
+                "Chase FOV plus full speed gain, got {}",
+                fast.fov_y_rad.to_degrees()
+            );
+            let slow = rig.pose_now(&base, 0.0, aspect);
+            assert!((slow.fov_y_rad.to_degrees() - 58.0).abs() < 1e-3);
+            let over = rig.pose_now(&base, 500.0, aspect);
+            assert!(
+                (over.fov_y_rad - fast.fov_y_rad).abs() < 1e-6,
+                "speed FOV gain stays bounded"
+            );
+        }
+    }
+
+    #[test]
+    fn look_back_survives_mode_changes_and_release_returns_to_the_underlying_mode() {
+        let base = pose();
+        let aspect = 16.0 / 9.0;
+        let mut rig = CameraRig::new(Camera::Chase);
+        assert!(!rig.look_back(), "look back defaults off");
+        let normal_chase = rig.pose_now(&base, 30.0, aspect);
+        rig.set_look_back(true);
+        let look = rig.pose_now(&base, 30.0, aspect);
+        assert_ne!(look.eye, normal_chase.eye);
+
+        assert_eq!(rig.cycle(), Camera::Tcam);
+        assert!(rig.look_back(), "cycling the camera keeps look back active");
+        assert_eq!(
+            rig.pose_now(&base, 30.0, aspect).eye,
+            look.eye,
+            "cycling while held keeps the look-back pose"
+        );
+        rig.set_mode(Camera::Cockpit);
+        assert!(rig.look_back(), "setting the camera keeps look back active");
+        rig.set_look_back(false);
+        assert!(!rig.look_back());
+        let restored = rig.pose_now(&base, 30.0, aspect);
+        let expected = CameraRig::new(Camera::Cockpit).pose_now(&base, 30.0, aspect);
+        assert_eq!(
+            restored.eye, expected.eye,
+            "release restores Cockpit camera"
+        );
+        assert_eq!(restored.target, expected.target);
+        assert!((restored.fov_y_rad - expected.fov_y_rad).abs() < 1e-6);
+    }
+
+    #[test]
+    fn look_back_update_keeps_chase_yaw_smoothed_for_release() {
+        let base = pose();
+        let turned = CarPose { yaw: 1.0, ..base };
+        let dt = 1.0 / 60.0;
+        let aspect = 16.0 / 9.0;
+        let mut expected_rig = CameraRig::new(Camera::Chase);
+        expected_rig.update(&base, 30.0, dt, aspect);
+        let expected = expected_rig.update(&turned, 30.0, dt, aspect);
+
+        let mut rig = CameraRig::new(Camera::Chase);
+        rig.update(&base, 30.0, dt, aspect);
+        rig.set_look_back(true);
+        let look = rig.update(&turned, 30.0, dt, aspect);
+        let offset = look.eye - turned.position;
+        assert!(
+            (offset.dot(turned.forward()) - 5.8).abs() < 1e-3,
+            "look back ignores smoothed yaw and uses the car yaw directly: {offset:?}"
+        );
+        rig.set_look_back(false);
+        let released = rig.pose_now(&turned, 30.0, aspect);
+        for (name, got, want) in [
+            ("eye", released.eye, expected.eye),
+            ("target", released.target, expected.target),
+        ] {
+            assert!(
+                (got.x - want.x).abs() < 1e-4
+                    && (got.y - want.y).abs() < 1e-4
+                    && (got.z - want.z).abs() < 1e-4,
+                "released {name} {got:?} should equal the continuously smoothed {want:?}"
+            );
+        }
+        let snapped = CameraRig::new(Camera::Chase).pose_now(&turned, 30.0, aspect);
+        assert!(
+            (released.eye.x - snapped.eye.x).abs() > 0.1,
+            "release must return to the smoothed forward view, not snap to the car yaw"
         );
     }
 }
