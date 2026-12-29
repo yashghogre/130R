@@ -16,6 +16,8 @@ path = "src/main.rs"
 # - wgpu: offscreen GPU renderer for the 3D view (Metal on macOS, Vulkan on Linux).
 # - base64 + flate2: Kitty graphics protocol payload framing and inline zlib fallback.
 # - crossterm + engine: existing terminal and simulation crates.
+# - gilrs: gamepad input. The xinput feature is for Windows, where the default
+#   backend needs a window of its own and a terminal program has none.
 # - net: multiplayer protocol, lobby and host/client loops (the CLI owns the
 #   tokio runtime for the transport backend).
 # - tokio: runtime created when multiplayer is opened and dropped on exit.
@@ -25,6 +27,7 @@ cpal = "0.18.2"
 crossterm = "0.29"
 engine = { path = "../engine" }
 flate2 = { version = "1", features = ["zlib-rs"] }
+gilrs = { version = "0.11.2", default-features = false, features = ["xinput"] }
 net = { path = "../net" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
 wgpu = "31"

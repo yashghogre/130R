@@ -60,6 +60,9 @@ fn hold_window(mode: HoldMode) -> Duration {
 pub struct HeldKeys {
     mode: HoldMode,
     slots: [(u32, Option<Instant>); 7],
+    /// Bits held on the gamepad. It reports every release, so no window
+    /// applies.
+    gamepad: ActionState,
 }
 
 impl HeldKeys {
@@ -75,6 +78,7 @@ impl HeldKeys {
                 (ActionState::HALF_BRAKE, None),
                 (ActionState::BOOST, None),
             ],
+            gamepad: ActionState::default(),
         }
     }
 
@@ -102,11 +106,17 @@ impl HeldKeys {
         for (_, seen) in &mut self.slots {
             *seen = None;
         }
+        self.gamepad = ActionState::default();
+    }
+
+    /// Replaces the bits held on the gamepad; they add to the held keys.
+    pub fn set_gamepad(&mut self, actions: ActionState) {
+        self.gamepad = actions;
     }
 
     pub fn apply(&self, now: Instant, actions: ActionState) -> ActionState {
         let window = hold_window(self.mode);
-        let mut result = actions;
+        let mut result = ActionState::from_bits(actions.bits() | self.gamepad.bits());
         for (bit, seen) in &self.slots {
             if let Some(stamp) = seen
                 && now.saturating_duration_since(*stamp) < window

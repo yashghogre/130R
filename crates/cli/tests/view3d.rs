@@ -125,6 +125,8 @@ impl PtyTerminal {
         }
         // PTY tests never open a real audio device unless a test overrides this.
         command.env("130R_NO_AUDIO", "1");
+        // A gamepad plugged into the test machine must not press buttons.
+        command.env("130R_NO_GAMEPAD", "1");
         // PTY tests never wait on launch splash timing unless they test it.
         command.env("130R_SKIP_SPLASH", "1");
         for (key, value) in env {
@@ -2774,6 +2776,60 @@ fn three_d_view_hold_b_look_back_release_returns_and_throttle_stays_active() {
     session.wait_until("throttle bar empty after W release", |session| {
         !throttle_bar_filled(&session.screen())
     });
+
+    session.send(&[0x03]);
+    let status = session.wait_for_exit();
+    assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_after_exit();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn three_d_view_gamepad_cycles_the_camera_and_holds_look_back() {
+    let dir = TempDir::new("3d-gamepad");
+    seed_profile(dir.path(), "Yash", None);
+    let pad = dir.path().join("pad.txt");
+    let config = dir.path().to_str().expect("utf-8 config dir");
+    let mut env = kitty_env(config).to_vec();
+    env.push(("130R_TEST_GAMEPAD", pad.to_str().expect("utf-8 pad path")));
+    let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 30, 120);
+    enter_time_trial(&mut session);
+    session.wait_for_raw("first 3D view frame", |raw| {
+        last_frame_header(raw, "s=960").is_some()
+    });
+    session.wait_for_screen(&["Camera: Chase camera   C cycles camera   hold B Look back"]);
+
+    let mut script = String::new();
+    let mut send = |line: &str| {
+        script.push_str(line);
+        script.push('\n');
+        fs::write(&pad, &script).expect("write the pad script");
+    };
+    send("view 1");
+    send("view 0");
+    session.wait_for_screen(&[
+        "Camera: T-cam   View cycles camera   hold B Look back",
+        "Start pause",
+        "LB/RB shift",
+    ]);
+    send("b 1");
+    session.wait_for_screen(&["Camera: Look back   release B to return to T-cam"]);
+    send("rt 1");
+    session.wait_until("throttle bar filled while looking back", |session| {
+        throttle_bar_filled(&session.screen())
+    });
+    // An unplugged pad lets go of Look back and the throttle.
+    send("disconnect");
+    session.wait_until("keyboard hints and released controls", |session| {
+        let screen = session.screen();
+        screen.contains("Camera: T-cam   C cycles camera") && !throttle_bar_filled(&screen)
+    });
+    send("connect");
+    send("start");
+    session.wait_for_screen(&["PAUSED - session clock frozen.   Start resume   View quit"]);
+    send("view 1");
+    send("view 0");
+    session.wait_for_screen(&["Quit session?", "A quit to main menu   B keep driving"]);
 
     session.send(&[0x03]);
     let status = session.wait_for_exit();

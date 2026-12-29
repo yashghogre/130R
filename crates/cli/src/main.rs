@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use engine::car::{Compound, WeatherPreset};
 use engine::career::{CAREER_CALENDAR, CAREER_ROUND_COUNT, Career};
 use engine::input::{Action, Key, Layout, Preset, SteeringCalibration};
@@ -31,6 +31,7 @@ mod debug_log;
 mod doctor;
 mod drive;
 mod gallery;
+mod gamepad;
 mod keyboard;
 mod kitty;
 mod multiplayer;
@@ -46,6 +47,7 @@ mod textmode;
 mod tier;
 mod view3d;
 
+use gamepad::{MenuButton, MenuEvent};
 use paddock::{HeaderProfile, MenuItem, SelectionPage, SideCard, TextLine};
 use terminal::TerminalGuard;
 use textmode::{
@@ -65,6 +67,13 @@ Usage:
   130r spike2                   Print the Spike 2 car-feel evidence tables
   130r --help                   Print this help
   130r --version                Print the version
+
+Gamepad:
+  A connected gamepad works beside the keyboard in the menus and on track.
+  Left stick or D-pad steer, RT throttle, LT brake, LB/RB shift, A Boost,
+  X Active Aero, Y Overtake Mode, B Look back, View camera (hold: reset to
+  track), Start pause, D-pad up MFD, D-pad down pit limiter, right stick
+  click MFD page, right stick MFD row and value. Menus: A confirm, B back.
 
 Gallery options:
   --out <dir>                   Directory for the PNG frames (required)
@@ -920,44 +929,43 @@ fn game_ui(dir: PathBuf, loaded: Option<Profile>) -> Result<(), String> {
         // on poll-driven multiplayer screens (lobby, join), wake at the idle
         // tick to pump the network; otherwise block until an event arrives.
         let idle = app.needs_idle_tick();
-        let event = match next_frame {
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if event::poll(remaining).map_err(|err| format!("terminal error: {err}"))? {
-                    Some(event::read().map_err(|err| format!("terminal error: {err}"))?)
-                } else {
-                    None
-                }
-            }
-            None if idle => {
-                let timeout = Duration::from_millis(MP_IDLE_TICK_MS);
-                if event::poll(timeout).map_err(|err| format!("terminal error: {err}"))? {
-                    Some(event::read().map_err(|err| format!("terminal error: {err}"))?)
-                } else {
-                    None
-                }
-            }
-            None => Some(event::read().map_err(|err| format!("terminal error: {err}"))?),
+        let timeout = match next_frame {
+            Some(deadline) => Some(deadline.saturating_duration_since(Instant::now())),
+            None => idle.then_some(Duration::from_millis(MP_IDLE_TICK_MS)),
         };
+        let input = gamepad::next_event(timeout).map_err(|err| format!("terminal error: {err}"))?;
 
         let mut redraw = false;
-        if let Some(event) = event {
-            match event {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    let flow = app.handle_key(key)?;
-                    if flow == Flow::Quit {
-                        hero.stop();
-                        return Ok(());
-                    }
-                    redraw = true;
+        if let Some(input) = input {
+            let key = match input {
+                MenuEvent::Terminal(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                    Some(key)
                 }
-                Event::Resize(_, _) => {
+                MenuEvent::Terminal(Event::Resize(_, _)) => {
                     let size = terminal_size();
                     cols = size.0;
                     rows = size.1;
                     redraw = true;
+                    None
                 }
-                _ => {}
+                MenuEvent::Terminal(_) => None,
+                MenuEvent::Pad(button) => {
+                    // Even a button without a use here changes the key hints.
+                    redraw = true;
+                    app.key_for_pad(button)
+                }
+                MenuEvent::PadGone => {
+                    redraw = true;
+                    None
+                }
+            };
+            if let Some(key) = key {
+                let flow = app.handle_key(key)?;
+                if flow == Flow::Quit {
+                    hero.stop();
+                    return Ok(());
+                }
+                redraw = true;
             }
         } else if idle && next_frame.is_none() {
             let (changed, flow) = app.tick()?;
@@ -1050,17 +1058,16 @@ fn run_splash(colour: ColourMode) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_millis(paddock::SPLASH_FRAME_MS);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let ready = event::poll(remaining).map_err(|err| format!("terminal error: {err}"))?;
-            if !ready {
-                break;
-            }
-            match event::read().map_err(|err| format!("terminal error: {err}"))? {
-                Event::Key(_) => return Ok(()),
-                Event::Resize(_, _) => {
+            let input = gamepad::next_event(Some(remaining))
+                .map_err(|err| format!("terminal error: {err}"))?;
+            match input {
+                None => break,
+                Some(MenuEvent::Terminal(Event::Key(_)) | MenuEvent::Pad(_)) => return Ok(()),
+                Some(MenuEvent::Terminal(Event::Resize(_, _))) => {
                     // Redraw immediately at the new size and hold the timing.
                     continue 'frames;
                 }
-                _ => {}
+                Some(MenuEvent::Terminal(_) | MenuEvent::PadGone) => {}
             }
         }
     }
@@ -1374,6 +1381,40 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// The key that does on this screen what the pad button asks for.
+    fn key_for_pad(&self, button: MenuButton) -> Option<KeyEvent> {
+        let capturing = matches!(
+            self.screen,
+            Screen::KeyBindings {
+                capturing: true,
+                ..
+            }
+        );
+        let code = match button {
+            MenuButton::Back => KeyCode::Esc,
+            // A pad button is no key: it can only cancel a rebind.
+            _ if capturing => return None,
+            MenuButton::Up => KeyCode::Up,
+            MenuButton::Down => KeyCode::Down,
+            MenuButton::Left => KeyCode::Left,
+            MenuButton::Right => KeyCode::Right,
+            MenuButton::Confirm if matches!(self.screen, Screen::CareerConfirmNew) => {
+                KeyCode::Char('y')
+            }
+            MenuButton::Confirm => KeyCode::Enter,
+            MenuButton::View
+                if matches!(
+                    self.screen,
+                    Screen::CareerHub { .. } | Screen::CareerSeasonEnd { .. }
+                ) =>
+            {
+                KeyCode::Char('n')
+            }
+            MenuButton::View => return None,
+        };
+        Some(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Result<Flow, String> {

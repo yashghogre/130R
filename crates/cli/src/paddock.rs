@@ -12,6 +12,7 @@ use std::env;
 use engine::car::WeatherPreset;
 use engine::track::TrackGeometry;
 
+use crate::gamepad;
 use crate::textmode::{
     Grid, INK_ACCENT, INK_BAD, INK_DEFAULT, INK_DIM, INK_GOOD, INK_LABEL, INK_VALUE, Ink, TrackMap,
 };
@@ -385,7 +386,8 @@ pub fn begin(
         footer_y
     };
     if footer_y >= top && cols > 2 && !hints.is_empty() {
-        put_clipped(grid, 1, footer_y, cols - 2, hints, INK_LABEL, false);
+        let hints = gamepad::menu_hints(hints);
+        put_clipped(grid, 1, footer_y, cols - 2, &hints, INK_LABEL, false);
     }
     let body = Rect::new(
         1.min(cols.saturating_sub(1)),

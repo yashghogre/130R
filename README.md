@@ -104,6 +104,7 @@ With `npx`, run `npx 130r --version` and `npx 130r doctor`.
 | npm install | Node.js and npm (for `npx 130r` or `npm install -g 130r`). The npm package carries the macOS Apple Silicon binary only; other systems get `EBADPLATFORM`. |
 | 3D view | Ghostty 1.4.0 or newer, or kitty, on the same machine. At least 60×16 cells; 130×42 cells shows the image and HUD comfortably. |
 | Held keys | Ghostty 1.4+ or kitty report key releases, so several keys can be held at once (for example throttle while steering). Other terminals fall back to auto-repeat with a 250 ms timeout. |
+| Gamepad | Optional. Pads with an Xbox-style layout, such as Xbox, PlayStation and Switch Pro controllers. |
 | Textmode | Any truecolour (24-bit) terminal. Terminals without truecolour, such as Terminal.app, get the readable 256-colour Textmode. 80×24 or larger is recommended; the two-column Paddock layout starts at 108×22. |
 | Audio | Optional. Without an output device the game runs silently. |
 | Source builds | Rust 1.91 or newer (iroh needs 1.91; the workspace uses edition 2024). Checked on Rust 1.100.0 on macOS 27.2.1 arm64. |
@@ -198,6 +199,26 @@ Beginner switches on every driving aid and binds nothing else. Launch assist hol
 
 Reverse in Beginner: bring the car to rest, keep holding `S` for 0.35 s and the car selects reverse and starts driving backward while you keep holding `S`; releasing `S` lets it coast. `W` is the only key that leaves reverse. Holding `W` and `S` together lets `W` pull out of reverse while `S` brakes.
 
+### Gamepad
+
+A gamepad works beside the keyboard in the menus and in every session, and it can be plugged in or out at any time. It reports releases in every terminal, so throttle and steering work together in terminals without key-release support too. The hints on screen name pad buttons while the pad was used last and keys after a key press.
+
+| Button (Xbox names) | On track | In menus |
+| --- | --- | --- |
+| Left stick, D-pad left / right | Steer | Move, change a value |
+| `RT` / `LT` | Throttle / brake: half when pressed partway, full when pressed far | |
+| `LB` / `RB` | Gear down / up | |
+| `A` | Boost (hold) | Confirm |
+| `B` | Look back (hold, 3D view) | Back |
+| `X` / `Y` | Active Aero / Overtake Mode | |
+| `View` | Camera cycle (3D view); hold 0.7 s for Reset to track | New Career on the Career screens |
+| `Start` | Pause, or `Leave race?` in a live race | Confirm |
+| D-pad up / down | MFD open/close / Pit limiter | Move |
+| Right stick click | MFD next page | |
+| Right stick | MFD row (up / down) and value (left / right) | |
+
+On an Advanced grid, hold `LT` for the clutch, set the revs with `RT` and release `LT` at lights out. In Beginner only throttle, brake, steering, Boost, Pause, Camera cycle and Look back do something, like the keys. When paused, `Start` or `B` resumes and `View` then `A` quits. Steering is on or off like the keys, and the buttons cannot be rebound. Text such as your name still needs the keyboard. `130R_NO_GAMEPAD=1` switches the gamepad off. Details: [docs/controls.md](docs/controls.md#gamepad).
+
 ### Held keys and key-release support
 
 At session startup 130R sends a short (200 ms) query asking the terminal to report key releases. In Ghostty 1.4+ and kitty the terminal answers, so a held key stays active until you release it — you can hold `W` and then hold `A` without losing throttle. In other terminals 130R falls back to a 250 ms auto-repeat timeout: each repeat keeps a key active, but once another key takes over the repeat stream the first key expires 250 ms later. For holding several keys at once, use Ghostty 1.4+ or kitty; `130r doctor` tells you which method your terminal uses. Look back (`B`) uses the same rules: on a release-reporting terminal it stays active until `B` is released (with a 60 s safety cap), and on a legacy terminal it expires 250 ms after the last repeat. Pausing, confirming quit, losing window focus or opening the live `Leave race? Y/N` dialog clears it. Look back is render-only and never enters the simulation, input log, replay or multiplayer messages.
@@ -282,6 +303,7 @@ Start `130r` directly inside that terminal window, not through a terminal multip
 | --- | --- |
 | The game runs in Textmode, not the 3D view | Run `130r doctor`. Install or upgrade Ghostty 1.4+ or kitty, run `130r` directly in it, and check **Settings → Display** is `Auto` or `3D view`. |
 | I cannot hold throttle and steer at the same time | Your terminal does not report key releases. Use Ghostty 1.4+ or kitty. |
+| My gamepad does nothing | Check that the system sees it and that its layout is known; an unusual pad needs an SDL mapping in the `SDL_GAMECONTROLLERCONFIG` environment variable. On Linux your user needs read access to its `/dev/input/event*` device. |
 | `command not found: 130r` after the installer | Add `~/.local/bin` to your `PATH` with the `export PATH=…` line the installer printed, then open a new terminal. |
 | No sound | Check **Settings → Sound** is `On` and **Volume** is above 0%. If Settings shows `(audio unavailable)`, 130R found no usable output device; the game still runs silently. Changes apply to the next session started from the menu. |
 | `130r` says my profile is from a newer version | Keep the newer binary, or set `130R_CONFIG_DIR` to a fresh directory. 130R never overwrites a newer profile. |

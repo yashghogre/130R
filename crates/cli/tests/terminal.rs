@@ -128,6 +128,8 @@ impl TerminalSession {
     fn command() -> CommandBuilder {
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_130r"));
         command.env("130R_NO_AUDIO", "1");
+        // A gamepad plugged into the test machine must not press buttons.
+        command.env("130R_NO_GAMEPAD", "1");
         // PTY tests never wait on launch splash timing unless they test it.
         command.env("130R_SKIP_SPLASH", "1");
         command
@@ -366,6 +368,7 @@ fn quitting_puts_the_terminal_back_into_cooked_mode() {
     command.arg(env!("CARGO_BIN_EXE_130r"));
     command.env("130R_CONFIG_DIR", dir.path());
     command.env("130R_NO_AUDIO", "1");
+    command.env("130R_NO_GAMEPAD", "1");
     let mut session = TerminalSession::spawn_command(command);
 
     session.wait_for_screen(TITLE);
@@ -7340,6 +7343,360 @@ fn multiplayer_leave_confirmation_keeps_the_host_race_running() {
     session.send(b"q");
     let status = session.wait_for_exit();
     assert_eq!(status.exit_code(), 0, "exit status: {status:?}");
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+/// A scripted gamepad: the debug build reads the changes from a file.
+struct TestPad(PathBuf);
+
+impl TestPad {
+    fn new(dir: &Path) -> Self {
+        let path = dir.join("pad.txt");
+        fs::write(&path, "connect\n").expect("write the pad script");
+        Self(path)
+    }
+
+    fn env(&self) -> &str {
+        self.0.to_str().expect("utf-8 pad path")
+    }
+
+    fn send(&self, change: &str) {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&self.0)
+            .expect("open the pad script");
+        file.write_all(format!("{change}\n").as_bytes())
+            .expect("write the pad script");
+    }
+
+    fn tap(&self, button: &str) {
+        self.send(&format!("{button} 1"));
+        self.send(&format!("{button} 0"));
+    }
+
+    /// Sends a change and lets the session run on for `ms`.
+    fn hold(&self, session: &mut TerminalSession, change: &str, ms: u64) {
+        self.send(change);
+        session.pump_for(Duration::from_millis(ms));
+    }
+}
+
+fn wait_for_highlight(session: &mut TerminalSession, item: &str) {
+    let marked = format!("> {item}");
+    session.wait_until(&marked, |screen| {
+        screen
+            .lines()
+            .any(|line| row_text(line).starts_with(&marked))
+    });
+}
+
+/// Goes from the main menu into an Advanced Time Trial at Monza with the pad.
+fn enter_monza_session_with_pad(session: &mut TerminalSession, pad: &TestPad) {
+    session.wait_for_screen(&["Player profile: Yash"]);
+    pad.tap("a");
+    session.wait_for_screen(&["Select circuit", "A start"]);
+    pad.tap("a");
+    session.wait_for_screen(&["Select scheme"]);
+    wait_for_highlight(session, "Beginner");
+    pad.tap("down");
+    wait_for_highlight(session, "Advanced");
+    pad.tap("a");
+    session.wait_for_screen(&["Select weather"]);
+    pad.tap("a");
+    session.wait_for_screen(&["Medium"]);
+    wait_for_highlight(session, "Medium");
+    pad.tap("a");
+    session.wait_for_screen(&[
+        "130R | Monza | Time Trial | Advanced",
+        "CURRENT 0:",
+        "Start pause",
+        "LB/RB shift",
+    ]);
+}
+
+/// Quits a running session with the pad and returns its input log.
+fn quit_with_pad_and_load_log(
+    session: &mut TerminalSession,
+    pad: &TestPad,
+    log: &Path,
+) -> Vec<ActionState> {
+    pad.send("start");
+    session.wait_for_screen(&["PAUSED", "Start  Resume", "View   Quit session"]);
+    pad.tap("view");
+    session.wait_for_screen(&["Quit session?", "A    Quit to main menu"]);
+    pad.tap("a");
+    session.wait_for_screen(&["Player profile: Yash", "A select"]);
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_output();
+    session.assert_terminal_restored();
+    InputLog::load(log).expect("load the session log").actions
+}
+
+#[test]
+fn gamepad_drives_a_session_with_half_and_full_pedals_and_releases() {
+    let dir = TempDir::new("gamepad-drive");
+    seed_profile(dir.path(), "Yash");
+    let pad = TestPad::new(dir.path());
+    let log = dir.path().join("session.bin");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", dir.path().to_str().expect("utf-8 dir")),
+        ("130R_SESSION_LOG", log.to_str().expect("utf-8 log path")),
+        ("130R_TEST_GAMEPAD", pad.env()),
+    ]);
+    enter_monza_session_with_pad(&mut session, &pad);
+
+    // The trigger: noise, half, full, back below full but above the lower
+    // limit (stays full), half, released.
+    for change in ["rt 0.05", "rt 0.4", "rt 0.9", "rt 0.65", "rt 0.4", "rt 0"] {
+        pad.hold(&mut session, change, 200);
+    }
+    // The stick: inside the dead zone, left, between the limits, centred,
+    // right, then the D-pad.
+    for change in ["lx 0.2", "lx -0.8", "lx -0.3", "lx 0", "lx 1", "lx 0"] {
+        pad.hold(&mut session, change, 150);
+    }
+    pad.hold(&mut session, "left 1", 150);
+    pad.hold(&mut session, "left 0", 150);
+    pad.hold(&mut session, "lt 0.4", 150);
+    pad.hold(&mut session, "lt 1", 150);
+    pad.hold(&mut session, "lt 0", 150);
+    pad.hold(&mut session, "a 1", 150);
+    pad.hold(&mut session, "a 0", 150);
+    for button in ["rb", "lb", "x", "y"] {
+        pad.hold(&mut session, button, 100);
+    }
+    pad.send("up 1");
+    session.wait_for_screen(&["R3 page"]);
+    pad.send("up 0");
+    pad.hold(&mut session, "r3", 100);
+    pad.hold(&mut session, "ry -1", 100);
+    pad.hold(&mut session, "ry 0", 100);
+    pad.hold(&mut session, "rx 1", 100);
+    pad.hold(&mut session, "rx 0", 100);
+    pad.tap("up");
+    pad.hold(&mut session, "down 1", 100);
+    pad.hold(&mut session, "down 0", 100);
+    // A tap of View is the camera; only holding it resets the car.
+    pad.tap("view");
+    session.pump_for(Duration::from_millis(1000));
+    pad.hold(&mut session, "view 1", 1000);
+    pad.send("view 0");
+
+    let actions = quit_with_pad_and_load_log(&mut session, &pad, &log);
+    let blocks = |bit| bit_blocks(&actions, bit);
+    let half = blocks(ActionState::HALF_THROTTLE);
+    let full = blocks(ActionState::THROTTLE);
+    assert_eq!(half.len(), 2, "half, then half again on the way back");
+    assert_eq!(full.len(), 1, "no flicker between the limits");
+    assert_eq!(half[0].1 + 1, full[0].0, "half turns into full");
+    assert_eq!(full[0].1 + 1, half[1].0, "full turns into half");
+    assert_eq!(blocks(ActionState::STEER_LEFT).len(), 2, "stick and D-pad");
+    assert_eq!(blocks(ActionState::STEER_RIGHT).len(), 1);
+    assert_eq!(blocks(ActionState::HALF_BRAKE).len(), 1);
+    assert_eq!(blocks(ActionState::BRAKE).len(), 1);
+    assert_eq!(blocks(ActionState::BOOST).len(), 1);
+    let pulses = |label: &str, count: usize, pressed: fn(&ActionState) -> bool| {
+        let ticks = actions.iter().filter(|action| pressed(action)).count();
+        assert_eq!(ticks, count, "{label}");
+    };
+    pulses("gear up", 1, |a| a.shift_up());
+    pulses("gear down", 1, |a| a.shift_down());
+    pulses("Active Aero", 1, |a| a.aero_toggle());
+    pulses("Overtake Mode", 1, |a| a.overtake_toggle());
+    pulses("MFD open and close", 2, |a| a.mfd_open());
+    pulses("MFD page", 1, |a| a.mfd_next_page());
+    pulses("MFD row", 1, |a| a.mfd_select_down());
+    pulses("MFD adjust", 1, |a| a.mfd_adjust_up());
+    pulses("pit limiter", 1, |a| a.pit_limiter());
+    pulses("reset to track", 1, |a| a.reset());
+}
+
+#[test]
+fn an_unplugged_gamepad_lets_go_and_the_keyboard_drives_beside_it() {
+    let dir = TempDir::new("gamepad-unplug");
+    seed_profile(dir.path(), "Yash");
+    let pad = TestPad::new(dir.path());
+    let log = dir.path().join("session.bin");
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", dir.path().to_str().expect("utf-8 dir")),
+        ("130R_SESSION_LOG", log.to_str().expect("utf-8 log path")),
+        ("130R_TEST_GAMEPAD", pad.env()),
+    ]);
+    // Without pad input the hints are the keys, although a pad is connected.
+    enter_monza_session(&mut session);
+    pad.send("lx -1");
+    pad.send("rt 1");
+    session.wait_for_screen(&["Start pause"]);
+    session.wait_until("throttle bar filled by the trigger", throttle_bar_filled);
+    pad.send("disconnect");
+    session.wait_until("throttle released and key hints back", |screen| {
+        !throttle_bar_filled(screen) && screen.contains("Esc pause")
+    });
+
+    // Plugged in again: the keyboard gives throttle while the stick steers.
+    pad.send("connect");
+    pad.send("lx 1");
+    session.wait_for_screen(&["Start pause"]);
+    for _ in 0..8 {
+        session.send(b"w");
+        session.pump_for(Duration::from_millis(60));
+    }
+    session.wait_for_screen(&["Esc pause"]);
+    pad.hold(&mut session, "lx 0", 400);
+
+    let actions = quit_with_pad_and_load_log(&mut session, &pad, &log);
+    let throttle = bit_blocks(&actions, ActionState::THROTTLE);
+    assert_eq!(
+        throttle.len(),
+        2,
+        "one block from the pad, one from the key"
+    );
+    let left = bit_blocks(&actions, ActionState::STEER_LEFT);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].1, throttle[0].1, "unplugging releases both at once");
+    assert!(
+        actions
+            .iter()
+            .any(|action| action.throttle() && action.steer_right()),
+        "both devices drive together"
+    );
+}
+
+#[test]
+fn a_held_gamepad_trigger_does_nothing_while_paused_and_drives_again_after() {
+    let dir = TempDir::new("gamepad-pause");
+    seed_profile(dir.path(), "Yash");
+    let pad = TestPad::new(dir.path());
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", dir.path().to_str().expect("utf-8 dir")),
+        ("130R_TEST_GAMEPAD", pad.env()),
+    ]);
+    enter_monza_session_with_pad(&mut session, &pad);
+    pad.send("rt 1");
+    session.wait_until("speed above zero", |screen| {
+        hud_speed_kmh(screen).is_some_and(|speed| speed > 0.0)
+    });
+    pad.send("start");
+    session.wait_for_screen(&["PAUSED", "Session clock frozen."]);
+    let paused = hud_speed_kmh(&session.screen());
+    session.pump_for(Duration::from_millis(300));
+    assert_eq!(
+        hud_speed_kmh(&session.screen()),
+        paused,
+        "the car is frozen"
+    );
+    pad.tap("view");
+    session.wait_for_screen(&["B    Keep driving"]);
+    pad.tap("b");
+    session.wait_for_screen(&["PAUSED"]);
+    pad.tap("b");
+    session.wait_until("driving on with the trigger still held", |screen| {
+        !screen.contains("PAUSED") && hud_speed_kmh(screen) > paused
+    });
+
+    // Keys answer the dialogs too, and the panel changes to them.
+    session.send(ESC);
+    session.wait_for_screen(&["Esc  Resume", "Q    Quit session"]);
+    session.send(&[0x03]);
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn gamepad_moves_through_the_menus_and_cannot_be_bound_as_a_key() {
+    let dir = TempDir::new("gamepad-menus");
+    seed_profile(dir.path(), "Yash");
+    let pad = TestPad::new(dir.path());
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", dir.path().to_str().expect("utf-8 dir")),
+        ("130R_TEST_GAMEPAD", pad.env()),
+    ]);
+    session.wait_for_screen(&["Player profile: Yash", "Enter select"]);
+    // A held stick moves once at first and repeats after a while.
+    pad.send("ly -1");
+    wait_for_highlight(&mut session, "Quick Race");
+    wait_for_highlight(&mut session, "Settings");
+    pad.send("ly 0");
+    session.pump_for(Duration::from_millis(100));
+    while !session
+        .screen()
+        .lines()
+        .any(|line| row_text(line).starts_with("> Settings"))
+    {
+        pad.tap("up");
+        session.pump_for(Duration::from_millis(100));
+    }
+    session.wait_for_screen(&["A select"]);
+    pad.tap("a");
+    session.wait_for_screen(&["130R - Settings", "Rename", "B back"]);
+    while !session
+        .screen()
+        .lines()
+        .any(|line| row_text(line).starts_with("> Key bindings"))
+    {
+        pad.tap("down");
+        session.pump_for(Duration::from_millis(100));
+    }
+    pad.tap("a");
+    session.wait_for_screen(&["Settings - Key bindings"]);
+    pad.tap("a");
+    session.wait_for_screen(&["Press a new key"]);
+    pad.tap("a");
+    pad.tap("down");
+    session.pump_for(Duration::from_millis(200));
+    assert!(
+        session.screen().contains("Press a new key"),
+        "pad buttons are not keys:\n{}",
+        session.screen()
+    );
+    pad.tap("b");
+    session.wait_for_screen(&["Rebind cancelled."]);
+
+    // The first key press brings the key hints back.
+    session.send(ESC);
+    session.wait_for_screen(&["130R - Settings", "Esc back"]);
+    session.send(&[0x03]);
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
+    session.drain_output();
+    session.assert_terminal_restored();
+}
+
+#[test]
+fn gamepad_leaves_a_live_race_only_after_the_confirmation() {
+    let dir = TempDir::new("gamepad-live");
+    seed_profile(dir.path(), "Yash");
+    let pad = TestPad::new(dir.path());
+    let mut session = TerminalSession::spawn(&[
+        ("130R_CONFIG_DIR", dir.path().to_str().expect("utf-8 dir")),
+        ("130R_TEST_GAMEPAD", pad.env()),
+        ("130R_MP_TEST", "host"),
+        ("130R_MP_TEST_BOTS", "1"),
+        ("130R_RACE_SEED", "130"),
+    ]);
+    open_multiplayer_hub(&mut session);
+    pad.tap("a");
+    session.wait_for_screen(&["130R - Multiplayer - Host setup"]);
+    pad.tap("a");
+    session.wait_until("host lobby is ready to start", |screen| {
+        screen.contains("All ready.")
+    });
+    pad.tap("a");
+    session.wait_for_screen(&["PRE-START", "RT throttle", "Start leave race"]);
+    pad.send("start");
+    session.wait_for_screen(&["Leave race? A/B", "A    Leave race", "B    Keep racing"]);
+    pad.tap("b");
+    session.wait_until("leave dialog closes on B", |screen| {
+        !screen.contains("Leave race? A/B") && screen.contains("PRE-START")
+    });
+    pad.send("start");
+    session.wait_for_screen(&["Leave race? A/B"]);
+    pad.tap("a");
+    session.wait_for_screen(&["You left the live race."]);
+    session.send(b"q");
+    assert_eq!(session.wait_for_exit().exit_code(), 0);
     session.drain_output();
     session.assert_terminal_restored();
 }

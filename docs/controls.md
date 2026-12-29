@@ -239,6 +239,42 @@ This applies in Time Trial, Quick Race, Grand Prix, Career and live
 Multiplayer races, in Beginner and Advanced, in Textmode and the 3D view. The
 prototype `130r drive` command uses the same probe and modes.
 
+## Gamepad
+
+`src/gamepad.rs` reads pads through `gilrs` and turns them into the same
+`ActionState` bits as the keys, so the engine, input logs, replays and
+multiplayer messages know nothing about gamepads. The button table is in the
+[README](../README.md#gamepad); `gamepad::action` holds the one-shot buttons.
+
+- **Steering** is on or off, like the arrow keys. It starts at 35% stick travel
+  and ends at 25%, so a stick at the edge of the dead zone does not flicker.
+- **Triggers** give the half pedal from 12% travel (ending at 7%) and the full
+  pedal from 70% (ending at 60%). Triggers without travel give the full pedal.
+- **Pit choices** are on the MFD Pit page: D-pad up opens the MFD, a click of
+  the right stick changes the page and the right stick itself selects the row
+  and changes the value.
+- **Reset to track** costs time, so it needs `View` held for 0.7 s; a shorter
+  press cycles the camera when the button comes up.
+- **Schemes**: an action without a key in the active scheme has no button
+  either, so Beginner ignores the Advanced-only buttons.
+- **Both devices**: `HeldKeys` adds the pad's held bits to the held keys. The
+  60 s cap and the 250 ms timeout apply to keys only. The last device used
+  decides whether hints and dialogs name keys or buttons.
+- **Letting go**: unplugging releases everything at once. While the game is
+  paused, a dialog is open or the terminal window has no focus, the pad does
+  not drive; a trigger still held afterwards counts again.
+- **Which pads**: those in the SDL mapping database that `gilrs` carries, those
+  mapped by `SDL_GAMECONTROLLERCONFIG`, and those whose driver reports a left
+  stick and a south button. All connected pads act as one.
+- **No pad, no access**: the game runs on the keyboard alone. When gamepads
+  cannot be read at all, `130R_DEBUG_LOG` gets the reason; a pad the user may
+  not read is skipped. `130R_NO_GAMEPAD=1` never opens a pad; the PTY tests
+  set it. Debug builds read made-up changes from the file in
+  `130R_TEST_GAMEPAD` instead of a real pad.
+
+`130r drive` ignores the gamepad. Linux builds need the libudev development
+files (`libudev-dev` or `systemd-devel`).
+
 ## Beginner scheme
 
 Beginner drives with `W` throttle, `S` brake, `A`/`D` steer, `Space` Boost
@@ -673,6 +709,11 @@ In **Grand Prix Qualifying** the same five HUD rows show:
   records, Ghost storage/replay, per-circuit and per-Weather separation,
   non-colliding Ghost replay and profile schema/atomic writes are covered by 7
   tests in `crates/engine/tests/time_trial.rs`; see [time-trial.md](time-trial.md).
+- Gamepad: `crates/cli/tests/terminal.rs` drives scripted pads through the menus
+  and dialogs, half and full pedals, every on-track button, unplugging, pad and
+  keyboard together and the live leave dialog;
+  `three_d_view_gamepad_cycles_the_camera_and_holds_look_back` in
+  `crates/cli/tests/view3d.rs` covers the 3D view.
 - Driving keys: `crates/engine/tests/profile.rs` covers `DrivingKeys` labels,
   cycle and default, the `WASD` old-profile load and `Arrows` round-trip at
   schema 3, the Look back default (`B`) in every layout, the old-profile
